@@ -50,6 +50,9 @@ export const Sidebar: React.FC = () => {
       allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'DOCTOR', 'FRONT_DESK', 'NURSE', 'BILLING_CLERK'],
     },
     {
+      name: 'Doctors & Staff', path: '/staff', icon: Users, allowedRoles: ['HOSPITAL_ADMIN'],
+    },
+    {
       name: 'OPD Queue',
       path: '/queue',
       shortcut: 'Alt+Q',
@@ -100,6 +103,7 @@ export const Sidebar: React.FC = () => {
         </div>
         {navItems.map((item) => {
           const isAllowed = item.allowedRoles.includes(currentRole);
+          if (item.path === '/staff' && !isAllowed) return null;
 
           return (
             <NavLink

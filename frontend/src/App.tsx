@@ -6,6 +6,7 @@ import { Layout } from './components/layout/Layout';
 import { Login } from './pages/Login';
 import { Dashboard } from './pages/Dashboard';
 import { Patients } from './pages/Patients';
+import { StaffDirectory } from './pages/StaffDirectory';
 import { Queue } from './pages/Queue';
 import { DoctorEMR } from './pages/DoctorEMR';
 import { AbhaPortal } from './pages/AbhaPortal';
@@ -45,7 +46,11 @@ export const App: React.FC = () => {
     <AuthProvider>
       <BrowserRouter>
         <Routes>
-          <Route path="/login" element={<Login />} />
+          <Route path="/login" element={<Login key="general" />} />
+          <Route path="/login/hospital-admin" element={<Login key="hospital-admin" portal="hospital-admin" />} />
+          <Route path="/login/doctor" element={<Login key="doctor" portal="doctor" />} />
+          <Route path="/login/staff" element={<Login key="staff" portal="staff" />} />
+          <Route path="/login/register" element={<Login key="register" signup />} />
           <Route
             path="/"
             element={
@@ -57,6 +62,7 @@ export const App: React.FC = () => {
             <Route index element={<WardSetupOnboarding><Dashboard /></WardSetupOnboarding>} />
             <Route path="abha" element={<AbhaRoute />} />
             <Route path="patients" element={<Patients />} />
+            <Route path="staff" element={<StaffDirectory />} />
             <Route path="queue" element={<Queue />} />
             <Route path="emr" element={<DoctorEMR />} />
             <Route path="wards" element={<WardOccupancy />} />

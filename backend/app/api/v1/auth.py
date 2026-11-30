@@ -41,7 +41,7 @@ async def login(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Authenticate user with email and password, returning JWT access and refresh tokens."""
-    user = await auth_service.authenticate_user(db, credentials.email, credentials.password)
+    user = await auth_service.authenticate_user(db, credentials.email, credentials.password, credentials.portal)
     tokens = auth_service.create_tokens(user)
     await _activate_single_session(str(user.id), tokens.access_token)
 
@@ -103,8 +103,6 @@ async def refresh_token(
     if not csrf_cookie or not hmac.compare_digest(csrf_cookie, csrf_header):
         raise HTTPException(status_code=403, detail="CSRF validation failed")
     tokens = await auth_service.refresh_access_token(db, token)
-    decoded = decode_token(tokens.access_token)
-    await _activate_single_session(str(decoded["sub"]), tokens.access_token)
     secure = request.url.scheme == "https" or get_settings().ENVIRONMENT.lower() == "production"
     response.set_cookie("access_token", tokens.access_token, httponly=True, secure=secure, samesite="strict", max_age=900, path="/")
     response.set_cookie("refresh_token", tokens.refresh_token, httponly=True, secure=secure, samesite="strict", max_age=604800, path="/api/v1/auth")

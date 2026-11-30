@@ -14,17 +14,19 @@ from app.core.security import (
     create_refresh_token,
     decode_token,
     hash_password,
+    is_demo_identity,
     is_token_blacklisted,
     verify_password,
 )
 from app.models.user import User
 from app.schemas.user import Token, UserCreate
+from app.services.departments import doctor_department
 
 
 class AuthService:
     """Handles authentication, token lifecycle, and user registration."""
 
-    async def authenticate_user(self, db: AsyncSession, email: str, password: str) -> User:
+    async def authenticate_user(self, db: AsyncSession, email: str, password: str, portal: str | None = None) -> User:
         from app.core.security import security_redis
         email = email.strip().lower()
         redis_client = await security_redis()
@@ -38,7 +40,7 @@ class AuthService:
         result = await db.execute(select(User).where(User.email == email, User.is_deleted.is_(False)))
         user = result.scalar_one_or_none()
         await db.execute(text("SELECT set_config('app.login_email', '', true)"))
-        valid = user is not None and verify_password(password, user.hashed_password) and user.is_active
+        valid = user is not None and user.is_active and not is_demo_identity(email) and verify_password(password, user.hashed_password)
         if not valid:
             # Increment and assign the lockout window in one operation.
             await redis_client.eval("""
@@ -49,6 +51,14 @@ class AuthService:
             await redis_client.set(f"{lock_key}:last_failed", datetime.now(UTC).isoformat(), ex=86400)
             raise HTTPException(status_code=401, detail="Invalid username and/or password")
         assert user is not None
+        allowed_roles = {
+            "hospital-admin": {Role.HOSPITAL_ADMIN},
+            "doctor": {Role.DOCTOR},
+            "staff": {Role.NURSE, Role.PHARMACIST, Role.LAB_TECHNICIAN, Role.RADIOLOGIST,
+                      Role.BILLING_CLERK, Role.FRONT_DESK},
+        }
+        if portal is not None and user.role not in allowed_roles.get(portal, set()):
+            raise HTTPException(401, "Invalid username and/or password")
         await db.execute(text(
             "SELECT set_config('app.current_hospital_id', :hid, true), "
             "set_config('app.hospital_id', :hid, true)"
@@ -76,7 +86,7 @@ class AuthService:
             permissions=permissions,
             extra_claims={"sid": session_id, "hospital_id": str(user.hospital_id)},
         )
-        refresh_token = create_refresh_token(subject=str(user.id), extra_claims={"sid": session_id})
+        refresh_token = create_refresh_token(subject=str(user.id), extra_claims={"sid": session_id, "hospital_id": str(user.hospital_id)})
         return Token(access_token=access_token, refresh_token=refresh_token)
 
     async def refresh_access_token(self, db: AsyncSession, refresh_token: str) -> Token:
@@ -102,26 +112,48 @@ class AuthService:
         from app.core.security import validate_session
         await validate_session(payload)
         user_id = payload.get("sub")
+        if not payload.get("hospital_id"):
+            raise HTTPException(401, "Sign in again")
         await db.execute(text("SELECT set_config('app.current_hospital_id', :hid, true)"),
                          {"hid": str(payload.get("hospital_id", ""))})
         result = await db.execute(
             select(User).where(User.id == user_id, User.is_deleted == False)
         )
         user = result.scalar_one_or_none()
-        if user is None or not user.is_active:
+        if user is None or not user.is_active or is_demo_identity(user.email) or str(user.hospital_id) != payload["hospital_id"]:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="User not found or inactive",
             )
+        from app.models.tenant import Hospital
+        hospital = await db.get(Hospital, user.hospital_id)
+        cutoff = (await db.execute(text("SELECT tokens_valid_after FROM users WHERE id=:uid"),
+                                   {"uid": user_id})).scalar_one()
+        if hospital is None or not hospital.is_active or hospital.is_deleted or (
+            cutoff and datetime.fromtimestamp(payload["iat"], UTC) <= cutoff
+        ):
+            raise HTTPException(401, "Sign in again")
         # Rotate refresh token: revoke the consumed refresh token JTI immediately
         if old_jti:
             exp_ts = payload.get("exp")
             ttl = max(int(exp_ts - datetime.now(UTC).timestamp()), 60) if isinstance(exp_ts, (int, float)) else 604800
             await blacklist_token(old_jti, expires_in=ttl)
-        return self.create_tokens(user)
+        tokens = self.create_tokens(user)
+        from app.core.security import security_redis
+        # A concurrent logout or newer login wins over this refresh.
+        swapped = await (await security_redis()).eval("""
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+            redis.call('SET', KEYS[1], ARGV[2], 'EX', 900)
+            return 1
+        """, 1, f"auth:session:{user.id}", payload["sid"], decode_token(tokens.access_token)["sid"])
+        if not swapped:
+            raise HTTPException(401, "Session expired or replaced")
+        return tokens
 
     async def register_user(self, db: AsyncSession, data: UserCreate) -> User:
-        result = await db.execute(select(User).where(User.email == data.email))
+        if is_demo_identity(data.email):
+            raise HTTPException(422, "Use an individual work email address")
+        result = await db.execute(select(User).where(User.email == data.email.strip().lower()))
         if result.scalar_one_or_none():
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -129,12 +161,16 @@ class AuthService:
             )
         if data.role == Role.SUPER_ADMIN.value:
             raise HTTPException(status_code=403, detail="Super administrator provisioning requires a system operator")
+        department = data.department
+        if data.role == Role.DOCTOR:
+            hospital_id = (await db.execute(text("SELECT hms_current_hospital_id()"))).scalar_one()
+            department = await doctor_department(db, hospital_id, department)
         user = User(
             email=data.email.strip().lower(),
             hashed_password=hash_password(data.password),
             full_name=data.full_name,
             role=data.role,
-            department=data.department,
+            department=department,
             registration_number=data.registration_number,
             phone=data.phone,
         )

@@ -61,13 +61,21 @@ api.interceptors.response.use(
   }
 );
 
+export type AssignableDoctor = { id: string; full_name: string; department: string | null };
+export const departmentApi = {
+  catalog: async () => (await api.get<Record<string, string[]>>('/tenants/department-catalog')).data,
+  specialties: async () => (await api.get<string[]>('/tenants/departments')).data,
+};
+
+export type LoginPortal = 'doctor' | 'staff' | 'hospital-admin';
+
 export const authApi = {
   registerHospital: async (data: {
     hospital_name: string; slug: string; admin_name: string;
-    admin_email: string; admin_password: string;
+    admin_email: string; admin_password: string; departments: string[];
   }): Promise<void> => { await api.post('/tenants/register', data); },
-  login: async (email: string, password: string): Promise<void> => {
-    await api.post('/auth/login', { email, password });
+  login: async (email: string, password: string, portal?: LoginPortal): Promise<void> => {
+    await api.post('/auth/login', { email, password, portal });
   },
   logout: async (): Promise<void> => { await api.post('/auth/logout'); },
   signup: async (data: SignupData): Promise<User> => {
@@ -115,7 +123,7 @@ export const patientsApi = {
 };
 
 export const encountersApi = {
-  listAssignableDoctors: async (): Promise<{ id: string; full_name: string }[]> => {
+  listAssignableDoctors: async (): Promise<AssignableDoctor[]> => {
     const res = await api.get('/encounters/assignable-doctors');
     return res.data;
   },

@@ -1,0 +1,107 @@
+import { useEffect, useState, type FormEvent } from 'react';
+import { Navigate } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext';
+import api, { departmentApi } from '../services/api';
+
+const categories = {
+  DOCTOR: 'Doctor', NURSE: 'Nurse', WARD_ATTENDANT: 'Ward attendant', HOUSEKEEPING: 'Housekeeping',
+  PHARMACIST: 'Pharmacist', LAB_TECHNICIAN: 'Lab technician', RADIOLOGIST: 'Radiologist',
+  BILLING_CLERK: 'Billing clerk', FRONT_DESK: 'Front desk', OTHER: 'Other staff',
+};
+type Category = keyof typeof categories;
+type Member = {
+  id: string; full_name: string; staff_code: string | null; category: Category;
+  department: string | null; has_account: boolean; is_active: boolean;
+};
+
+export function StaffDirectory() {
+  const { user } = useAuth();
+  return user?.role === 'HOSPITAL_ADMIN' ? <Roster /> : <Navigate to="/" replace />;
+}
+
+function Roster() {
+  const [rows, setRows] = useState<Member[]>([]);
+  const [departments, setDepartments] = useState<string[]>([]);
+  const [filter, setFilter] = useState('');
+  const [editor, setEditor] = useState<Member | 'new' | null>(null);
+  const [category, setCategory] = useState<Category>('DOCTOR');
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  async function load() {
+    setLoading(true);
+    try {
+      const [staff, choices] = await Promise.all([api.get<Member[]>('/staff'), departmentApi.specialties()]);
+      setRows(staff.data);
+      setDepartments(choices);
+    }
+    catch { setMessage('Could not load the staff directory.'); }
+    finally { setLoading(false); }
+  }
+  useEffect(() => { void load(); }, []);
+
+  const editing = editor && editor !== 'new' ? editor : null;
+  function open(member: Member | 'new') {
+    setCategory(member === 'new' ? (filter || 'DOCTOR') as Category : member.category);
+    setEditor(member);
+    setMessage('');
+  }
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const details = {
+      full_name: String(fields.get('full_name')).trim(), staff_code: String(fields.get('staff_code')).trim(),
+      department: String(fields.get('department') || '').trim() || null,
+    };
+    setBusy(true);
+    setMessage('');
+    try {
+      if (editing) await api.put('/staff/' + editing.id, details);
+      else await api.post('/staff', { ...details, category, ...(category === 'DOCTOR'
+        ? { email: fields.get('email'), password: fields.get('password') } : {}) });
+      setEditor(null);
+      setMessage('Staff details saved.');
+      await load();
+    } catch (error: any) {
+      const detail = error.response?.data?.detail;
+      setMessage(typeof detail === 'string' ? detail : 'Could not save. Check the form and retry.');
+    } finally { setBusy(false); }
+  }
+
+  const visible = rows.filter(member => !filter || member.category === filter);
+  const options = Object.entries(categories).map(([key, label]) => <option key={key} value={key}>{label}</option>);
+  const input = 'block w-full rounded border border-slate-300 p-2';
+  return <section className="space-y-4">
+    <header className="flex items-center justify-between">
+      <h2 className="text-2xl font-bold">Doctors &amp; Staff</h2>
+      <button className="rounded bg-brand-700 px-4 py-2 text-white" disabled={busy} onClick={() => open('new')}>Add staff member</button>
+    </header>
+    {message && <p role="status">{message}</p>}
+    {editor && <form key={editing?.id || 'new'} onSubmit={save} className="grid gap-3 rounded-lg border bg-white p-4 sm:grid-cols-2">
+      <label>Category<select className={input} disabled={!!editing} value={category} onChange={e => setCategory(e.target.value as Category)}>{options}</select></label>
+      <label>Hospital staff ID<input className={input} name="staff_code" required maxLength={64} defaultValue={editing?.staff_code ?? ''} /></label>
+      <label>Full name<input className={input} name="full_name" required minLength={2} maxLength={255} defaultValue={editing?.full_name} /></label>
+      {category === 'DOCTOR' ? <label>Department (required)<select key={editing?.id || 'doctor'} className={input} name="department" required
+        defaultValue={departments.includes(editing?.department ?? '') ? editing?.department ?? '' : ''}>
+        <option value="">Choose a department</option>{departments.map(name => <option key={name}>{name}</option>)}
+      </select></label> : <label>Department (optional)<input className={input} name="department" maxLength={100} defaultValue={editing?.department ?? ''} /></label>}
+      {category === 'DOCTOR' && !editing && <>
+        <label>Doctor sign-in email<input className={input} type="email" name="email" required /></label>
+        <label>Initial password<input className={input} type="password" name="password" minLength={8} maxLength={72} autoComplete="new-password" required /></label>
+      </>}
+      <div className="flex gap-4"><button className="rounded bg-brand-700 px-4 py-2 text-white" disabled={busy}>Save</button>
+        <button type="button" disabled={busy} onClick={() => setEditor(null)}>Cancel</button></div>
+    </form>}
+    <label className="block max-w-xs">View category<select className={input} value={filter} onChange={e => setFilter(e.target.value)}>
+      <option value="">All staff</option>{options}</select></label>
+    <div className="overflow-x-auto rounded-lg border bg-white"><table className="w-full text-left text-sm">
+      <thead className="bg-slate-50"><tr>{['Name','Category','Hospital staff ID','Department','Account',''].map(h => <th className="p-3" key={h}>{h}</th>)}</tr></thead>
+      <tbody>{visible.map(m => <tr key={m.id} className="border-t">
+        <td className="p-3">{m.full_name}</td><td>{categories[m.category]}</td><td>{m.staff_code ?? 'Awaiting ID'}</td>
+        <td>{m.department ?? '—'}</td><td>{m.has_account ? (m.is_active ? 'Active' : 'Inactive') : 'Directory only'}</td>
+        <td><button disabled={busy} className="p-2 text-brand-700" onClick={() => open(m)}>Edit</button></td>
+      </tr>)}</tbody>
+    </table></div>
+    {loading ? <p>Loading staff…</p> : !visible.length && <p>No staff listed for this view.</p>}
+  </section>;
+}

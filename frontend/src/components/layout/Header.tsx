@@ -1,33 +1,19 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
-import { UserRole } from '../../types';
 import { CommandPalette } from '../common/CommandPalette';
 import {
   LogOut,
   User as UserIcon,
   ShieldCheck,
-  SlidersHorizontal,
   Command,
   Search,
 } from 'lucide-react';
 
 export const Header: React.FC = () => {
-  const { user, logout, switchRoleDemo } = useAuth();
+  const { user, logout } = useAuth();
   const navigate = useNavigate();
   const [paletteOpen, setPaletteOpen] = useState(false);
-
-  const roles: { value: UserRole; label: string }[] = [
-    { value: 'SUPER_ADMIN', label: 'Super Admin' },
-    { value: 'HOSPITAL_ADMIN', label: 'Hospital Admin' },
-    { value: 'DOCTOR', label: 'Doctor (Consultant)' },
-    { value: 'NURSE', label: 'Nurse' },
-    { value: 'FRONT_DESK', label: 'Front Desk' },
-    { value: 'PHARMACIST', label: 'Pharmacist' },
-    { value: 'LAB_TECHNICIAN', label: 'Lab Technician' },
-    { value: 'RADIOLOGIST', label: 'Radiologist' },
-    { value: 'BILLING_CLERK', label: 'Billing Clerk' },
-  ];
 
   // Global Keyboard Shortcuts Listener
   useEffect(() => {
@@ -103,25 +89,6 @@ export const Header: React.FC = () => {
               <Command className="w-2.5 h-2.5" /> K
             </div>
           </button>
-
-          {/* Quick Role Simulator Switcher for Demo */}
-          {user && (
-            <div className="hidden lg:flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg text-xs">
-              <SlidersHorizontal className="w-3.5 h-3.5 text-brand-600" />
-              <span className="font-semibold text-slate-600">Simulate Role:</span>
-              <select
-                value={user.role}
-                onChange={(e) => switchRoleDemo(e.target.value as UserRole)}
-                className="bg-transparent font-bold text-brand-700 focus:outline-none cursor-pointer"
-              >
-                {roles.map((r) => (
-                  <option key={r.value} value={r.value}>
-                    {r.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
 
           {user && (
             <div className="flex items-center gap-3 pl-3 border-l border-slate-200">

@@ -10,14 +10,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import AuditAction, get_audit_logger
 from app.core.database import get_db
 from app.core.dependencies import RateLimiter
-from app.core.security import hash_password
+from app.core.security import get_current_user, hash_password
 from app.models.tenant import Department, Hospital
 from app.models.user import User
+from app.services.departments import (
+    CATALOG,
+    GENERAL_MEDICINE,
+    NAMES,
+    OUTPATIENT,
+    hospital_specialties,
+)
 
 router = APIRouter(prefix="/tenants", tags=["Hospital onboarding"])
 
 
 class HospitalSignup(BaseModel):
+    departments: list[str] = Field(default_factory=lambda: [GENERAL_MEDICINE], min_length=1, max_length=len(NAMES))
     hospital_name: str = Field(min_length=2, max_length=255)
     slug: str = Field(min_length=2, max_length=80, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
     admin_name: str = Field(min_length=2, max_length=255)
@@ -25,9 +33,22 @@ class HospitalSignup(BaseModel):
     admin_password: str = Field(min_length=8, max_length=72)
 
 
+@router.get("/department-catalog")
+async def department_catalog() -> dict:
+    return CATALOG
+
+
+@router.get("/departments")
+async def departments(user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> list[str]:
+    return await hospital_specialties(db, user["hospital_id"])
+
+
 @router.post("/register", status_code=201,
              dependencies=[Depends(RateLimiter(times=5, seconds=300))])
 async def register_hospital(data: HospitalSignup, db: AsyncSession = Depends(get_db)) -> dict:
+    chosen = set(data.departments)
+    if chosen.difference(NAMES) or not chosen.difference({OUTPATIENT}):
+        raise HTTPException(422, "Choose at least one clinical department for doctor assignments.")
     hospital_id = str(uuid4())
     admin_id = str(uuid4())
     try:
@@ -45,7 +66,7 @@ async def register_hospital(data: HospitalSignup, db: AsyncSession = Depends(get
                      full_name=data.admin_name, hashed_password=hash_password(data.admin_password),
                      role="HOSPITAL_ADMIN", department="OPD", hospital_id=hospital_id)
         db.add(admin)
-        db.add(Department(hospital_id=hospital_id, name="OPD"))
+        db.add_all(Department(hospital_id=hospital_id, name=name) for name in chosen)
         await db.flush()
         # Stable clinical definitions with codes scoped by hospital.
         for code, name, description in [

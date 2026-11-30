@@ -1,13 +1,12 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { User, UserRole } from '../types';
-import { authApi } from '../services/api';
+import { User } from '../types';
+import { authApi, type LoginPortal } from '../services/api';
 
 interface AuthContextType {
   user: User | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<void>;
+  login: (email: string, password: string, portal?: LoginPortal) => Promise<User>;
   logout: () => Promise<void>;
-  switchRoleDemo: (role: UserRole) => void;
   isAuthenticated: boolean;
 }
 
@@ -18,6 +17,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [loading, setLoading] = useState<boolean>(true);
 
   useEffect(() => {
+    if (window.location.pathname.startsWith('/login')) {
+      setLoading(false);
+      return;
+    }
     const initAuth = async () => {
       try {
         const profile = await authApi.getMe();
@@ -29,22 +32,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     initAuth();
   }, []);
 
-  const login = async (email: string, password: string) => {
-    await authApi.login(email, password);
+  const login = async (email: string, password: string, portal?: LoginPortal) => {
+    await authApi.login(email, password, portal);
     const profile = await authApi.getMe();
     setUser(profile);
+    return profile;
   };
 
   const logout = async () => {
     try { await authApi.logout(); } finally {
     setUser(null);
     window.location.href = '/login';
-    }
-  };
-
-  const switchRoleDemo = (role: UserRole) => {
-    if (user) {
-      setUser({ ...user, role });
     }
   };
 
@@ -55,7 +53,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         loading,
         login,
         logout,
-        switchRoleDemo,
         isAuthenticated: !!user,
       }}
     >

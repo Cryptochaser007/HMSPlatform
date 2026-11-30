@@ -1,8 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useAuth } from '../../context/AuthContext';
 import { useAbdmEnabled } from '../../context/AbdmAvailability';
-import { UserRole } from '../../types';
 import {
   Search,
   LayoutDashboard,
@@ -13,7 +11,6 @@ import {
   Bed,
   Sliders,
   UserPlus,
-  UserCheck,
   X,
   CornerDownLeft,
 } from 'lucide-react';
@@ -22,7 +19,7 @@ interface CommandItem {
   id: string;
   title: string;
   subtitle: string;
-  category: 'Navigation' | 'Actions' | 'Role Simulation';
+  category: 'Navigation' | 'Actions';
   shortcut?: string;
   icon: React.ComponentType<{ className?: string }>;
   action: () => void;
@@ -33,7 +30,6 @@ export const CommandPalette: React.FC<{ isOpen: boolean; onClose: () => void }> 
   onClose,
 }) => {
   const navigate = useNavigate();
-  const { switchRoleDemo } = useAuth();
   const abdmEnabled = useAbdmEnabled();
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -149,51 +145,6 @@ export const CommandPalette: React.FC<{ isOpen: boolean; onClose: () => void }> 
       },
     },
 
-    // Role Simulation
-    {
-      id: 'role-doctor',
-      title: 'Simulate as Doctor (Consultant)',
-      subtitle: 'Access clinical EMR, SOAP notes, and e-prescriptions',
-      category: 'Role Simulation',
-      icon: UserCheck,
-      action: () => {
-        switchRoleDemo('DOCTOR' as UserRole);
-        onClose();
-      },
-    },
-    {
-      id: 'role-admin',
-      title: 'Simulate as Hospital Admin',
-      subtitle: 'Full oversight on operations, wards, and audit logs',
-      category: 'Role Simulation',
-      icon: UserCheck,
-      action: () => {
-        switchRoleDemo('HOSPITAL_ADMIN' as UserRole);
-        onClose();
-      },
-    },
-    {
-      id: 'role-frontdesk',
-      title: 'Simulate as Front Desk Receptionist',
-      subtitle: 'Focus on patient admissions, token queuing, and UHID triage',
-      category: 'Role Simulation',
-      icon: UserCheck,
-      action: () => {
-        switchRoleDemo('FRONT_DESK' as UserRole);
-        onClose();
-      },
-    },
-    {
-      id: 'role-pharmacist',
-      title: 'Simulate as Registered Pharmacist',
-      subtitle: 'Prescription dispensing and drug inventory management',
-      category: 'Role Simulation',
-      icon: UserCheck,
-      action: () => {
-        switchRoleDemo('PHARMACIST' as UserRole);
-        onClose();
-      },
-    },
   ];
 
   const filtered = commands.filter((c) => {

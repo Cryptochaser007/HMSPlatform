@@ -1,24 +1,22 @@
-import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { authApi } from '../services/api';
+import { authApi, departmentApi, type LoginPortal } from '../services/api';
 import {
   Lock,
   Mail,
   ShieldAlert,
   ArrowRight,
   Stethoscope,
-  ShieldCheck,
-  UserPlus,
   CheckCircle2,
 } from 'lucide-react';
 
-export const Login: React.FC = () => {
-  const [mode, setMode] = useState<'login' | 'signup'>('login');
+export const Login = ({ portal, signup = false }: { portal?: LoginPortal; signup?: boolean }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const { state } = useLocation();
+  const [successMsg, setSuccessMsg] = useState<string | null>(state?.registered === true ? 'Hospital registered. Sign in with your administrator account.' : null);
   const [loading, setLoading] = useState(false);
 
   // Signup fields
@@ -27,6 +25,12 @@ export const Login: React.FC = () => {
   const [hospitalSlug, setHospitalSlug] = useState('');
   const [signupEmail, setSignupEmail] = useState('');
   const [signupPassword, setSignupPassword] = useState('');
+
+  const [catalog, setCatalog] = useState<Record<string, string[]>>({});
+  const [departments, setDepartments] = useState<string[]>([]);
+  useEffect(() => {
+    if (signup) departmentApi.catalog().then(setCatalog).catch(() => setError('Could not load departments. Refresh to try again.'));
+  }, [signup]);
 
   const { login } = useAuth();
   const navigate = useNavigate();
@@ -38,19 +42,13 @@ export const Login: React.FC = () => {
     setLoading(true);
 
     try {
-      await login(email, password);
-      navigate('/');
+      const profile = await login(email.trim(), password, portal);
+      navigate(profile.role === 'DOCTOR' ? '/emr' : '/', { replace: true });
     } catch (err: any) {
-      const serverDetail = err.response?.data?.detail;
-      if (serverDetail) {
-        setError(serverDetail);
-      } else if (err.code === 'ERR_NETWORK' || !err.response) {
-        setError(
-          'Cannot connect to backend API server. Verify backend status or VITE_BACKEND_URL proxy configuration.'
-        );
-      } else {
-        setError(`Request failed with status ${err.response.status}: ${err.message || 'Unknown error'}`);
-      }
+      setPassword('');
+      setError(err.response?.status === 401 ? 'Invalid username and/or password'
+        : err.response?.status === 429 ? 'Too many attempts. Please try again later.'
+        : 'Sign-in is temporarily unavailable. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -63,24 +61,27 @@ export const Login: React.FC = () => {
     setLoading(true);
 
     try {
+      if (!departments.some(name => name !== "Outpatient Department (OPD)")) {
+        setError("Select at least one clinical department.");
+        return;
+      }
       await authApi.registerHospital({
         hospital_name: hospitalName,
         slug: hospitalSlug,
         admin_email: signupEmail,
         admin_password: signupPassword,
         admin_name: fullName,
+        departments,
       });
 
       setSuccessMsg(`Hospital registered for ${fullName}. Signing you in…`);
       // Auto login with new credentials
       try {
-        await login(signupEmail, signupPassword);
+        await login(signupEmail, signupPassword, 'hospital-admin');
         navigate('/');
       } catch {
-        setEmail(signupEmail);
-        setPassword(signupPassword);
-        setMode('login');
-        setSuccessMsg('Account registered! Please sign in with your credentials.');
+        setSignupPassword('');
+        navigate('/login/hospital-admin', { replace: true, state: { registered: true } });
       }
     } catch (err: any) {
       const detail = err.response?.data?.detail;
@@ -96,68 +97,20 @@ export const Login: React.FC = () => {
     }
   };
 
-  const handleDemoFill = (demoEmail: string, demoPass: string) => {
-    setEmail(demoEmail);
-    setPassword(demoPass);
-    setError(null);
-    setSuccessMsg(null);
-    setMode('login');
-  };
-
   return (
-    <div className="min-h-screen bg-slate-100 flex flex-col justify-center items-center p-4">
-      <div className="w-full max-w-lg bg-white rounded-2xl shadow-xl border border-slate-200 overflow-hidden">
-        {/* Header Banner */}
-        <div className="bg-gradient-to-r from-brand-700 to-brand-900 p-6 text-white text-center relative">
-          <div className="inline-flex p-3 bg-white/10 rounded-2xl backdrop-blur-sm mb-3">
-            <Stethoscope className="w-8 h-8 text-white" />
-          </div>
-          <h2 className="text-2xl font-bold tracking-tight">HMS Clinical Portal</h2>
-          <p className="text-sm text-brand-100 mt-1 flex items-center justify-center gap-1.5">
-            <ShieldCheck className="w-4 h-4 text-emerald-300" /> ABDM & NABH 5th Edition Ready
-          </p>
-        </div>
-
-        {/* Tab Selector */}
-        <div className="flex border-b border-slate-200 bg-slate-50 text-sm font-semibold text-slate-600">
-          <button
-            type="button"
-            onClick={() => {
-              setMode('login');
-              setError(null);
-            }}
-            className={`flex-1 py-3 text-center border-b-2 transition-all flex items-center justify-center gap-2 ${
-              mode === 'login'
-                ? 'border-brand-600 text-brand-700 bg-white shadow-sm'
-                : 'border-transparent hover:text-slate-900'
-            }`}
-          >
-            <Lock className="w-4 h-4" />
-            Staff Sign In
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('signup');
-              setError(null);
-            }}
-            className={`flex-1 py-3 text-center border-b-2 transition-all flex items-center justify-center gap-2 ${
-              mode === 'signup'
-                ? 'border-brand-600 text-brand-700 bg-white shadow-sm'
-                : 'border-transparent hover:text-slate-900'
-            }`}
-          >
-            <UserPlus className="w-4 h-4" />
-            Register Hospital
-          </button>
-        </div>
-
+    <main className="min-h-screen bg-slate-100 px-4 py-12 sm:py-20">
+      <div className="mx-auto w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-sm">
+        <header className="border-b border-slate-200 p-6">
+          <div className="mb-5 flex items-center gap-2 text-sm font-semibold text-brand-700"><Stethoscope size={19} />HMS Platform</div>
+          <h1 className="text-2xl font-semibold text-slate-900">{signup ? 'Register your hospital' : portal === 'doctor' ? 'Doctor sign-in' : portal === 'staff' ? 'Staff sign-in' : portal === 'hospital-admin' ? 'Hospital administrator sign-in' : 'Choose your sign-in'}</h1>
+          {portal && <p className="mt-1 text-sm text-slate-600">Use your individual hospital account.</p>}
+        </header>
         {/* Alerts */}
         <div className="px-6 pt-4">
           {error && (
             <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-700 text-xs flex items-center gap-2 mb-3">
               <ShieldAlert className="w-4 h-4 shrink-0" />
-              <span>{error}</span>
+              <span role="alert">{error}</span>
             </div>
           )}
           {successMsg && (
@@ -169,11 +122,11 @@ export const Login: React.FC = () => {
         </div>
 
         {/* Sign In Form */}
-        {mode === 'login' && (
+        {portal && (
           <form onSubmit={handleLoginSubmit} className="p-6 pt-2 space-y-4">
             <div>
-              <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
-                Staff Email Address
+              <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
+                Work email
               </label>
               <div className="relative">
                 <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
@@ -182,14 +135,14 @@ export const Login: React.FC = () => {
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="doctor@hms.local"
+                  autoComplete="username" id="login-email"
                   className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-brand-500 focus:border-transparent"
                 />
               </div>
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
+              <label htmlFor="login-password" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
                 Password
               </label>
               <div className="relative">
@@ -197,6 +150,7 @@ export const Login: React.FC = () => {
                 <input
                   type="password"
                   required
+                  autoComplete="current-password" id="login-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
@@ -214,7 +168,7 @@ export const Login: React.FC = () => {
                 <span className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />
               ) : (
                 <>
-                  Sign In to Clinical Workspace
+                  Sign in
                   <ArrowRight className="w-4 h-4" />
                 </>
               )}
@@ -222,7 +176,7 @@ export const Login: React.FC = () => {
           </form>
         )}
 
-        {mode === 'signup' && (
+        {signup && (
           <form onSubmit={handleSignupSubmit} className="p-6 pt-2 space-y-4">
             <label className="block text-sm font-medium">
               Hospital name
@@ -237,6 +191,19 @@ export const Login: React.FC = () => {
                 onChange={(e) => setHospitalSlug(e.target.value)}
                 className="mt-1 w-full rounded border border-slate-300 p-2" />
             </label>
+            <fieldset className="space-y-2">
+              <legend className="font-semibold">Hospital departments and services</legend>
+              <p className="text-xs text-slate-600">Select the departments your hospital offers. Include at least one clinical department for doctor assignments.</p>
+              {Object.entries(catalog).map(([group, names]) => <details key={group} open={group.startsWith('Core')} className="rounded border p-2">
+                <summary className="cursor-pointer text-sm font-medium">{group}</summary>
+                {names.map(name => <label key={name} className="mt-2 flex items-start gap-2 text-sm">
+                  <input type="checkbox" checked={departments.includes(name)} onChange={e => {
+                    const checked = e.target.checked;
+                    setDepartments(prev => checked ? [...prev, name] : prev.filter(item => item !== name));
+                  }} />{name}
+                </label>)}
+              </details>)}
+            </fieldset>
             <label className="block text-sm font-medium">
               Administrator name
               <input required minLength={2} maxLength={255} value={fullName}
@@ -255,7 +222,7 @@ export const Login: React.FC = () => {
                 value={signupPassword} onChange={(e) => setSignupPassword(e.target.value)}
                 className="mt-1 w-full rounded border border-slate-300 p-2" />
             </label>
-            <p className="text-xs text-slate-600">Your trial includes an OPD department and simulated ABHA workflows.</p>
+
             <button type="submit" disabled={loading}
               className="w-full rounded bg-brand-600 p-3 font-semibold text-white disabled:opacity-50">
               {loading ? 'Registering hospital…' : 'Register Hospital'}
@@ -263,48 +230,20 @@ export const Login: React.FC = () => {
           </form>
         )}
 
-        {/* Quick Demo Logins Section */}
-        <div className="px-6 py-4 bg-slate-50 border-t border-slate-200">
-          <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2 flex items-center justify-between">
-            <span>One-Click Pre-Seeded Demo Accounts</span>
-            <span className="text-[10px] text-brand-600 bg-brand-50 px-2 py-0.5 rounded font-mono">RBAC Testing</span>
-          </div>
-          <div className="grid grid-cols-2 gap-2 text-xs">
-            <button
-              type="button"
-              onClick={() => handleDemoFill('admin@hms.local', 'Admin@123')}
-              className="p-2 bg-white border border-slate-300 hover:border-brand-500 rounded-lg text-left transition-colors group"
-            >
-              <div className="font-semibold text-slate-800 group-hover:text-brand-600">Hospital Admin</div>
-              <div className="text-[10px] text-slate-500">admin@hms.local (Full Access)</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleDemoFill('dr.sharma@hms.local', 'Staff@123')}
-              className="p-2 bg-white border border-slate-300 hover:border-brand-500 rounded-lg text-left transition-colors group"
-            >
-              <div className="font-semibold text-slate-800 group-hover:text-brand-600">Dr. Rajesh Sharma</div>
-              <div className="text-[10px] text-slate-500">dr.sharma@hms.local (EMR/Rx)</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleDemoFill('reception@hms.local', 'Staff@123')}
-              className="p-2 bg-white border border-slate-300 hover:border-brand-500 rounded-lg text-left transition-colors group"
-            >
-              <div className="font-semibold text-slate-800 group-hover:text-brand-600">Front Desk</div>
-              <div className="text-[10px] text-slate-500">reception@hms.local (Queue/UHID)</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleDemoFill('pharmacy@hms.local', 'Staff@123')}
-              className="p-2 bg-white border border-slate-300 hover:border-brand-500 rounded-lg text-left transition-colors group"
-            >
-              <div className="font-semibold text-slate-800 group-hover:text-brand-600">Pharmacist</div>
-              <div className="text-[10px] text-slate-500">pharmacy@hms.local (Dispensing)</div>
-            </button>
-          </div>
-        </div>
+        <nav aria-label="Account access" className="grid gap-2 border-t border-slate-200 p-6">
+          {([
+            ['hospital-admin', 'Hospital administrator', 'Manage your hospital, staff and setup.'],
+            ['doctor', 'Doctor', 'Open consultations and prescriptions.'],
+            ['staff', 'Staff', 'For nursing, reception, pharmacy and other hospital teams.'],
+          ] as const).filter(([id]) => id !== portal).map(([id, title, description]) =>
+            <Link key={id} to={'/login/' + id} className="rounded-lg border border-slate-200 px-4 py-2 text-brand-700 hover:bg-slate-50">
+              <span className="font-semibold">{title} sign-in</span>
+              {!portal && !signup && <span className="block text-sm text-slate-600">{description}</span>}
+            </Link>
+          )}
+          {!signup && <Link className="mt-2 text-sm font-medium text-brand-700" to="/login/register">Register hospital</Link>}
+        </nav>
       </div>
-    </div>
+    </main>
   );
 };

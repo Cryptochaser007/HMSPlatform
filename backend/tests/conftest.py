@@ -51,10 +51,16 @@ async def async_client() -> AsyncGenerator[AsyncClient, None]:
 @pytest.fixture
 async def auth_client(async_client: AsyncClient) -> AsyncClient:
     """Async HTTP client authenticated through the production cookie flow."""
-    res = await async_client.post(
-        "/api/v1/auth/login",
-        json={"email": "admin@hms.local", "password": "Admin@123"},
-    )
+    from secrets import token_urlsafe
+    from uuid import uuid4
+    slug = f"test-{uuid4().hex}"
+    email, password = f"{slug}@example.org", token_urlsafe(24)
+    created = await async_client.post("/api/v1/tenants/register", json={
+        "hospital_name": "Test Hospital", "slug": slug, "admin_name": "Test Administrator",
+        "admin_email": email, "admin_password": password,
+    })
+    assert created.status_code == 201, created.text
+    res = await async_client.post("/api/v1/auth/login", json={"email": email, "password": password})
     assert res.status_code == 200, res.text
     async_client.headers["X-CSRF-Token"] = async_client.cookies.get("csrf_token") or ""
     # httpx retains Set-Cookie values on the same client. Do not manufacture an

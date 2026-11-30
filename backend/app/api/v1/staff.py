@@ -1,0 +1,193 @@
+"""Hospital staff directory. Linked accounts keep their original clinical UUID."""
+
+from typing import Annotated, Any, Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    SecretStr,
+    StringConstraints,
+    model_validator,
+)
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.audit import AuditAction, get_audit_logger
+from app.core.database import get_db
+from app.core.dependencies import RateLimiter
+from app.core.security import require_roles
+from app.schemas.user import UserCreate
+from app.services.auth_service import auth_service
+from app.services.departments import canonical, doctor_department
+
+router = APIRouter(prefix="/staff", tags=["Staff directory"])
+admin = require_roles("HOSPITAL_ADMIN")
+Category = Literal[
+    "DOCTOR",
+    "NURSE",
+    "WARD_ATTENDANT",
+    "HOUSEKEEPING",
+    "PHARMACIST",
+    "LAB_TECHNICIAN",
+    "RADIOLOGIST",
+    "BILLING_CLERK",
+    "FRONT_DESK",
+    "OTHER",
+]
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=255)]
+Code = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+Department = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
+class StaffDetails(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    full_name: Name
+    staff_code: Code
+    department: Department | None = None
+
+
+class StaffCreate(StaffDetails):
+    category: Category
+    email: EmailStr | None = None
+    password: SecretStr | None = Field(default=None, min_length=8, max_length=72)
+
+    @model_validator(mode="after")
+    def check_credentials(self):
+        if self.category == "DOCTOR":
+            if not self.email or not self.password:
+                raise ValueError("Doctor account credentials are required")
+            if len(self.password.get_secret_value().encode()) > 72:
+                raise ValueError("Password exceeds the supported length")
+        elif self.email is not None or self.password is not None:
+            raise ValueError("Directory-only entries do not accept credentials")
+        return self
+
+
+# Accounts created before this migration or via staff signup appear immediately,
+# including when their hospital has not yet assigned an employee code.
+DIRECTORY = """
+    SELECT u.id, u.full_name, u.role::text AS category, u.department, d.staff_code,
+           true AS has_account, u.is_active
+      FROM public.users u LEFT JOIN public.staff_directory d
+        ON d.hospital_id = u.hospital_id AND d.user_id = u.id
+     WHERE u.hospital_id = :hid AND NOT u.is_deleted
+       AND u.role::text NOT IN ('HOSPITAL_ADMIN','SUPER_ADMIN')
+    UNION ALL
+    SELECT id, full_name, category, department, staff_code, false, true
+      FROM public.staff_directory
+     WHERE hospital_id = :hid AND user_id IS NULL
+"""
+
+
+@router.get("")
+async def list_staff(user: dict = Depends(admin), db: AsyncSession = Depends(get_db)):
+    rows = await db.execute(
+        text(DIRECTORY + " ORDER BY full_name, id"), {"hid": user["hospital_id"]}
+    )
+    return [{**row, "department": (canonical(row["department"]) or row["department"])
+             if row["category"] == "DOCTOR" else row["department"]} for row in rows.mappings()]
+
+
+async def save_profile(
+    db: AsyncSession,
+    details: StaffDetails,
+    user: dict,
+    member_id: str,
+    category: str,
+    linked: bool,
+    action: AuditAction,
+):
+    params: dict[str, Any] = {
+        **details.model_dump(include={"full_name", "department", "staff_code"}),
+        "id": member_id,
+        "hid": user["hospital_id"],
+        "category": category,
+        "account": member_id if linked else None,
+    }
+    if linked:
+        params.update(full_name=None, department=None)
+    await db.execute(
+        text("""
+        INSERT INTO public.staff_directory (id,hospital_id,category,user_id,staff_code,full_name,department)
+        VALUES (:id,:hid,:category,:account,:staff_code,:full_name,:department)
+        ON CONFLICT (id) DO UPDATE SET staff_code=excluded.staff_code,
+            full_name=excluded.full_name, department=excluded.department
+        WHERE staff_directory.hospital_id=excluded.hospital_id
+    """),
+        params,
+    )
+    await (await get_audit_logger()).log(
+        db, user_id=user["user_id"], action=action, entity_type="StaffMember", entity_id=member_id
+    )
+    return {"id": member_id}
+
+
+@router.post("", status_code=201, dependencies=[Depends(RateLimiter(times=30, seconds=60))])
+async def add_staff(
+    data: StaffCreate, user: dict = Depends(admin), db: AsyncSession = Depends(get_db)
+):
+    member_id = str(uuid4())
+    try:
+        if data.category == "DOCTOR" and data.email and data.password:
+            account = await auth_service.register_user(
+                db,
+                UserCreate(
+                    full_name=data.full_name,
+                    department=data.department,
+                    email=str(data.email),
+                    password=data.password.get_secret_value(),
+                    role="DOCTOR",
+                ),
+            )
+            member_id = str(account.id)
+        return await save_profile(
+            db, data, user, member_id, data.category, data.category == "DOCTOR", AuditAction.CREATE
+        )
+    except IntegrityError as exc:
+        if getattr(exc.orig, "sqlstate", None) != "23505":
+            raise
+        raise HTTPException(409, "Staff ID or account already in use") from exc
+
+
+@router.put("/{member_id}")
+async def edit_staff(
+    member_id: UUID,
+    data: StaffDetails,
+    user: dict = Depends(admin),
+    db: AsyncSession = Depends(get_db),
+):
+    params = {"hid": user["hospital_id"], "id": str(member_id)}
+    member = (
+        (await db.execute(text(f"SELECT * FROM ({DIRECTORY}) AS roster WHERE id=:id"), params))
+        .mappings()
+        .one_or_none()
+    )
+    if member is None:
+        raise HTTPException(404, "Staff member not found")
+    if member["category"] == "DOCTOR":
+        data.department = await doctor_department(db, user["hospital_id"], data.department)
+    try:
+        if member["has_account"]:
+            await db.execute(
+                text("""UPDATE public.users SET full_name=:full_name, department=:department
+                WHERE hospital_id=:hid AND id=:id AND NOT is_deleted"""),
+                {**params, "full_name": data.full_name, "department": data.department},
+            )
+        return await save_profile(
+            db,
+            data,
+            user,
+            str(member_id),
+            member["category"],
+            member["has_account"],
+            AuditAction.UPDATE,
+        )
+    except IntegrityError as exc:
+        if getattr(exc.orig, "sqlstate", None) != "23505":
+            raise
+        raise HTTPException(409, "Staff ID already in use in this category") from exc

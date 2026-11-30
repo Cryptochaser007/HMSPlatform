@@ -349,7 +349,7 @@ const PERMISSION_MATRIX: MatrixRow[] = [
 ];
 
 export const RBACMatrix: React.FC = () => {
-  const { user, switchRoleDemo } = useAuth();
+  const { user } = useAuth();
   const [selectedRole, setSelectedRole] = useState<UserRole>(user?.role || 'DOCTOR');
   const [filterCategory, setFilterCategory] = useState<string>('ALL');
 
@@ -473,13 +473,7 @@ export const RBACMatrix: React.FC = () => {
 
           <p className="text-xs text-slate-600 leading-relaxed">{currentRoleInfo.summary}</p>
 
-          <button
-            onClick={() => switchRoleDemo(selectedRole)}
-            className="w-full py-2.5 px-4 bg-slate-900 hover:bg-brand-700 text-white rounded-lg text-xs font-semibold transition-colors flex items-center justify-center gap-2 shadow-sm"
-          >
-            <UserCheck className="w-4 h-4 text-emerald-400" />
-            Simulate App Session as {currentRoleInfo.title}
-          </button>
+
         </div>
 
         {/* Boundary Breakdown Cards */}

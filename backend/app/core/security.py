@@ -32,6 +32,10 @@ def hash_password(password: str) -> str:
     return bcrypt.hashpw(pwd_bytes, salt).decode("utf-8")
 
 
+def is_demo_identity(email: str) -> bool:
+    return email.strip().lower().endswith("@hms.local")
+
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """Verify *plain_password* against *hashed_password*."""
     try:
@@ -251,7 +255,7 @@ async def get_current_user(
             detail="User account associated with this token does not exist",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    if not user.is_active or getattr(user, "is_deleted", False):
+    if not user.is_active or getattr(user, "is_deleted", False) or is_demo_identity(user.email):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account is deactivated or has been deleted",

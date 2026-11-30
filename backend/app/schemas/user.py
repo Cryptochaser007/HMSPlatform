@@ -1,6 +1,7 @@
 """Pydantic v2 schemas for User and Authentication."""
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -36,6 +37,7 @@ class UserResponse(UserBase):
 
 
 class UserLogin(BaseModel):
+    portal: Literal["doctor", "staff", "hospital-admin"] | None = None
     email: str = Field(..., description="Staff email address")
     password: str
 

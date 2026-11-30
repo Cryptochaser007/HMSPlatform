@@ -33,9 +33,9 @@ async def test_patient_registration_authenticated(auth_client: AsyncClient):
         "state": "Karnataka",
     }
     response = await auth_client.post("/api/v1/patients/", json=payload)
-    if response.status_code == 201:
-        data = response.json()
-        assert "id" in data
-        assert "registration_number" in data
-        assert data["first_name"] == "Rohan"
-        assert data["registration_number"].startswith("UHID-")
+    assert response.status_code == 201, response.text
+    data = response.json()
+    assert "id" in data
+    assert "registration_number" in data
+    assert data["first_name"] == "Rohan"
+    assert data["registration_number"].startswith("UHID-")

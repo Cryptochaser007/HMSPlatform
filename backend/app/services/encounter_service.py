@@ -10,6 +10,7 @@ from app.core.rbac import Role
 from app.models.encounter import Encounter, EncounterStatus, EncounterType
 from app.models.user import User
 from app.schemas.encounter import EncounterCreate, EncounterUpdate
+from app.services.departments import canonical, doctor_department, hospital_specialties
 
 
 class EncounterService:
@@ -17,29 +18,36 @@ class EncounterService:
 
     @staticmethod
     def _assignable_doctors(hospital_id: str):
-        return select(User.id, User.full_name).where(
+        return select(User.id, User.full_name, User.department).where(
             User.hospital_id == hospital_id,
             User.role == Role.DOCTOR,
             User.is_active.is_(True),
             User.is_deleted.is_(False),
         )
 
-    async def list_assignable_doctors(self, db: AsyncSession, hospital_id: str) -> list[dict[str, str]]:
+    async def list_assignable_doctors(self, db: AsyncSession, hospital_id: str) -> list[dict[str, str | None]]:
         result = await db.execute(self._assignable_doctors(hospital_id).order_by(User.full_name, User.id))
-        return [{"id": doctor_id, "full_name": name} for doctor_id, name in result.all()]
+        enabled = set(await hospital_specialties(db, hospital_id))
+        return [{"id": row.id, "full_name": row.full_name, "department": dept if dept in enabled else None}
+                for row in result for dept in [canonical(row.department)]]
 
     async def create_encounter(
         self, db: AsyncSession, data: EncounterCreate, hospital_id: str,
     ) -> Encounter:
         doctor_id = str(data.doctor_id)
         result = await db.execute(self._assignable_doctors(hospital_id).where(User.id == doctor_id))
-        if result.one_or_none() is None:
+        doctor = result.one_or_none()
+        if doctor is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assignable doctor not found")
 
         # Assign token number for OPD walk-ins
+        department = data.department
         token_number = None
         if data.encounter_type == "OPD":
-            token_number = await self._get_next_token(db, data.department)
+            department = await doctor_department(db, hospital_id, doctor.department)
+            if canonical(data.department) != department:
+                raise HTTPException(422, "The selected doctor does not belong to this department. Refresh the doctor list.")
+            token_number = await self._get_next_token(db, department)
 
         initial_status = EncounterStatus.SCHEDULED
         if data.appointment_time is None:
@@ -53,7 +61,7 @@ class EncounterService:
             token_number=token_number,
             appointment_time=data.appointment_time,
             check_in_time=datetime.now(UTC) if initial_status == EncounterStatus.CHECKED_IN else None,
-            department=data.department,
+            department=department,
             chief_complaint=data.chief_complaint,
             priority=data.priority,
         )

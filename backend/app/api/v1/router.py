@@ -17,6 +17,7 @@ from app.api.v1.pharmacy import router as pharmacy_router
 from app.api.v1.quality import router as quality_router
 from app.api.v1.radiology import router as radiology_router
 from app.api.v1.registry import router as registry_router
+from app.api.v1.staff import router as staff_router
 from app.api.v1.tenants import router as tenant_router
 from app.api.v1.ward import router as ward_router
 
@@ -26,6 +27,7 @@ api_router.include_router(tenant_router)
 
 # Authentication & Staff Management
 api_router.include_router(auth_router)
+api_router.include_router(staff_router)
 
 # Patient Registration & Demographics (DPDP Act)
 api_router.include_router(patients_router)

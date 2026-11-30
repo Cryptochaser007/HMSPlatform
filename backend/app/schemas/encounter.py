@@ -25,6 +25,7 @@ class EncounterUpdate(BaseModel):
 
 
 class AssignableDoctor(BaseModel):
+    department: str | None = None
     id: str
     full_name: str
 

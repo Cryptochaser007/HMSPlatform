@@ -92,7 +92,7 @@ async def list_encounters(
 async def list_assignable_doctors(
     current_user: dict[str, Any] = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> list[dict[str, str]]:
+) -> list[dict[str, str | None]]:
     return await encounter_service.list_assignable_doctors(db, current_user["hospital_id"])
 
 

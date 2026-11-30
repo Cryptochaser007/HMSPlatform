@@ -14,6 +14,7 @@ import pytest
 from app.core.encryption import FieldEncryptor
 from app.core.security import is_token_blacklisted
 from app.main import app
+from app.services.departments import CARDIOLOGY, GENERAL_MEDICINE, OUTPATIENT
 from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet
 from httpx import ASGITransport, AsyncClient
@@ -121,11 +122,13 @@ async def test_csp_localhost_only_in_development(monkeypatch):
             assert ("http://localhost:*" in response.headers["content-security-policy"]) == (environment == "development")
 
 
-async def signup(client, prefix):
+async def signup(client, prefix, departments=None):
     slug = f"{prefix}-{uuid4().hex[:12]}"
     payload = {"hospital_name": f"{prefix} Hospital", "slug": slug,
                "admin_name": "Hospital Administrator", "admin_email": f"{slug}@example.com",
                "admin_password": "Stage1StrongPassword!"}
+    if departments is not None:
+        payload["departments"] = departments
     response = await client.post("/api/v1/tenants/register", json=payload)
     assert response.status_code == 201, response.text
     assert response.json()["abdm_env"] == "MOCK"
@@ -205,7 +208,7 @@ async def test_ward_setup_skip_and_inventory_are_tenant_scoped():
         email = f"ward-doctor-{uuid4().hex}@example.com"
         credentials = {"email": email, "password": "Stage1StrongPassword!"}
         created = await hospital.post("/api/v1/auth/signup", json={
-            **credentials, "full_name": "Ward Test Doctor", "role": "DOCTOR",
+            **credentials, "full_name": "Ward Test Doctor", "role": "DOCTOR", "department": GENERAL_MEDICINE,
         })
         assert created.status_code == 201, created.text
         doctor_login = await doctor.post("/api/v1/auth/login", json=credentials)
@@ -400,7 +403,7 @@ async def test_opd_assigns_only_active_doctors_from_the_hospital():
                 "email": f"doctor-{uuid4().hex}@example.com",
                 "password": "Stage1StrongPassword!",
                 "full_name": name,
-                "role": "DOCTOR",
+                "role": "DOCTOR", "department": GENERAL_MEDICINE,
             })
             assert response.status_code == 201, response.text
             return response.json()["id"]
@@ -415,7 +418,7 @@ async def test_opd_assigns_only_active_doctors_from_the_hospital():
             await owner.close()
         listed = await first.get(directory)
         assert listed.status_code == 200
-        assert listed.json() == [{"id": doctor, "full_name": "OPD Doctor"}]
+        assert listed.json() == [{"id": doctor, "full_name": "OPD Doctor", "department": GENERAL_MEDICINE}]
 
         patient = await first.post("/api/v1/patients/", json={
             "first_name": "Synthetic", "last_name": "Patient", "date_of_birth": "1990-01-01",
@@ -423,13 +426,17 @@ async def test_opd_assigns_only_active_doctors_from_the_hospital():
         })
         assert patient.status_code == 201
         encounter = {
-            "patient_id": patient.json()["id"], "department": "OPD", "encounter_type": "OPD",
+            "patient_id": patient.json()["id"], "department": GENERAL_MEDICINE, "encounter_type": "OPD",
         }
         admin_profile = await first.get("/api/v1/auth/me")
         assert admin_profile.json()["email"] == admin["admin_email"]
         for rejected in (other, inactive, admin_profile.json()["id"]):
             denied = await first.post("/api/v1/encounters/", json={**encounter, "doctor_id": rejected})
             assert denied.status_code == 404
+        for wrong_department in ("All", "OPD", "Cardiology"):
+            mismatch = await first.post("/api/v1/encounters/", json={
+                **encounter, "department": wrong_department, "doctor_id": doctor})
+            assert mismatch.status_code == 422
         created = await first.post("/api/v1/encounters/", json={**encounter, "doctor_id": doctor})
         assert created.status_code == 201, created.text
         assert created.json()["doctor_id"] == doctor
@@ -502,9 +509,166 @@ async def test_upgrade_from_prior_migrations_preserves_demo_and_encryption():
         assert cipher.decrypt(stored) == "Existing encrypted patient"
         assert await upgrade.fetchval("SELECT role::text FROM users WHERE email='admin@hms.local'") == "HOSPITAL_ADMIN"
         assert await upgrade.fetchval("SELECT count(*) FROM patients WHERE hospital_id IS NULL") == 0
+        retirement = (project / "backend/migrations/006_retire_demo_access.sql").read_text()
+        with pytest.raises(asyncpg.RaiseError, match="private administrator"):
+            await upgrade.execute(retirement)
+        await upgrade.execute("ROLLBACK")
+        assert await upgrade.fetchval("SELECT is_active FROM users WHERE email='admin@hms.local'")
+        await upgrade.execute("""INSERT INTO users (hospital_id,full_name,email,hashed_password,role,is_active)
+            SELECT hospital_id,'Private Admin','private@example.org',hashed_password,role,true
+            FROM users WHERE email='admin@hms.local'""")
+        await upgrade.execute(retirement)
+        await upgrade.execute(retirement)
+        assert not await upgrade.fetchval("SELECT EXISTS (SELECT FROM users WHERE email LIKE '%@hms.local' "
+                                          "AND (is_active OR tokens_valid_after IS NULL OR hashed_password NOT LIKE '!retired:%'))")
+        assert await upgrade.fetchval("SELECT is_active FROM users WHERE email='private@example.org'")
+        assert await upgrade.fetchval("SELECT count(*) FROM users") == before + 1
+        assert await upgrade.fetchval("SELECT first_name FROM patients WHERE registration_number='UPGRADE-TEST'") == original
     finally:
         if upgrade:
             await upgrade.close()
         await owner.execute(f'DROP DATABASE "{database_name}"')
         await owner.close()
 
+
+@DATABASE_TEST
+@pytest.mark.asyncio
+async def test_staff_directory_permissions_identifiers_and_opd():
+    path = "/api/v1/staff"
+    assignable = "/api/v1/encounters/assignable-doctors"
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="https://test") as first,
+        AsyncClient(transport=transport, base_url="https://test") as second,
+        AsyncClient(transport=transport, base_url="https://test") as clinician,
+    ):
+        assert (await first.get(path)).status_code == 401
+        await signup(first, "staff-a", [GENERAL_MEDICINE, CARDIOLOGY, OUTPATIENT])
+        await signup(second, "staff-b", ["Dermatology"])
+        assert (await first.get("/api/v1/tenants/departments")).json() == [GENERAL_MEDICINE, CARDIOLOGY]
+        assert (await second.get("/api/v1/tenants/departments")).json() == ["Dermatology"]
+        catalog = (await clinician.get("/api/v1/tenants/department-catalog")).json()
+        assert sum(map(len, catalog.values())) == 29
+        assert (await clinician.get("/api/v1/tenants/departments")).status_code == 401
+        details = {"full_name": "Synthetic Doctor", "department": "Cardiology", "staff_code": "A-001"}
+        credentials = {"email": f"{uuid4().hex}@example.org", "password": "TestStrongPassword!"}
+        for department in (None, "All", "OPD", "Dermatology"):
+            denied = await first.post(path, json={**details, **credentials, "category": "DOCTOR", "department": department})
+            assert denied.status_code == 422
+        assert (await second.post(path, json={**details, **credentials, "category": "DOCTOR"})).status_code == 422
+        added = await first.post(path, json={**details, **credentials, "category": "DOCTOR"})
+        assert added.status_code == 201, added.text
+        doctor_id = added.json()["id"]
+        ward = {**details, "full_name": "Synthetic Attendant", "category": "WARD_ATTENDANT"}
+        assert (await first.post(path, json=ward)).status_code == 201
+        assert (await second.post(path, json=ward)).status_code == 201
+        assert (await first.post(path, json={**ward, "staff_code": "a-001"})).status_code == 409
+        assert (await first.post(path, json={**ward, **credentials})).status_code == 422
+        assert (await first.post(path, json={**ward, "hospital_id": str(uuid4())})).status_code == 422
+        assert (await second.put(f"{path}/{doctor_id}", json=details)).status_code == 404
+        assert (await second.get(assignable)).json() == []
+        assert (await first.get(assignable)).json() == [{"id": doctor_id, "full_name": details["full_name"], "department": CARDIOLOGY}]
+        assert (await first.put(f"{path}/{doctor_id}", json={**details, "staff_code": "D-55"})).status_code == 200
+        listed = (await first.get(path)).json()
+        assert len(listed) == 2
+        assert next(m for m in listed if m["id"] == doctor_id)["staff_code"] == "D-55"
+        assert len((await second.get(path)).json()) == 1
+        assert (await clinician.post("/api/v1/auth/login", json=credentials)).status_code == 200
+        clinician.headers["X-CSRF-Token"] = clinician.cookies.get("csrf_token") or ""
+        assert (await clinician.get(path)).status_code == 403
+        assert (await clinician.post(path, json=ward)).status_code == 403
+        assert (await clinician.put(f"{path}/{doctor_id}", json=details)).status_code == 403
+
+        legacy = await first.post("/api/v1/auth/signup", json={
+            **credentials, "email": f"{uuid4().hex}@example.org", "full_name": "Existing Doctor", "role": "DOCTOR", "department": GENERAL_MEDICINE,
+        })
+        assert legacy.status_code == 201
+        existing_id = legacy.json()["id"]
+        before = (await first.get(assignable)).json()
+        assert any(m["id"] == existing_id for m in before)
+        assert next(m for m in (await first.get(path)).json() if m["id"] == existing_id)["staff_code"] is None
+        assert (await first.put(f"{path}/{existing_id}", json={**details, "staff_code": "D-55"})).status_code == 409
+        assert (await first.get(assignable)).json() == before
+        assert (await first.put(f"{path}/{existing_id}", json=details)).status_code == 200
+        assert any(m["id"] == existing_id for m in (await first.get(assignable)).json())
+
+        # A conflicting staff ID rolls back the doctor login created in the same request.
+        unused = {"email": f"{uuid4().hex}@example.org", "password": "UnusedStrongPassword!"}
+        assert (await first.post(path, json={**details, **unused, "category": "DOCTOR"})).status_code == 409
+        assert (await clinician.post("/api/v1/auth/login", json=unused)).status_code == 401
+
+        from app.core.security import decode_token
+        first_id = decode_token(first.cookies.get("access_token"))["hospital_id"]
+        second_id = decode_token(second.cookies.get("access_token"))["hospital_id"]
+        runtime = await asyncpg.connect(os.environ["DATABASE_URL"].replace("postgresql+asyncpg:", "postgresql:"))
+        try:
+            assert await runtime.fetchval("SELECT row_security_active('public.staff_directory')")
+            assert await runtime.fetchval("SELECT count(*) FROM staff_directory") == 0
+            async with runtime.transaction():
+                await runtime.execute("SELECT set_config('app.current_hospital_id',$1,true)", second_id)
+                assert await runtime.fetchval("SELECT count(*) FROM staff_directory WHERE hospital_id=$1", first_id) == 0
+                with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                    async with runtime.transaction():
+                        await runtime.execute("INSERT INTO staff_directory(hospital_id,category,staff_code,full_name) "
+                                              "VALUES($1,'NURSE','x','Forbidden')", first_id)
+        finally:
+            await runtime.close()
+
+@DATABASE_TEST
+@pytest.mark.asyncio
+async def test_individual_portals_refresh_and_demo_cutoff():
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="https://test") as client:
+        _, account = await signup(client, "portal")
+        credentials = {"email": account["admin_email"], "password": account["admin_password"]}
+        assert (await client.post("/api/v1/auth/login", json={**credentials, "portal": "doctor"})).status_code == 401
+        assert (await client.post("/api/v1/auth/login", json={**credentials, "portal": "staff"})).status_code == 401
+        assert (await client.post("/api/v1/auth/login", json={**credentials, "portal": "hospital-admin"})).status_code == 200
+        client.headers["X-CSRF-Token"] = client.cookies["csrf_token"]
+        assert (await client.post("/api/v1/auth/refresh")).status_code == 200
+        client.headers["X-CSRF-Token"] = client.cookies["csrf_token"]
+        profile = (await client.get("/api/v1/auth/me")).json()
+        assert profile["role"] == "HOSPITAL_ADMIN"
+        owner = await asyncpg.connect(OWNER_URL)
+        try:
+            assert (await client.put("/api/v1/auth/change-password", json={
+                "old_password": credentials["password"], "new_password": "AnotherStrongPassword!"})).status_code == 200
+            assert (await client.post("/api/v1/auth/refresh")).status_code == 401
+            credentials["password"] = "AnotherStrongPassword!"
+            assert (await client.post("/api/v1/auth/login", json=credentials)).status_code == 200
+            client.headers["X-CSRF-Token"] = client.cookies["csrf_token"]
+            # Model an already-issued session for a seeded identity on an older deployment.
+            demo_email = f"retired-{uuid4().hex}@hms.local"
+            await owner.execute("UPDATE users SET email=$1,tokens_valid_after=NULL WHERE id=$2",
+                                demo_email, profile["id"])
+            assert (await client.get("/api/v1/auth/me")).status_code == 401
+            assert (await client.post("/api/v1/auth/refresh")).status_code == 401
+            denied = await client.post("/api/v1/auth/login", json={**credentials, "email": demo_email})
+            assert denied.status_code == 401 and denied.json()["detail"] == "Invalid username and/or password"
+        finally:
+            await owner.close()
+
+@DATABASE_TEST
+@pytest.mark.parametrize(("role", "portal"), [
+    ("DOCTOR", "doctor"), ("FRONT_DESK", "staff"), ("SUPER_ADMIN", None),
+])
+async def test_portal_role_matrix(role, portal):
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="https://test") as admin, AsyncClient(
+        transport=ASGITransport(app=app), base_url="https://test"
+    ) as actor:
+        _, account = await signup(admin, "portal-roles")
+        credentials = {"email": account["admin_email"], "password": account["admin_password"]}
+        # Only the isolated database owner provisions these synthetic roles.
+        owner = await asyncpg.connect(OWNER_URL)
+        try:
+            await owner.execute("UPDATE users SET role=$1 WHERE email=$2", role, credentials["email"])
+        finally:
+            await owner.close()
+        for entry in ("hospital-admin", "doctor", "staff"):
+            attempt = await actor.post("/api/v1/auth/login", json={**credentials, "portal": entry})
+            assert attempt.status_code == (200 if entry == portal else 401)
+            if entry == portal:
+                assert (await actor.get("/api/v1/auth/me")).json()["role"] == role
+                actor.headers["X-CSRF-Token"] = actor.cookies["csrf_token"]
+                assert (await actor.post("/api/v1/auth/logout")).status_code == 200
+            else:
+                assert "access_token" not in attempt.cookies

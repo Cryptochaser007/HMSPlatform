@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
-import { authApi, encountersApi, patientsApi } from '../services/api';
+import { departmentApi, encountersApi, patientsApi, type AssignableDoctor } from '../services/api';
 import { Encounter, Patient } from '../types';
 import {
   Clock,
@@ -13,13 +12,13 @@ import {
 } from 'lucide-react';
 
 export const Queue: React.FC = () => {
-  const { user } = useAuth();
   const [encounters, setEncounters] = useState<Encounter[]>([]);
   const [patients, setPatients] = useState<Patient[]>([]);
-  const [doctors, setDoctors] = useState<{ id: string; full_name: string }[]>([]);
+  const [doctors, setDoctors] = useState<AssignableDoctor[]>([]);
+  const [departments, setDepartments] = useState<string[]>([]);
+  const [departmentFilter, setDepartmentFilter] = useState('');
+  const visibleDoctors = departmentFilter ? doctors.filter(d => d.department === departmentFilter) : doctors;
   const [loadingDoctors, setLoadingDoctors] = useState(false);
-  const [addingDoctor, setAddingDoctor] = useState(false);
-  const [doctorMessage, setDoctorMessage] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -30,7 +29,6 @@ export const Queue: React.FC = () => {
   const [formData, setFormData] = useState({
     patient_id: '',
     doctor_id: '',
-    department: 'OPD',
     encounter_type: 'OPD',
     chief_complaint: '',
     priority: 'NORMAL',
@@ -65,36 +63,17 @@ export const Queue: React.FC = () => {
     setError(null);
     setLoadingDoctors(true);
     setDoctors([]);
+    setDepartments([]);
+    setDepartmentFilter('');
     setFormData(prev => ({ ...prev, doctor_id: '', chief_complaint: '' }));
     try {
-      setDoctors(await encountersApi.listAssignableDoctors());
+      const [staff, choices] = await Promise.all([encountersApi.listAssignableDoctors(), departmentApi.specialties()]);
+      setDoctors(staff);
+      setDepartments(choices);
     } catch {
       setError('Could not load doctors for this hospital. Close this form and try again.');
     } finally {
       setLoadingDoctors(false);
-    }
-  };
-
-  const handleAddDoctor = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const fields = new FormData(form);
-    setAddingDoctor(true);
-    setDoctorMessage(null);
-    try {
-      await authApi.signup({
-        role: 'DOCTOR',
-        full_name: String(fields.get('name') ?? '').trim(),
-        email: String(fields.get('email') ?? '').trim(),
-        password: String(fields.get('password') ?? ''),
-      });
-      form.reset();
-      setDoctorMessage('Doctor account created. You can now assign this doctor an OPD token.');
-    } catch {
-      setDoctorMessage('Could not create the doctor account. Check the details and try again.');
-    } finally {
-      (form.elements.namedItem('password') as HTMLInputElement).value = '';
-      setAddingDoctor(false);
     }
   };
 
@@ -104,7 +83,8 @@ export const Queue: React.FC = () => {
       setError('Please select or register a patient first.');
       return;
     }
-    if (!doctors.some(doctor => doctor.id === formData.doctor_id)) {
+    const doctor = visibleDoctors.find(item => item.id === formData.doctor_id);
+    if (!doctor?.department) {
       setError('Select an active doctor from this hospital.');
       return;
     }
@@ -112,7 +92,7 @@ export const Queue: React.FC = () => {
     setError(null);
 
     try {
-      await encountersApi.create(formData);
+      await encountersApi.create({ ...formData, department: doctor.department });
       setIsModalOpen(false);
       fetchData();
     } catch (err: any) {
@@ -165,27 +145,6 @@ export const Queue: React.FC = () => {
           Issue OPD Token
         </button>
       </div>
-
-      {user?.role === 'HOSPITAL_ADMIN' && (
-        <details className="mb-4 rounded-xl border border-slate-200 bg-white p-4">
-          <summary className="cursor-pointer text-sm font-semibold">Add a doctor to this hospital</summary>
-          <form onSubmit={handleAddDoctor} className="mt-3 flex flex-wrap items-end gap-3 text-sm">
-            <label>Full name
-              <input name="name" required minLength={2} maxLength={255} className="block rounded border p-2" />
-            </label>
-            <label>Email
-              <input name="email" type="email" required maxLength={255} className="block rounded border p-2" />
-            </label>
-            <label>Initial password
-              <input name="password" type="password" autoComplete="new-password" required minLength={8} maxLength={72} className="block rounded border p-2" />
-            </label>
-            <button type="submit" disabled={addingDoctor} className="rounded bg-slate-800 px-4 py-2 text-white disabled:opacity-50">
-              {addingDoctor ? 'Creating…' : 'Create doctor account'}
-            </button>
-          </form>
-          {doctorMessage && <p role="status" className="mt-2 text-sm">{doctorMessage}</p>}
-        </details>
-      )}
 
       {/* Queue Table */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
@@ -315,19 +274,15 @@ export const Queue: React.FC = () => {
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 uppercase mb-1">
-                    Department *
+                    Filter by department
                   </label>
                   <select
-                    value={formData.department}
-                    onChange={(e) => setFormData({ ...formData, department: e.target.value })}
+                    aria-label="Filter by department" value={departmentFilter}
+                    onChange={e => { setDepartmentFilter(e.target.value); setFormData(prev => ({ ...prev, doctor_id: '' })); }}
                     className="w-full text-sm border border-slate-300 rounded-lg p-2 focus:ring-2 focus:ring-amber-500 focus:outline-none"
                   >
-                    <option value="OPD">OPD</option>
-                    <option value="General Medicine">General Medicine</option>
-                    <option value="Cardiology">Cardiology</option>
-                    <option value="Orthopedics">Orthopedics</option>
-                    <option value="Pediatrics">Pediatrics</option>
-                    <option value="Gynecology">Gynecology</option>
+                    <option value="">All</option>
+                    {departments.map(name => <option key={name}>{name}</option>)}
                   </select>
                 </div>
                 <div>
@@ -335,17 +290,17 @@ export const Queue: React.FC = () => {
                     Assigned Doctor *
                   </label>
                   <select
-                    value={formData.doctor_id}
+                    aria-label="Assigned doctor" value={formData.doctor_id}
                     onChange={(e) => setFormData({ ...formData, doctor_id: e.target.value })}
                     required
-                    disabled={loadingDoctors || doctors.length === 0}
+                    disabled={loadingDoctors || visibleDoctors.length === 0}
                     className="w-full text-sm border border-slate-300 rounded-lg p-2 focus:ring-2 focus:ring-amber-500 focus:outline-none"
                   >
                     <option value="">{loadingDoctors ? 'Loading doctors…' : 'Choose a doctor'}</option>
-                    {doctors.map(doctor => <option key={doctor.id} value={doctor.id}>{doctor.full_name}</option>)}
+                    {visibleDoctors.map(doctor => <option key={doctor.id} value={doctor.id} disabled={!doctor.department}>{doctor.full_name}{!doctor.department && ' — department needed'}</option>)}
                   </select>
-                  {!loadingDoctors && doctors.length === 0 && (
-                    <p className="mt-1 text-xs text-slate-600">Ask a hospital administrator to add an active doctor.</p>
+                  {!loadingDoctors && visibleDoctors.length === 0 && (
+                    <p className="mt-1 text-xs text-slate-600">No active doctors in this view. Choose another department or update Doctors &amp; Staff.</p>
                   )}
                 </div>
               </div>
