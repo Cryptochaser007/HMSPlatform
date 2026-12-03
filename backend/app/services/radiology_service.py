@@ -9,6 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.radiology import RadiologyOrder, RadiologyOrderStatus, RadiologyReport
 from app.schemas.radiology import RadiologyOrderCreate, RadiologyOrderUpdate, RadiologyReportCreate
+from app.services.billing_service import TENANT, billing_service
 from app.utils.helpers import generate_accession_number
 
 
@@ -18,6 +19,17 @@ class RadiologyService:
     async def create_order(
         self, db: AsyncSession, data: RadiologyOrderCreate, ordered_by: str
     ) -> RadiologyOrder:
+        await billing_service.lock_patient_encounter(db, data.encounter_id, data.patient_id)
+        if data.order_id:
+            previous = await db.scalar(select(RadiologyOrder).where(
+                RadiologyOrder.id == str(data.order_id), RadiologyOrder.hospital_id == TENANT
+            ))
+            if previous:
+                if (previous.encounter_id, previous.patient_id, previous.modality, previous.body_part) != (
+                    data.encounter_id, data.patient_id, data.modality, data.body_part
+                ) or previous.is_deleted:
+                    raise HTTPException(409, "Radiology order ID already used")
+                return previous
         accession_no = generate_accession_number()
         order = RadiologyOrder(
             encounter_id=data.encounter_id,
@@ -32,6 +44,8 @@ class RadiologyService:
             scheduled_at=data.scheduled_at,
             accession_number=accession_no,
         )
+        if data.order_id:
+            order.id = str(data.order_id)
         db.add(order)
         await db.flush()
         await db.refresh(order)

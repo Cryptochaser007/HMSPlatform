@@ -19,6 +19,7 @@ export interface User {
   phone?: string;
   is_active: boolean;
   is_verified: boolean;
+  has_inhouse_pharmacy?: boolean;
 }
 
 export interface AuthTokens {
@@ -66,6 +67,7 @@ export interface Encounter {
   department: string;
   room_number?: string;
   chief_complaint?: string;
+  follow_up_date?: string;
   priority: 'NORMAL' | 'URGENT' | 'EMERGENCY';
   created_at: string;
   patient?: Patient;
@@ -92,24 +94,42 @@ export interface ClinicalNote {
   objective?: string;
   assessment?: string;
   plan?: string;
-  vitals?: Vitals;
+  vitals?: RecordedVitals;
   created_at?: string;
 }
 
+export type RecordedVitals = Omit<Vitals, 'systolic' | 'diastolic'> & { bp_systolic?: number; bp_diastolic?: number };
+export type MealTiming = 'Before Food' | 'After Food' | 'With Water';
+export type AllergyReview = {
+  warnings: { drug_id?: string | null; drug_name: string; recorded_allergy: string }[];
+  allergy_review: string | null;
+};
+
 export interface PrescriptionItem {
   drug_name: string;
+  drug_id?: string;
+  snomed_ct_code?: string | null;
   dosage: string;
   frequency: string;
+  route?: string;
   duration_days: number;
+  quantity?: number;
   instructions?: string;
+  meal_timing?: MealTiming[];
+  is_substitutable?: boolean;
 }
 
 export interface Prescription {
   id?: string;
   encounter_id: string;
+  status?: string;
   patient_id: string;
   items: PrescriptionItem[];
   notes?: string;
+  warnings?: AllergyReview['warnings'];
+  allergy_review?: string | null;
+  signed_at?: string | null;
+  clinical_context?: { diagnosis?: string; icd10_codes: string[]; vitals?: RecordedVitals; follow_up_date?: string };
 }
 
 export interface AbhaProfile {

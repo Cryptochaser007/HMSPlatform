@@ -1,5 +1,6 @@
 import React from 'react';
 import { NavLink } from 'react-router-dom';
+import { useAbdmEnabled } from '../../context/AbdmAvailability';
 import { useAuth } from '../../context/AuthContext';
 import {
   LayoutDashboard,
@@ -12,10 +13,13 @@ import {
   Sliders,
   Bed,
   Lock,
+  CalendarDays,
+  Pill,
 } from 'lucide-react';
 
-export const Sidebar: React.FC = () => {
+export const Sidebar: React.FC<{ onNavigate?: () => void }> = ({ onNavigate }) => {
   const { user } = useAuth();
+  const abdmEnabled = useAbdmEnabled();
 
   const navItems = [
     {
@@ -60,6 +64,10 @@ export const Sidebar: React.FC = () => {
       allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'DOCTOR', 'FRONT_DESK', 'NURSE'],
     },
     {
+      name: 'Appointments & Visits', path: '/appointments', icon: CalendarDays,
+      allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'DOCTOR', 'FRONT_DESK', 'NURSE'],
+    },
+    {
       name: 'Doctor Consultation (EMR)',
       path: '/emr',
       shortcut: 'Alt+E',
@@ -67,11 +75,23 @@ export const Sidebar: React.FC = () => {
       allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'DOCTOR'],
     },
     {
+      name: 'IPD Command Center', path: '/ipd', icon: Bed,
+      allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'DOCTOR', 'NURSE', 'FRONT_DESK', 'BILLING_CLERK', 'LAB_TECHNICIAN'],
+    },
+    {
       name: 'Inpatient Beds & Wards',
       path: '/wards',
       shortcut: 'Alt+W',
       icon: Bed,
       allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'DOCTOR', 'NURSE', 'FRONT_DESK'],
+    },
+    {
+      name: 'Billing', path: '/billing', icon: CreditCard,
+      allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'BILLING_CLERK', 'FRONT_DESK', 'PHARMACIST'],
+    },
+    {
+      name: 'Pharmacy', path: '/pharmacy', icon: Pill,
+      allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'PHARMACIST', 'DOCTOR'],
     },
     {
       name: 'RBAC Permission Matrix',
@@ -95,41 +115,39 @@ export const Sidebar: React.FC = () => {
   const currentRole = user?.role || 'DOCTOR';
 
   return (
-    <aside className="w-64 bg-slate-900 text-slate-300 flex flex-col shrink-0 min-h-[calc(100vh-4rem)] border-r border-slate-800">
-      <div className="p-4 space-y-1">
-        <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider px-3 mb-2 flex items-center justify-between">
-          <span>Clinical Navigation</span>
-          <span className="text-[10px] text-brand-400 font-mono">{currentRole}</span>
-        </div>
+    <aside className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto bg-slate-950 text-slate-200 lg:w-[15.5rem]">
+      <nav aria-label="Primary navigation" className="space-y-1 px-3 pb-4 pt-5">
+        <p className="mb-3 px-3 text-xs font-semibold uppercase tracking-wide text-slate-400">Workspace</p>
         {navItems.map((item) => {
           const isAllowed = item.allowedRoles.includes(currentRole);
-          if (item.path === '/staff' && !isAllowed) return null;
+          if (['/staff', '/billing', '/appointments', '/pharmacy'].includes(item.path) && !isAllowed) return null;
 
           return (
             <NavLink
               key={item.path}
               to={item.path}
               end={item.path === '/'}
+              onClick={onNavigate}
               className={({ isActive }) =>
-                `flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+                `group flex min-h-11 items-center justify-between gap-2 rounded-lg border-l-2 px-3 py-2 text-sm font-medium transition-colors duration-200 ${
                   isActive
-                    ? 'bg-brand-600 text-white shadow-sm'
+                    ? 'border-sky-300 bg-sky-400/15 text-white'
                     : isAllowed
-                    ? 'text-slate-400 hover:text-white hover:bg-slate-800/60'
-                    : 'text-slate-600 hover:text-slate-400 hover:bg-slate-800/30'
+                    ? 'border-transparent text-slate-300 hover:bg-slate-800 hover:text-white'
+                    : 'border-transparent text-slate-400 hover:bg-slate-800/60'
                 }`
               }
             >
               <div className="flex items-center gap-3">
                 <item.icon className="w-4 h-4 shrink-0" />
-                <span className={!isAllowed ? 'line-through opacity-70' : ''}>{item.name}</span>
+                <span className={isAllowed ? '' : 'opacity-80'}>{item.name}</span>
               </div>
               <div className="flex items-center gap-1.5">
                 <span className="text-[9px] font-mono opacity-50 hidden group-hover:inline">
                   {item.shortcut}
                 </span>
                 {!isAllowed && (
-                  <span title="Restricted for this role under DPDP">
+                  <span title="Restricted for this role">
                     <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                   </span>
                 )}
@@ -137,17 +155,12 @@ export const Sidebar: React.FC = () => {
             </NavLink>
           );
         })}
-      </div>
+      </nav>
 
-      <div className="mt-auto p-4 border-t border-slate-800 space-y-3">
-        <div className="bg-slate-800/70 p-3 rounded-lg border border-slate-700/60">
-          <div className="flex items-center gap-2 text-xs text-emerald-400 font-semibold mb-1">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-            Cloud API Active
-          </div>
-          <p className="text-[11px] text-slate-400">
-            Connected to Supabase PostgreSQL in Mumbai (`ap-south-1`).
-          </p>
+      <div className="mt-auto space-y-3 border-t border-slate-800 p-4">
+        <div className="flex items-center gap-2 rounded-lg bg-slate-900 px-3 py-2.5 text-xs font-medium text-slate-300">
+          <span className={`h-2 w-2 rounded-full ${abdmEnabled ? 'bg-emerald-400' : 'bg-slate-400'}`} aria-hidden="true" />
+          {abdmEnabled ? 'ABHA enabled' : 'ABHA unavailable'}
         </div>
 
         <a

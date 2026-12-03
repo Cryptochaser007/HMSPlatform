@@ -1,0 +1,508 @@
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { BedDouble, ChevronDown, ChevronUp, RefreshCw } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { ipdApi } from '../api';
+import { ClinicalStatus, ClearSelection, EmptyState, Skeleton, StatusPill } from '../components/ui/ClinicalUI';
+import { cardFocusState, FocusCard, useFocusGroup, useSelectionEscape } from '../components/ui/FocusCard';
+import { useAuth } from '../context/AuthContext';
+
+type Bed = { id: string; bed_number: string; ward: string; floor: number; bed_type: string; status: string; admission_id: string | null; daily_charge: number };
+type Entry = { id: string; name: string; price: number; registration_number: string; department: string; full_name: string };
+type Bill = {
+  bill_number: string; total_amount: number; estimated_unposted_stay: number; billing_stopped_at: string | null;
+  items: { id: string; description: string; total: number; ipd_charge_code: string; is_package_included: boolean; ipd_unpriced: boolean }[];
+  payers: { payer: string; share_bps: number; paid: number; allocated: number }[];
+};
+type Info = Record<string, string | number | null>;
+type Identity = { id: string; full_name: string; registration_number: string };
+type Template = { id: string | null; specialty: string; sections: string[] };
+type Draft = {
+  notes?: { assessment?: string; subjective?: string; objective?: string; plan?: string; icd_codes?: string[] }[];
+  labs?: Info[]; radiology?: Info[]; medication?: Info[];
+  summary_payload?: { specialty: string; sections: Record<string,string> };
+};
+type Field = { key: string; label: string; choices?: [string,string][]; type?: string; optional?: boolean; initial?: string };
+type Values = Record<string,string>;
+
+const button = 'clinical-button';
+const primary = 'clinical-primary';
+const input = 'clinical-field';
+const human = (value: string) => value.toLowerCase().replace(/_/g,' ').replace(/^./,c=>c.toUpperCase());
+const money = (amount: number) => new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR'}).format(amount);
+const options = (items: string[]): [string,string][] => items.map(v=>[v,human(v)]);
+const payers = ['SELF_PAY','INSURANCE_TPA','CORPORATE'];
+const showTime = (value: string | number | null) => value ? new Date(value).toLocaleString() : '—';
+
+function Panel({title,children}: {title: string; children: ReactNode}) {
+  return <section className="clinical-surface min-w-0 space-y-4 p-4 sm:p-5"><h3 className="border-b border-slate-100 pb-3 text-base font-semibold text-slate-900">{title}</h3>{children}</section>;
+}
+function Form({fields,caption,busy,onSubmit}: {fields: Field[]; caption: string; busy: boolean; onSubmit: (data: Values) => void}) {
+  function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    onSubmit(Object.fromEntries(new FormData(e.currentTarget)) as Values);
+  }
+  return <form onSubmit={submit} className="grid min-w-0 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3 sm:grid-cols-2">
+    {fields.map(f=><label key={f.key} className="text-sm font-medium">{f.label}
+      {f.choices ? <select className={input} name={f.key} required={!f.optional} defaultValue={f.initial ?? ''}>
+        <option value="">{f.optional ? 'None' : 'Choose'}</option>{f.choices.map(([id,name])=><option key={id} value={id}>{name}</option>)}
+      </select> : <input className={input} name={f.key} type={f.type ?? 'text'} step={f.type==='number' ? 'any' : undefined} required={!f.optional} defaultValue={f.initial}/>}
+    </label>)}
+    <div className="sm:col-span-2"><button className={primary} disabled={busy}>{caption}</button></div>
+  </form>;
+}
+function message(err: unknown) {
+  const detail=(err as { response?: { data?: { detail?: unknown } } }).response?.data?.detail;
+  return typeof detail==='string' ? detail : 'Request failed. Check the entered values and try again.';
+}
+
+export function IPDCenter() {
+  const { user } = useAuth();
+  const [query] = useSearchParams();
+  const requestedEncounter = query.get("encounter");
+  const requestedPatient = query.get("patient");
+  const role = user?.role ?? '';
+  const admin = ['HOSPITAL_ADMIN','SUPER_ADMIN'].includes(role);
+  const doctor = role==='DOCTOR';
+  const nurse = role==='NURSE';
+  const finance = admin || doctor || ['BILLING_CLERK','FRONT_DESK','PHARMACIST'].includes(role);
+  const billing = admin || role==='BILLING_CLERK';
+  const supply = nurse || role==='LAB_TECHNICIAN' || role==='SUPER_ADMIN';
+  const clinical = admin || doctor || nurse;
+  const intake = admin || doctor || role==='FRONT_DESK';
+  const transfer = admin || doctor || nurse;
+  const manageBed = admin || nurse || role==='FRONT_DESK';
+  const [tab,setTab] = useState('Census');
+  const [beds,setBeds] = useState<Bed[]>([]);
+  const [inventoryReady,setInventoryReady] = useState(false);
+  const [drawerOpen,setDrawerOpen] = useState(true);
+  const wardFocus = useFocusGroup();
+  const packageFocus = useFocusGroup();
+  const doseFocus = useFocusGroup();
+  const surgeryFocus = useFocusGroup();
+  const [selected,setSelected] = useState<Bed | null>(null);
+  const [target,setTarget] = useState('');
+  const [reason,setReason] = useState('');
+  const [filter,setFilter] = useState({ward:'',floor:'',bed_type:''});
+  const [candidates,setCandidates] = useState<Entry[]>([]);
+  const [packages,setPackages] = useState<Entry[]>([]);
+  const [clinicians,setClinicians] = useState<Entry[]>([]);
+  const [bill,setBill] = useState<Bill | null>(null);
+  const [preauth,setPreauth] = useState<Info | null>(null);
+  const [coverage,setCoverage] = useState<{aid:string; policy:Info | null} | null>(null);
+  const [alerts,setAlerts] = useState<Info[]>([]);
+  const [doses,setDoses] = useState<Info[]>([]);
+  const [medication,setMedication] = useState<Info[]>([]);
+  const [surgery,setSurgery] = useState<Info[]>([]);
+  const [vitals,setVitals] = useState<Info[]>([]);
+  const [templates,setTemplates] = useState<Template[]>([]);
+  const [draft,setDraft] = useState<Draft | null>(null);
+  const [template,setTemplate] = useState<Template | null>(null);
+  const [error,setError] = useState('');
+  const [notice,setNotice] = useState('');
+  const [busy,setBusy] = useState(false);
+  const [identity,setIdentity] = useState<Identity | null>(null);
+  const refreshVersion = useRef(0);
+  const mutationPending = useRef(false);
+  const aid = selected?.admission_id;
+  const patientInsurance = coverage?.aid === aid ? coverage?.policy : null;
+  const verified = identity?.id === aid;
+  const path = '/admissions/'+aid;
+
+  async function refresh() {
+    const version = ++refreshVersion.current;
+    const current = () => version === refreshVersion.current;
+    const [updated,patient] = await Promise.all([
+      ipdApi.read<Bed[]>('/beds'), aid ? ipdApi.read<Identity>(path) : Promise.resolve(null),
+    ]);
+    if (!current()) return;
+    setBeds(updated);
+    setInventoryReady(true);
+    setIdentity(patient);
+    if (selected) setSelected(updated.find(b=>aid && b.admission_id===aid) ?? updated.find(b=>b.id===selected.id) ?? null);
+    if (intake && tab==='Census') {
+      const [visits,catalog] = await Promise.all([
+        ipdApi.read<Entry[]>('/admission-candidates', requestedPatient ? {patient_id:requestedPatient} : undefined),
+        ipdApi.read<Entry[]>('/packages'),
+      ]);
+      if (current()) {setCandidates(visits);setPackages(catalog);}
+    }
+    if (tab==='Billing' && finance) {
+      const feed = await ipdApi.read<Info[]>('/billing-alerts');
+      if (!current()) return;
+      setAlerts(feed);
+      if (aid) {
+        const [current,approval,coverage] = await Promise.all([
+          ipdApi.read<Bill>(path+'/bill'),ipdApi.read<Info | null>(path+'/preauth'),
+          billing ? ipdApi.read<Info | null>(path+'/patient-insurance') : Promise.resolve(null),
+        ]);
+        if (version === refreshVersion.current) {setBill(current);setPreauth(approval);setCoverage({aid,policy:coverage});}
+      }
+    }
+    if (!aid || !clinical) return;
+    if (tab==='Medication') {
+      const [grid,items] = await Promise.all([ipdApi.read<Info[]>(path+'/emar'),ipdApi.read<Info[]>(path+'/prescription-items')]);
+      if (current()) {setDoses(grid);setMedication(items);}
+    }
+    if (tab==='OT & ICU') {
+      const [procedures,readings] = await Promise.all([ipdApi.read<Info[]>(path+'/ot'),ipdApi.read<Info[]>(path+'/icu')]);
+      if (!current()) return;
+      setSurgery(procedures);setVitals(readings);
+      if (doctor) {
+        const roster = await ipdApi.read<Entry[]>('/clinicians');
+        if (current()) setClinicians(roster);
+      }
+    }
+    if (tab==='Discharge') {
+      const [choices,data] = await Promise.all([ipdApi.read<Template[]>('/discharge-templates'),ipdApi.read<Draft>(path+'/discharge')]);
+      if (current()) {setTemplates(choices);setDraft(data);}
+    }
+  }
+
+  useEffect(()=>{
+    setBill(null);setPreauth(null);setDoses([]);setMedication([]);setSurgery([]);setVitals([]);setDraft(null);setTemplate(null);
+    setError('');
+    void refresh().catch(e=>setError(message(e)));
+    const timer = window.setInterval(() => {
+      if (tab === 'Census' && document.visibilityState === 'visible' && !mutationPending.current) {
+        void refresh().catch(e=>setError(message(e)));
+      }
+    }, 20000);
+    return () => { window.clearInterval(timer); refreshVersion.current++; };
+  },[aid,tab,role]);
+
+  async function act(method: 'post' | 'put', url: string, data: object | undefined, result: string) {
+    if (mutationPending.current) return;
+    mutationPending.current = true;
+    const version = refreshVersion.current;
+    setBusy(true);setError('');setNotice('');
+    try {
+      await ipdApi.write(method,url,data);
+      if (version === refreshVersion.current) {setNotice(result);await refresh();}
+    }
+    catch (e) { setError(message(e)); }
+    finally { mutationPending.current = false; setBusy(false); }
+  }
+  const post=(url: string,data: object | undefined, result: string)=>void act('post',url,data,result);
+  const put=(url: string,data: object, result: string)=>void act('put',url,data,result);
+  function clearBed() {
+    if (mutationPending.current) return;
+    if (aid) refreshVersion.current++;
+    setSelected(null);
+    setIdentity(null);
+    setTarget('');
+    setReason('');
+    setNotice('');
+    packageFocus.clear();
+  }
+  useSelectionEscape(Boolean(selected) && !busy && !packageFocus.selected && !doseFocus.selected && !surgeryFocus.selected, clearBed);
+
+  useEffect(() => {
+    doseFocus.clear();
+    surgeryFocus.clear();
+  }, [aid,tab]);
+
+  function choose(b: Bed) {
+    if (b.admission_id !== aid) refreshVersion.current++;
+    if (b.id !== selected?.id) packageFocus.clear();
+    setSelected(b);
+    setDrawerOpen(true);
+    setTarget('');
+    setReason('');
+    setNotice('');
+    wardFocus.clear();
+  }
+  const visible = beds.filter(b=>Object.entries(filter).every(([key,value])=>!value || String(b[key as keyof Bed])===value));
+  const bedChoices: [string,string][] = beds.filter(b=>b.status==='AVAILABLE').map(b=>[b.id,b.ward+' · '+b.bed_number]);
+  const tabs = ['Census',...(finance?['Billing']:[]),...(clinical?['Medication','OT & ICU','Discharge']:[])];
+
+  return <div className="space-y-5 text-slate-900 tabular-nums">
+    <header className="clinical-pagebar">
+      <div className="flex min-w-0 items-start gap-3">
+        <div className="rounded-xl bg-sky-100 p-3 text-sky-800"><BedDouble size={24} aria-hidden="true" /></div>
+        <div className="min-w-0">
+          <h1>IPD Command Center</h1>
+          <p className="mt-1 text-sm text-slate-600">{selected ? selected.ward+' · '+selected.bed_number : 'Select a bed to open its inpatient workflow.'}</p>
+          {aid && verified && identity && <p className="mt-2 text-sm font-semibold">{identity.full_name} <span className="ml-1 text-sky-800">UHID {identity.registration_number}</span></p>}
+        </div>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {selected && tab==='Census' && <a className={button+' xl:hidden'} href="#bed-inspector">View bed actions</a>}
+        {selected && <ClearSelection onClick={clearBed} disabled={busy} />}
+        <button className={button} disabled={busy} onClick={()=>void refresh().catch(e=>setError(message(e)))}><RefreshCw size={16} aria-hidden="true"/> Refresh</button>
+      </div>
+    </header>
+    <nav className="clinical-tabs" aria-label="Inpatient workflows">
+      {tabs.map(t=><button key={t} aria-pressed={tab===t} disabled={busy} onClick={()=>setTab(t)}>{t}</button>)}
+    </nav>
+    {error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-900">{error}</p>}
+    {notice && <p role="status" className="rounded-lg bg-emerald-50 p-3 text-sm text-emerald-900">{notice}</p>}
+    {tab==='Census' && <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.7fr)_minmax(19rem,1fr)]">
+      <Panel title="Ward and floor map">
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <StatusPill tone="positive">{beds.filter(b => b.status === 'AVAILABLE').length} available</StatusPill>
+          <StatusPill tone="info">{beds.filter(b => b.status === 'OCCUPIED').length} occupied</StatusPill>
+          <StatusPill tone="warning">{beds.filter(b => ['HOUSEKEEPING','CLEANING'].includes(b.status)).length} in turnover</StatusPill>
+          {wardFocus.selected && <ClearSelection onClick={wardFocus.clear} />}
+        </div>
+        <div className="grid gap-2 sm:grid-cols-3">{(['ward','floor','bed_type'] as const).map(k=><label key={k} className="text-sm">{human(k)}
+          <select className={input} value={filter[k]} onChange={e=>setFilter({...filter,[k]:e.target.value})}><option value="">All</option>
+            {[...new Set(beds.map(b=>String(b[k])))].map(v=><option key={v}>{v}</option>)}</select>
+        </label>)}</div>
+        {!inventoryReady && !error && <Skeleton label="Loading ward map" rows={4} />}
+        {inventoryReady && !visible.length && <EmptyState title="No beds in this view">Choose a different ward, floor, or bed type.</EmptyState>}
+        {[...new Set(visible.map(b=>b.ward))].map(ward => {
+          const wardBeds = visible.filter(b=>b.ward===ward);
+          return <section key={ward} {...cardFocusState(wardFocus.selected,ward)} className="focus-surface space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <h4>
+              <FocusCard itemId={ward} selectedId={wardFocus.selected} visual="trigger" onSelect={wardFocus.toggle}
+                className="flex w-full items-center justify-between gap-3 rounded-lg px-2 text-sm font-semibold">
+                <span>{ward}</span><span className="text-xs font-medium text-slate-600">Floor {wardBeds[0].floor} · {wardBeds.length} beds</span>
+              </FocusCard>
+            </h4>
+            <div className="grid grid-cols-2 gap-2 md:grid-cols-3">
+              {wardBeds.map(b => <FocusCard key={b.id} itemId={b.id} selectedId={selected?.id ?? null}
+                onSelect={()=>selected?.id===b.id ? clearBed() : choose(b)}
+                className="min-h-24 space-y-2 rounded-xl border border-slate-200 bg-white p-3 shadow-sm"
+                draggable={!busy && transfer && !!b.admission_id}
+                onDragStart={e=>e.dataTransfer.setData('text/plain',b.id)}
+                onDragOver={e=>{if(transfer && b.status==='AVAILABLE')e.preventDefault();}}
+                onDrop={e=>{
+                  e.preventDefault();
+                  const source=beds.find(bed=>bed.id===e.dataTransfer.getData('text/plain'));
+                  if(!busy && transfer && source?.admission_id && b.status==='AVAILABLE'){choose(source);setTarget(b.id);}
+                }}
+                disabled={busy}>
+                <span className="block text-base font-bold">{b.bed_number}</span>
+                <ClinicalStatus value={b.status} />
+                <span className="block text-xs text-slate-600">{human(b.bed_type)}</span>
+              </FocusCard>)}
+            </div>
+          </section>;
+        })}
+      </Panel>
+      <aside id="bed-inspector" className="clinical-surface min-w-0 scroll-mt-20 xl:sticky xl:top-20" aria-label="Bed inspection">
+        <div className="flex items-center justify-between gap-3 border-b border-slate-200 p-4">
+          <div><h3 className="font-semibold">Bed inspector</h3>{selected && <p className="text-sm font-medium text-slate-700">{selected.bed_number} · {selected.ward}</p>}</div>
+          {selected && <button type="button" className={button} aria-expanded={drawerOpen} aria-controls="ipd-inspection-panel" onClick={()=>setDrawerOpen(open=>!open)}>
+            {drawerOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />} {drawerOpen ? 'Collapse' : 'Expand'}
+          </button>}
+        </div>
+        <div id="ipd-inspection-panel" hidden={Boolean(selected) && !drawerOpen} className="space-y-4 p-4 xl:max-h-[calc(100vh-9rem)] xl:overflow-y-auto">
+        {!selected && <EmptyState title="Select a bed">Admission, transfer, and turnaround controls appear here.</EmptyState>}
+        {selected && <ClinicalStatus value={selected.status} />}
+        {selected?.status==='AVAILABLE' && intake && <>
+          {packages.length>0 && <section className="space-y-2" aria-label="Care package selection">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-sm font-semibold">Care package <span className="font-normal text-slate-600">(optional)</span></h4>
+              {packageFocus.selected && <ClearSelection onClick={packageFocus.clear} disabled={busy} />}
+            </div>
+            {packages.map(p=><FocusCard key={p.id} itemId={p.id} selectedId={packageFocus.selected} onSelect={packageFocus.toggle} disabled={busy}
+              className="flex w-full justify-between gap-2 rounded-lg border border-slate-200 bg-white p-3 text-sm">
+              <span>{p.name}</span><strong>{money(p.price)}</strong>
+            </FocusCard>)}
+          </section>}
+          {requestedPatient && candidates.length === 0 ? <div className="space-y-2 text-sm">
+            <p>This patient has no active encounter eligible for admission.</p>
+            <Link className={button} to={'/queue?patient='+encodeURIComponent(requestedPatient)+'&new=1'}>New OPD visit</Link>
+          </div> : <Form key={requestedPatient || requestedEncounter || 'admit'} caption="Admit from encounter" busy={busy}
+            fields={[{key:'encounter_id',label:'Active OPD or emergency encounter',initial:requestedEncounter ?? (requestedPatient && candidates.length === 1 ? candidates[0].id : undefined),choices:candidates.map(c=>[c.id,c.registration_number+' · '+c.department])}]}
+            onSubmit={v=>post('/admissions',{...v,bed_id:selected.id,package_id:packageFocus.selected},'Admission opened.')}/>
+          }
+        </>}
+        {aid && verified && transfer && <form className="space-y-2" onSubmit={e=>{e.preventDefault();post(path+'/transfers',{bed_id:target,reason},'Transfer recorded.');}}>
+          <label className="block text-sm">Destination bed<select className={input} required value={target} onChange={e=>setTarget(e.target.value)}><option value="">Choose a bed</option>{bedChoices.map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
+          <label className="block text-sm">Transfer reason<input className={input} required value={reason} onChange={e=>setReason(e.target.value)}/></label>
+          <button className={primary} disabled={busy}>Confirm transfer</button>
+        </form>}
+        {selected && manageBed && selected.status!=='OCCUPIED' && <div className="flex flex-wrap gap-2">
+          {(selected.status==='HOUSEKEEPING'?['CLEANING']:selected.status==='CLEANING'?['COMPLETE']:['AVAILABLE','RESERVED','MAINTENANCE'].filter(s=>s!==selected.status)).map(s=>
+            <button key={s} className={button} disabled={busy} onClick={()=>put('/beds/'+selected.id+'/status',{status:s},'Bed status updated.')}>{s==='CLEANING'?'Start cleaning':s==='COMPLETE'?'Mark clean':'Set '+human(s).toLowerCase()}</button>)}
+        </div>}
+        {billing && selected && <Form key={selected.id} caption="Save daily rates" busy={busy}
+          fields={[{key:'bed_daily',label:'Bed per day (₹)',type:'number',initial:String(selected.daily_charge)},{key:'nursing_daily',label:'Nursing per day (₹)',type:'number'}]}
+          onSubmit={v=>put('/beds/'+selected.id+'/tariff',v,'Tariff saved for future bed stays.')}/>}
+        {aid && verified && supply && <Form caption="Log supply usage" busy={busy} fields={[{key:'code',label:'Supply code'},{key:'quantity',label:'Quantity',type:'number'}]}
+          onSubmit={v=>post(path+'/supplies',{...v,event_id:crypto.randomUUID()},'Supply usage recorded.')}/>}
+        </div>
+      </aside>
+    </div>}
+    {tab!=='Census' && !aid && <EmptyState title="Select an occupied bed in Census">Verify the patient's name and UHID before using the bedside tools.</EmptyState>}
+    {tab!=='Census' && aid && !verified && !error && <Skeleton label="Loading the admission" />}
+
+{tab==='Billing' && <div className="space-y-4">
+      {billing && <Panel title="Billing configuration">
+        <details><summary>Define charge tariff</summary><Form caption="Save tariff" busy={busy} fields={[{key:'code',label:'Charge code (for example SUPPLY:SYRINGE)'},{key:'price',label:'Price (₹)',type:'number'}]} onSubmit={v=>put('/charge-tariffs',v,'Tariff saved.')}/></details>
+        <details><summary>Create a care package</summary><Form caption="Create package" busy={busy} fields={[{key:'name',label:'Package name'},{key:'price',label:'Price (₹)',type:'number'},{key:'codes',label:'Included charge codes, comma-separated',optional:true}]}
+          onSubmit={v=>post('/packages',{name:v.name,price:v.price,inclusion_codes:v.codes.split(',').map(s=>s.trim()).filter(Boolean)},'Care package created.')}/></details>
+      </Panel>}
+      {alerts.length>0 && <Panel title="Pre-authorization notifications"><ul className="space-y-2 text-sm">{alerts.map(a=><li key={String(a.preauth_id)+a.threshold} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3">
+        <span>Case <span className="font-mono">{String(a.admission_id).slice(0,8)}</span></span>
+        <StatusPill tone={Number(a.threshold)>=100?'danger':'warning'}>{a.threshold===100?'Approved cap exceeded':a.threshold+'% of approved cap reached'}</StatusPill>
+      </li>)}</ul></Panel>}
+      {aid && verified && bill && <><Panel title="Running bill">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="rounded-xl bg-sky-50 p-4"><p className="text-sm text-sky-900">Posted charges</p><strong className="text-2xl">{money(bill.total_amount)}</strong></div>
+          <div className="rounded-xl bg-slate-100 p-4"><p className="text-sm text-slate-700">Current stay estimate</p><strong className="text-2xl">{money(bill.estimated_unposted_stay)}</strong></div>
+        </div>
+        <p className="text-sm text-slate-600">{bill.bill_number}</p>
+        <div className="overflow-x-auto"><table className="clinical-table">
+          <thead><tr><th className="px-3 py-2.5">Charge</th><th className="px-3 py-2.5 text-right">Amount</th></tr></thead>
+          <tbody>{bill.items.map(i=><tr key={i.id}>
+            <td className="px-3 py-3"><span className="font-medium">{i.description}</span><span className="block text-xs text-slate-600">{i.ipd_charge_code}</span></td>
+            <td className="px-3 py-3 text-right">{i.ipd_unpriced?<StatusPill tone="warning">Tariff required</StatusPill>:i.is_package_included?<StatusPill tone="positive">Included in package</StatusPill>:money(i.total)}</td>
+          </tr>)}</tbody>
+        </table></div>
+        <div className="grid gap-2 sm:grid-cols-3">{bill.payers.map(p=><div key={p.payer} className="rounded-xl border border-slate-200 p-3 text-sm">
+          <h4 className="mb-2 font-semibold">{human(p.payer)}</h4>
+          <p className="flex justify-between gap-2">Allocated <strong>{money(p.allocated)}</strong></p>
+          <p className="flex justify-between gap-2">Received <strong>{money(p.paid)}</strong></p>
+        </div>)}</div>
+        {billing && <details><summary>Set payer percentages</summary>
+          <Form caption="Save payer shares" busy={busy} fields={payers.map(p=>({key:p,label:human(p)+' %',type:'number',initial:String((bill.payers.find(x=>x.payer===p)?.share_bps??0)/100)}))}
+            onSubmit={v=>put(path+'/payer-splits',{shares:Object.fromEntries(Object.entries(v).map(([p,value])=>[p,Math.round(Number(value)*100)]))},'Payer shares saved.')}/>
+        </details>}
+        {!doctor && <details><summary>Record payment</summary>
+          <Form caption="Record payer payment" busy={busy} fields={[{key:'payer',label:'Payer',choices:options(bill.payers.filter(p=>p.share_bps>0).map(p=>p.payer))},{key:'amount',label:'Received (₹)',type:'number'},{key:'payment_method',label:'Method',choices:options(['CASH','UPI','CARD','NEFT','INSURANCE','CHEQUE'])}]}
+            onSubmit={v=>post(path+'/payments',{...v,payment_id:crypto.randomUUID()},'Payment recorded.')}/>
+        </details>}
+        {billing && !bill.billing_stopped_at && <button className={button} disabled={busy} onClick={()=>post(path+'/settlement',undefined,'Ledger closed. Clear payer balances before discharge.')}>Close billing for discharge</button>}
+        {billing && bill.billing_stopped_at && <button className={button} disabled={busy} onClick={()=>post(path+'/reopen',undefined,'Billing reopened and stay accrual resumed.')}>Reopen inpatient billing</button>}
+      </Panel>
+      <Panel title="Insurance and TPA pre-authorization">
+        {preauth ? <PreauthMeter preauth={preauth} /> : <EmptyState title="No pre-authorization on file" />}
+        {billing && patientInsurance && !preauth && <p className="text-sm text-slate-700">Patient policy on file. Confirm eligibility and the approved amount separately.</p>}
+        {billing && <Form key={aid+':'+Boolean(patientInsurance)+':'+Boolean(preauth)} caption="Save pre-authorization" busy={busy} fields={[
+          {key:'insurer_name',label:'Insurer',initial:String(preauth?.insurer_name ?? patientInsurance?.insurer_name ?? '')},
+          {key:'tpa_name',label:'TPA',optional:true,initial:String(preauth?.tpa_name ?? patientInsurance?.tpa_name ?? '')},
+          {key:'policy_number',label:'Policy number',initial:preauth ? undefined : String(patientInsurance?.policy_number ?? '')},
+          {key:'preauth_reference_id',label:'Reference',optional:true},{key:'approved_amount',label:'Approved amount (₹)',type:'number'},
+          {key:'status',label:'Status',choices:options(['SUBMITTED','APPROVED','DENIED','CLOSED'])}]}
+          onSubmit={v=>put(path+'/preauth',{...v,tpa_name:v.tpa_name||null,preauth_reference_id:v.preauth_reference_id||null},'Pre-authorization saved.')}/>}
+      </Panel></>}
+    </div>}
+    {tab==='Medication' && aid && verified && <Panel title="Medication administration record">
+      {!doses.length && <p className="text-sm text-slate-600">No doses have been scheduled.</p>}
+      {doseFocus.selected && <ClearSelection onClick={doseFocus.clear} />}
+      <div className="grid gap-3 lg:grid-cols-2">{doses.map(d=>{
+        const id=String(d.id);
+        return <article key={id} {...cardFocusState(doseFocus.selected,id)} className="focus-surface space-y-2 rounded-xl border border-slate-200 bg-white p-3 text-sm">
+          <FocusCard itemId={id} selectedId={doseFocus.selected} visual="trigger" onSelect={doseFocus.toggle} className="w-full space-y-2 rounded-lg p-2">
+            <span className="flex flex-wrap items-center justify-between gap-2"><strong>{d.drug_name}</strong><ClinicalStatus value={String(d.status)} /></span>
+            <span className="block">{d.dosage} · {d.route}{d.iv_rate_ml_hr && ' · '+d.iv_rate_ml_hr+' mL/hr'}</span>
+            <span className="block text-slate-600">{showTime(d.scheduled_time)} · {human(String(d.administration_type))}</span>
+          </FocusCard>
+          {d.remarks && <p className="mt-1 px-2">{d.remarks}</p>}
+          {nurse && d.status==='DUE' && <Form caption="Record administration" busy={busy} fields={[{key:'status',label:'Outcome',choices:options(['GIVEN','MISSED','HELD','REFUSED'])},{key:'remarks',label:'Reason for missed, held or refused dose',optional:true}]}
+            onSubmit={v=>post('/emar/'+d.id+'/administrations',{...v,remarks:v.remarks||null},'Dose outcome recorded.')}/>}
+        </article>;
+      })}</div>
+      {doctor && <Form caption="Schedule dose" busy={busy} fields={[
+        {key:'prescription_item_id',label:'Signed prescription item',choices:medication.map(i=>[String(i.id),i.drug_name+' · '+i.dosage])},
+        {key:'administration_type',label:'Type',choices:options(['SCHEDULED','IV_DRIP','STAT'])},{key:'scheduled_time',label:'Dose time',type:'datetime-local'},
+        {key:'iv_rate_ml_hr',label:'Prescribed IV rate (mL/hr)',optional:true,type:'number'}]}
+        onSubmit={v=>post(path+'/emar',{...v,scheduled_time:new Date(v.scheduled_time).toISOString(),iv_rate_ml_hr:v.iv_rate_ml_hr||null},'Dose scheduled.')}/>}
+    </Panel>}
+    {tab==='OT & ICU' && aid && verified && <div className="grid gap-4 lg:grid-cols-2">
+      <Panel title="Operating theatre">
+        {!surgery.length && <p className="text-sm text-slate-600">No procedures scheduled.</p>}
+        {surgeryFocus.selected && <ClearSelection onClick={surgeryFocus.clear} />}
+        {surgery.map(s=>{
+          const id=String(s.id);
+          return <article key={id} {...cardFocusState(surgeryFocus.selected,id)} className="focus-surface space-y-2 rounded-xl border border-slate-200 bg-white p-3 text-sm">
+            <FocusCard itemId={id} selectedId={surgeryFocus.selected} visual="trigger" onSelect={surgeryFocus.toggle} className="w-full space-y-2 rounded-lg p-2">
+              <span className="flex flex-wrap items-center justify-between gap-2"><strong>{s.procedure_name}</strong><ClinicalStatus value={String(s.status)} /></span>
+              <span className="block text-slate-600">{s.ot_room} · {showTime(s.scheduled_start)}</span>
+            </FocusCard>
+            {doctor && (s.status==='IN_PROGRESS'?['COMPLETED']:s.status==='SCHEDULED'?['IN_PROGRESS','CANCELLED']:[]).map(status=><button key={status} className={button} disabled={busy} onClick={()=>put('/ot/'+s.id+'/status',{status},'OT status updated.')}>{human(status)}</button>)}
+          </article>;
+        })}
+        {doctor && <Form caption="Schedule surgery" busy={busy} fields={[
+          {key:'surgeon_id',label:'Surgeon',choices:clinicians.map(c=>[c.id,c.full_name])},
+          {key:'anesthetist_id',label:'Anaesthetist',choices:clinicians.map(c=>[c.id,c.full_name])},
+          {key:'ot_room',label:'Room'},{key:'procedure_name',label:'Procedure'},
+          {key:'scheduled_start',label:'Scheduled start',type:'datetime-local'},{key:'anesthesia_notes',label:'Anaesthesia notes',optional:true},
+          {key:'surgeon_fee',label:'Surgeon fee (₹)',type:'number'},{key:'ot_charges',label:'OT charges (₹)',type:'number'}]}
+          onSubmit={v=>post(path+'/ot',{...v,scheduled_start:new Date(v.scheduled_start).toISOString(),anesthesia_notes:v.anesthesia_notes||null},'Surgery scheduled.')}/>}
+      </Panel>
+      <Panel title="ICU observations">
+        {!vitals.length && <p className="text-sm text-slate-600">No ICU observations recorded.</p>}
+        {!!vitals.length && <div className="overflow-x-auto"><table className="clinical-table whitespace-nowrap">
+          <thead><tr>{['Recorded','HR','SpO₂','BP','Resp','°C'].map(metric=><th key={metric} className="px-2 py-2.5">{metric}</th>)}</tr></thead>
+          <tbody>{vitals.slice(0,20).map((v,index)=><tr key={String(v.recorded_at)+index}>
+            {[showTime(v.recorded_at),v.heart_rate,v.spo2,(v.bp_systolic??'—')+'/'+(v.bp_diastolic??'—'),v.resp_rate,v.temp_celsius]
+              .map((value,i)=><td key={i} className="px-2 py-3">{value??'—'}</td>)}
+          </tr>)}</tbody>
+        </table></div>}
+        {(doctor||nurse) && <Form caption="Record ICU observation" busy={busy} fields={[
+          {key:'heart_rate',label:'Heart rate',type:'number',optional:true},{key:'spo2',label:'SpO₂ (%)',type:'number',optional:true},
+          {key:'bp_systolic',label:'Systolic BP',type:'number',optional:true},{key:'bp_diastolic',label:'Diastolic BP',type:'number',optional:true},
+          {key:'resp_rate',label:'Respiratory rate',type:'number',optional:true},{key:'temp_celsius',label:'Temperature (°C)',type:'number',optional:true}]}
+          onSubmit={v=>post('/icu/telemetry',{...Object.fromEntries(Object.entries(v).filter(([,value])=>value!=='')),admission_id:aid,bed_id:selected?.id,source:'MANUAL_ENTRY',recorded_at:new Date().toISOString()},'Observation recorded.')}/>}
+      </Panel>
+    </div>}
+    {tab==='Discharge' && aid && verified && <Panel title="Specialty discharge summary">
+      {draft?.summary_payload && <article className="space-y-4 text-sm"><h4 className="text-lg font-semibold">{draft.summary_payload.specialty}</h4>{Object.entries(draft.summary_payload.sections).map(([k,v])=><div key={k}><strong>{k}</strong><p className="mt-1 whitespace-pre-wrap rounded-xl bg-slate-50 p-3 text-slate-700">{v}</p></div>)}</article>}
+      {draft && !draft.summary_payload && doctor && <>
+        <Form caption="Save template" busy={busy} fields={[{key:'specialty',label:'Specialty'},{key:'sections',label:'Section titles, comma-separated'}]}
+          onSubmit={v=>put('/discharge-templates',{specialty:v.specialty,sections:v.sections.split(',').map(s=>s.trim()).filter(Boolean)},'Template saved.')}/>
+        <label className="block text-sm">Discharge template<select className={input} value={template?.specialty??''} onChange={async e=>{
+          const chosen=templates.find(t=>t.specialty===e.target.value);
+          if (!chosen) {setTemplate(null);return;}
+          if (chosen.id) {setTemplate(chosen);return;}
+          setError('');
+          try {const created=await ipdApi.write('put','/discharge-templates',{specialty:chosen.specialty,sections:chosen.sections});setTemplate({...chosen,id:created.id});}
+          catch (error) {setError(message(error));}
+        }}><option value="">Choose a specialty</option>{templates.map(t=><option key={t.specialty}>{t.specialty}</option>)}</select></label>
+        {template && <form key={template.specialty} className="space-y-3" onSubmit={e=>{
+          e.preventDefault();const values=new FormData(e.currentTarget);
+          post(path+'/discharge',{template_id:template.id,discharge_type:values.get('kind'),
+            sections:Object.fromEntries(template.sections.map((name,i)=>[name,values.get('section-'+i)]))},'Discharge completed. Housekeeping task opened.');
+        }}>
+          <label className="block text-sm">Discharge type<select name="kind" className={input}>{options(['NORMAL','AGAINST_ADVICE','ABSCONDED','DEATH','TRANSFER']).map(([k,label])=><option key={k} value={k}>{label}</option>)}</select></label>
+          {template.sections.map((name,index)=><label key={name} className="block text-sm">{name}
+            <textarea name={'section-'+index} className={input} rows={4} maxLength={8000} defaultValue={draftSection(name,draft)}/>
+          </label>)}
+          <button className={primary} disabled={busy}>Sign and discharge</button>
+        </form>}
+      </>}
+    </Panel>}
+  </div>;
+}
+
+function draftSection(section: string,draft: Draft) {
+  const name=section.toLowerCase();
+  if (name.includes('diagnos')) return (draft.notes??[]).map(n=>[n.assessment,n.icd_codes?.join(', ')].filter(Boolean).join(' · ')).filter(Boolean).join('\n').slice(0,8000);
+  if (name.includes('course')) return (draft.notes??[]).map(n=>[n.subjective,n.objective,n.assessment,n.plan].filter(Boolean).join('\n')).filter(Boolean).join('\n\n').slice(0,8000);
+  if (name.includes('investig')) return [...(draft.labs??[]).map(l=>[l.name,l.parameter_name,l.value,l.unit].filter(Boolean).join(' · ')),...(draft.radiology??[]).map(l=>[l.modality,l.impression].filter(Boolean).join(' · '))].join('\n').slice(0,8000);
+  if (name.includes('medication') && draft.medication?.length) {
+    const review = draft.medication.map(m=>[m.drug_name,m.dosage,m.route].filter(Boolean).join(' · ')).join('\n');
+    return ('Inpatient prescriptions for clinical review. Confirm take-home medicines and follow-up before signing.\n'+review).slice(0,8000);
+  }
+  return '';
+}
+
+
+
+function PreauthMeter({ preauth }: { preauth: Info }) {
+  const approved = Number(preauth.approved_amount);
+  const utilized = Number(preauth.utilized_amount);
+  if (approved <= 0) return <div className="rounded-xl border border-slate-200 p-4 text-sm">
+    <strong>{preauth.insurer_name}</strong> · <ClinicalStatus value={String(preauth.status)} />
+  </div>;
+  const percent = utilized / approved * 100;
+  const progress = Math.min(100, Math.max(0,percent));
+  const tone = percent > 100 ? 'danger' : percent >= 95 ? 'danger' : percent >= 80 ? 'warning' : 'info';
+  const bar = percent >= 95 ? 'bg-rose-600' : percent >= 80 ? 'bg-amber-600' : 'bg-sky-700';
+  return <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+    <div className="flex flex-wrap items-center justify-between gap-2"><strong>{preauth.insurer_name}</strong><ClinicalStatus value={String(preauth.status)} /></div>
+    <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+      <span><strong>{money(utilized)}</strong> of {money(approved)} approved</span>
+      <StatusPill tone={tone}>{percent.toFixed(1)}% {percent > 100 ? '· over cap' : percent >= 95 ? '· critical' : percent >= 80 ? '· near cap' : 'used'}</StatusPill>
+    </div>
+    <div className="relative h-3 overflow-hidden rounded-full bg-slate-200" role="progressbar" aria-label="Approved amount used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress} aria-valuetext={percent.toFixed(1)+' percent used'}>
+      <div className={'h-full rounded-full transition-[width] duration-200 '+bar} style={{width:progress+'%'}} />
+      {[80,95].map(t=><span key={t} aria-hidden="true" className="absolute inset-y-0 w-px bg-slate-800" style={{left:t+'%'}} />)}
+    </div>
+    <p className="text-xs text-slate-600">Warning from 80% · Critical from 95% · Over cap above 100%</p>
+  </div>;
+}

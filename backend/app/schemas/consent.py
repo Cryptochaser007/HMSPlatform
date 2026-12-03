@@ -24,7 +24,7 @@ class ConsentResponse(BaseModel):
     consent_type: str
     purpose: str
     data_categories: list[str] | None = None
-    granted_to: str
+    granted_to: str | None = None
     status: str
     granted_at: datetime
     expires_at: datetime | None = None

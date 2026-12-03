@@ -5,12 +5,12 @@ import { CommandPalette } from '../common/CommandPalette';
 import {
   LogOut,
   User as UserIcon,
-  ShieldCheck,
+  Menu,
   Command,
   Search,
 } from 'lucide-react';
 
-export const Header: React.FC = () => {
+export const Header: React.FC<{ onOpenMenu: () => void }> = ({ onOpenMenu }) => {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -59,47 +59,45 @@ export const Header: React.FC = () => {
 
   return (
     <>
-      <header className="h-16 bg-white border-b border-slate-200 px-6 flex items-center justify-between sticky top-0 z-30 shadow-sm">
-        <div className="flex items-center gap-3">
-          <div className="bg-brand-600 text-white p-2 rounded-lg font-bold flex items-center justify-center shadow-md shadow-brand-500/20">
+      <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-slate-200 bg-white/95 px-3 shadow-sm backdrop-blur-md sm:px-6">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+          <button type="button" aria-label="Open navigation" aria-haspopup="dialog" aria-controls="mobile-navigation"
+            className="clinical-button aspect-square !px-2.5 lg:hidden" onClick={onOpenMenu}><Menu size={20}/></button>
+          <div className="flex shrink-0 items-center justify-center rounded-xl bg-sky-800 p-2 text-white">
             <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 4v16m8-8H4" />
             </svg>
           </div>
           <div>
-            <h1 className="text-lg font-bold text-slate-900 tracking-tight flex items-center gap-2">
-              HMS Platform
-              <span className="text-[11px] font-semibold tracking-wide uppercase px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full flex items-center gap-1">
-                <ShieldCheck className="w-3 h-3 text-emerald-600" /> ABDM & NABH
-              </span>
-            </h1>
+            <span className="whitespace-nowrap font-semibold tracking-tight text-slate-900">HMS Platform</span>
           </div>
         </div>
 
         {/* Global Action Search & Shortcuts */}
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
           <button
             onClick={() => setPaletteOpen(true)}
-            className="hidden sm:flex items-center gap-2 bg-slate-100 hover:bg-slate-200 text-slate-600 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 transition-colors group"
+            aria-label="Search commands"
+            className="clinical-button min-h-11 !px-2.5 sm:!px-3.5"
             title="Press Ctrl+K or Cmd+K to launch command search"
           >
             <Search className="w-3.5 h-3.5 text-slate-400 group-hover:text-brand-600" />
-            <span className="hidden md:inline text-slate-500">Quick Command...</span>
-            <div className="flex items-center gap-0.5 text-[10px] font-mono text-slate-400 bg-white border border-slate-300 px-1.5 py-0.2 rounded shadow-2xs">
+            <span className="hidden md:inline text-slate-500">Search commands</span>
+            <div className="hidden items-center gap-0.5 md:flex text-[10px] font-mono text-slate-400 bg-white border border-slate-300 px-1.5 py-0.2 rounded shadow-2xs">
               <Command className="w-2.5 h-2.5" /> K
             </div>
           </button>
 
           {user && (
-            <div className="flex items-center gap-3 pl-3 border-l border-slate-200">
-              <div className="w-9 h-9 bg-brand-50 border border-brand-200 rounded-full flex items-center justify-center text-brand-700">
+            <div className="flex min-w-0 items-center gap-2 border-l border-slate-200 pl-2 sm:gap-3 sm:pl-3">
+              <div className="hidden h-9 w-9 shrink-0 sm:flex bg-brand-50 border border-brand-200 rounded-full items-center justify-center text-brand-700">
                 <UserIcon className="w-5 h-5" />
               </div>
               <div className="text-right hidden sm:block">
-                <div className="text-sm font-semibold text-slate-800">{user.full_name}</div>
+                <div className="max-w-36 truncate text-sm font-semibold text-slate-800">{user.full_name}</div>
                 <div className="text-xs text-slate-500 font-medium">
                   <span className="inline-block px-1.5 py-0.2 bg-slate-100 rounded text-slate-700 font-mono text-[10px] mr-1 font-semibold">
-                    {user.role}
+                    {user.role.toLowerCase().replace(/_/g, ' ')}
                   </span>
                   {user.department && `• ${user.department}`}
                 </div>
@@ -107,7 +105,8 @@ export const Header: React.FC = () => {
               <button
                 onClick={logout}
                 title="Logout"
-                className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors ml-2"
+                aria-label="Sign out"
+                className="clinical-button aspect-square !px-2.5 hover:text-rose-700"
               >
                 <LogOut className="w-4 h-4" />
               </button>

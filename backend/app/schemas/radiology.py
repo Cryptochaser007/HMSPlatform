@@ -1,11 +1,13 @@
 """Pydantic v2 schemas for Radiology orders and reports."""
 
 from datetime import datetime
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
 
 class RadiologyOrderCreate(BaseModel):
+    order_id: UUID | None = None
     encounter_id: str
     patient_id: str
     modality: str

@@ -49,6 +49,12 @@ class InMemoryRedisFallback:
         self._expiry.pop(key, None)
         return 1 if self._store.pop(key, None) is not None else 0
 
+    async def compare_and_delete(self, key: str, value: str) -> None:
+        self._purge(key)
+        if self._store.get(key) == value:
+            self._store.pop(key, None)
+            self._expiry.pop(key, None)
+
     async def incr(self, key: str) -> int:
         self._purge(key)
         current = int(self._store.get(key, 0)) + 1

@@ -1,156 +1,225 @@
-"""Patient service: registration, search, DPDP-compliant operations."""
+"""Tenant-bound patient registration, private fields, and blind-index search."""
 
 from datetime import UTC, datetime
+from typing import Any
+from unicodedata import normalize
 
-from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from cryptography.exceptions import InvalidTag
+from cryptography.fernet import InvalidToken
+from fastapi import HTTPException
+from sqlalchemy import Text, cast, func, or_, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
-from app.core.encryption import hash_field
+from app.core.config import get_settings
+from app.core.encryption import decrypt_field, hash_field
+from app.models.consent import Consent, ConsentStatus, ConsentType
 from app.models.patient import Patient
-from app.schemas.patient import PatientCreate, PatientSearchParams, PatientUpdate
+from app.schemas.patient import (
+    MEMBERSHIP_DISCOUNTS,
+    PRIVACY_NOTICE_VERSION,
+    PatientCreate,
+    PatientSearchParams,
+    PatientUpdate,
+)
 from app.utils.helpers import generate_uhid
+
+TENANT = text("public.hms_current_hospital_id()")
+NON_STORAGE_FIELDS = {"privacy_consent", "aadhaar_number", "share_profile_id", "age", "age_unit"}
+SUMMARY_COLUMNS = (
+    Patient.id, Patient.registration_number, Patient.first_name, Patient.middle_name,
+    Patient.last_name, Patient.date_of_birth, Patient.date_of_birth_estimated, Patient.gender,
+    Patient.phone, Patient.email, Patient.city, Patient.state, Patient.blood_group, Patient.allergies,
+    Patient.abha_id, Patient.abha_address, Patient.abha_kyc_status, Patient.abha_verified_at,
+    Patient.created_at, Patient.membership_discount_percent, Patient.membership_scheme,
+    Patient.is_dialysis_patient,
+)
+
+
+def phone_digits(value: str) -> str:
+    digits = "".join(c for c in value if "0" <= c <= "9")
+    return digits[2:] if len(digits) == 12 and digits.startswith("91") else digits
+
+
+def name_terms(value: str) -> list[str]:
+    cleaned = normalize("NFC", value.casefold())
+    return ["".join(c for c in word if c.isalpha())[:40] for word in cleaned.split()[:12]]
+
+
+def search_hash(hospital: str, family: str, value: str) -> str:
+    return hash_field(f"patient:{hospital}:{family}:{value}")
+
+
+def name_tokens(hospital: str, value: str) -> list[str]:
+    return sorted({
+        search_hash(hospital, "name", term[:length])
+        for term in name_terms(value)
+        for length in range(1, len(term) + 1)
+    })
 
 
 class PatientService:
-    """Business logic for patient registration and management."""
-
-    async def register_patient(self, db: AsyncSession, data: PatientCreate) -> Patient:
-        # Check duplicate ABHA ID
-        if data.abha_id:
-            result = await db.execute(
-                select(Patient).where(Patient.abha_id == data.abha_id, Patient.is_deleted == False)
-            )
-            if result.scalar_one_or_none():
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Patient with this ABHA ID already exists",
-                )
-
-        # Generate unique hospital ID
-        uhid = generate_uhid()
-
-        # Compute name search hash for encrypted field search
-        name_hash = hash_field(f"{data.first_name} {data.last_name}")
-
-        # Hash Aadhaar (never store raw)
-        aadhaar_hash = None
-        if data.aadhaar_number:
-            aadhaar_hash = hash_field(data.aadhaar_number)
-
+    async def register_patient(self, db: AsyncSession, data: PatientCreate, hospital: str) -> Patient:
+        fields = data.model_dump(mode="json", exclude=NON_STORAGE_FIELDS, exclude_none=True)
+        fields["date_of_birth"] = data.date_of_birth
+        fields["notifications_enabled"] = bool(data.notifications_enabled and data.notification_channels)
+        fields["notification_channels"] = list(dict.fromkeys(data.notification_channels or [])) if (
+            fields["notifications_enabled"]
+        ) else []
         patient = Patient(
-            abha_id=data.abha_id,
-            first_name=data.first_name,  # EncryptedType handles encryption
-            last_name=data.last_name,
-            date_of_birth=data.date_of_birth,
-            gender=data.gender,
-            phone=data.phone,
-            email=data.email,
-            address_line1=data.address_line1,
-            address_line2=data.address_line2,
-            city=data.city,
-            state=data.state,
-            pincode=data.pincode,
-            blood_group=data.blood_group,
-            emergency_contact_name=data.emergency_contact_name,
-            emergency_contact_phone=data.emergency_contact_phone,
-            allergies=data.allergies,
-            registration_number=uhid,
-            name_search_hash=name_hash,
-            aadhaar_hash=aadhaar_hash,
+            **fields, hospital_id=hospital, registration_number=generate_uhid(),
+            aadhaar_hash=hash_field(data.aadhaar_number) if data.aadhaar_number else None,
+            membership_discount_percent=MEMBERSHIP_DISCOUNTS[data.membership_scheme],
         )
+        self.update_indexes(patient)
         db.add(patient)
-        await db.flush()
-        await db.refresh(patient)
+        await self.flush_identifiers(db)
         return patient
 
-    async def get_patient(self, db: AsyncSession, patient_id: str) -> Patient:
-        result = await db.execute(
-            select(Patient).where(Patient.id == patient_id, Patient.is_deleted == False)
-        )
-        patient = result.scalar_one_or_none()
+    async def record_privacy_consent(self, db: AsyncSession, patient: Patient, data: PatientCreate) -> None:
+        categories = ["registration", "contact"]
+        if data.guarantor_info or data.insurance_info or data.pan_number:
+            categories.append("billing")
+        if data.emergency_contact_name or data.emergency_contact_phone or data.emergency_details:
+            categories.append("emergency-contact")
+        if data.additional_demographics:
+            categories.append("optional-demographics")
+        db.add(Consent(
+            patient_id=patient.id, hospital_id=patient.hospital_id, consent_type=ConsentType.DATA_PROCESSING,
+            purpose="Patient registration and administration of care",
+            granted_to=patient.hospital_id, status=ConsentStatus.GRANTED, granted_at=datetime.now(UTC),
+            consent_artifact_id=PRIVACY_NOTICE_VERSION, data_categories=categories,
+        ))
+        await db.flush()
+
+    @staticmethod
+    async def flush_identifiers(db: AsyncSession) -> None:
+        try:
+            await db.flush()
+        except IntegrityError as exc:
+            if getattr(exc.orig, "sqlstate", None) == "23505":
+                raise HTTPException(409, "A patient identifier is already in use") from None
+            raise
+
+    @staticmethod
+    def update_indexes(patient: Patient) -> None:
+        names = " ".join(filter(None, [patient.first_name, patient.middle_name, patient.last_name]))
+        patient.name_search_hash = hash_field(f"{patient.first_name} {patient.last_name}")
+        patient.name_search_tokens = name_tokens(patient.hospital_id, names)
+        patient.phone_search_hash = search_hash(patient.hospital_id, "phone", phone_digits(patient.phone))
+
+    async def get_patient(
+        self, db: AsyncSession, patient_id: str, *, lock: bool = False, summary: bool = False,
+    ) -> Patient:
+        query = select(Patient).where(Patient.id == patient_id, Patient.hospital_id == TENANT,
+                                      Patient.is_deleted.is_(False))
+        if lock:
+            query = query.with_for_update()
+        if summary:
+            query = query.options(load_only(*SUMMARY_COLUMNS))
+        patient = await db.scalar(query)
         if patient is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Patient not found")
+            raise HTTPException(404, "Patient not found")
         return patient
 
     async def search_patients(
-        self,
-        db: AsyncSession,
-        params: PatientSearchParams,
-        page: int = 1,
-        page_size: int = 20,
+        self, db: AsyncSession, params: PatientSearchParams, page: int = 1, page_size: int = 20,
     ) -> dict:
-        query = select(Patient).where(Patient.is_deleted == False)
-
+        visible = (Patient.hospital_id == TENANT, Patient.is_deleted.is_(False))
+        query = select(Patient).where(*visible)
+        term = (params.registration_number or params.phone or params.abha_id or params.query or "").strip()
         if params.registration_number:
-            query = query.where(Patient.registration_number == params.registration_number)
-        elif params.abha_id:
-            query = query.where(Patient.abha_id == params.abha_id)
-        elif params.phone:
-            # Search by phone hash
-            hash_field(params.phone)
-            # Since phone is encrypted, we can't directly search. Use name_search_hash approach
-            # For MVP, we search by other indexed fields
-            query = query.where(Patient.registration_number.ilike(f"%{params.phone}%"))
-        elif params.query:
-            # Search by name hash
-            name_hash = hash_field(params.query)
-            query = query.where(Patient.name_search_hash == name_hash)
+            query = query.where(func.upper(Patient.registration_number) == term.upper())
+        elif params.abha_id or "@" in term or (len(phone_digits(term)) == 14 and bool(term)):
+            if not get_settings().ABDM_ENABLED:
+                raise HTTPException(403, "ABHA search is unavailable")
+            query = query.where(or_(
+                func.replace(Patient.abha_id, "-", "") == term.replace("-", ""),
+                func.lower(Patient.abha_address) == term.lower(),
+            ))
+        elif params.phone or (len(phone_digits(term)) == 10 and not any(c.isalpha() for c in term)):
+            phone = phone_digits(term)
+            if len(phone) != 10:
+                raise HTTPException(422, "Enter a 10-digit Indian mobile number")
+            hospital = str(await db.scalar(text("SELECT public.hms_current_hospital_id()")))
+            # Historical numbers are already encrypted. Read only the number from
+            # unindexed rows, with the same tenant predicate as the primary query.
+            old = await db.stream(select(Patient.id, cast(Patient.phone, Text)).where(
+                *visible, Patient.phone_search_hash.is_(None)
+            ).execution_options(yield_per=200))
+            matching: list[str] = []
+            async for patient_id, encrypted in old:
+                try:
+                    if phone_digits(decrypt_field(encrypted)) == phone:
+                        matching.append(patient_id)
+                except (InvalidTag, InvalidToken, ValueError, TypeError):
+                    # An unreadable historical value cannot be indexed or matched.
+                    continue
+            query = query.where(or_(
+                Patient.phone_search_hash == search_hash(hospital, "phone", phone),
+                Patient.id.in_(matching),
+            ))
+        elif term:
+            hospital = str(await db.scalar(text("SELECT public.hms_current_hospital_id()")))
+            parts = [search_hash(hospital, "name", piece) for piece in name_terms(term) if piece]
+            safe = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            matches: list[Any] = [
+                Patient.registration_number.ilike(f"%{safe}%", escape="\\"),
+                Patient.name_search_hash == hash_field(term),
+            ]
+            if parts:
+                matches.append(Patient.name_search_tokens.contains(parts))
+            query = query.where(or_(*matches))
+        total = int(await db.scalar(select(func.count()).select_from(query.subquery())) or 0)
+        items = await db.scalars(query.options(load_only(*SUMMARY_COLUMNS)).order_by(
+            Patient.created_at.desc(), Patient.id.desc()
+        ).offset((page - 1) * page_size).limit(page_size))
+        return {"items": items.all(), "total": total, "page": page, "page_size": page_size}
 
-        # Count total
-        count_query = select(func.count()).select_from(query.subquery())
-        total_result = await db.execute(count_query)
-        total = total_result.scalar() or 0
-
-        # Paginate
-        query = query.offset((page - 1) * page_size).limit(page_size)
-        query = query.order_by(Patient.created_at.desc())
-        result = await db.execute(query)
-        patients = result.scalars().all()
-
-        return {
-            "items": patients,
-            "total": total,
-            "page": page,
-            "page_size": page_size,
-        }
-
-    async def update_patient(
-        self, db: AsyncSession, patient_id: str, data: PatientUpdate
-    ) -> Patient:
-        patient = await self.get_patient(db, patient_id)
-        update_data = data.model_dump(exclude_unset=True)
-
-        for field, value in update_data.items():
+    async def update_patient(self, db: AsyncSession, patient_id: str, data: PatientUpdate) -> Patient:
+        patient = await self.get_patient(db, patient_id, lock=True)
+        fields = data.model_dump(mode="json", exclude_unset=True, exclude=NON_STORAGE_FIELDS)
+        if "date_of_birth" in fields:
+            fields["date_of_birth"] = data.date_of_birth
+            fields["date_of_birth_estimated"] = bool(data.date_of_birth_estimated)
+        if "is_dialysis_patient" in fields:
+            fields["is_dialysis_patient"] = bool(data.is_dialysis_patient)
+        if "notifications_enabled" in fields or "notification_channels" in fields:
+            channels = list(dict.fromkeys(fields.get("notification_channels") or [])) if (
+                "notification_channels" in fields
+            ) else patient.notification_channels
+            enabled = fields.get("notifications_enabled", patient.notifications_enabled)
+            if enabled and (not channels or ("EMAIL" in channels and not fields.get("email", patient.email))):
+                raise HTTPException(422, "Select notification channels with valid contact details")
+            fields["notifications_enabled"] = bool(enabled and channels)
+            fields["notification_channels"] = channels if fields["notifications_enabled"] else []
+        for field, value in fields.items():
             setattr(patient, field, value)
-
-        # Update name search hash if name changed
-        if "first_name" in update_data or "last_name" in update_data:
-            patient.name_search_hash = hash_field(
-                f"{patient.first_name} {patient.last_name}"
-            )
-
+        if data.membership_scheme is not None:
+            patient.membership_discount_percent = MEMBERSHIP_DISCOUNTS[data.membership_scheme]
+        if patient.phone_search_hash is None or fields.keys() & {"first_name", "middle_name", "last_name", "phone"}:
+            self.update_indexes(patient)
         patient.updated_at = datetime.now(UTC)
-        await db.flush()
-        await db.refresh(patient)
+        await self.flush_identifiers(db)
         return patient
 
-    async def soft_delete_patient(self, db: AsyncSession, patient_id: str) -> None:
-        """DPDP Act Right to Erasure — soft-delete patient data."""
-        patient = await self.get_patient(db, patient_id)
+    async def soft_delete_patient(self, db: AsyncSession, patient: Patient) -> None:
         patient.is_deleted = True
-        # Anonymize PII fields for DPDP compliance
-        patient.first_name = "REDACTED"
-        patient.last_name = "REDACTED"
-        patient.phone = "REDACTED"
-        patient.email = "REDACTED"
-        patient.address_line1 = "REDACTED"
-        patient.emergency_contact_phone = "REDACTED"
-        patient.aadhaar_hash = None
-        patient.name_search_hash = None
-        patient.photo_url = None
+        patient.first_name = patient.last_name = patient.phone = "REDACTED"
+        for field in (
+            "email", "abha_id", "abha_address", "aadhaar_hash", "name_search_hash",
+            "phone_search_hash", "name_search_tokens", "photo_url", "photo_object_key",
+            "landline_number", "pan_number", "previous_last_name", "middle_name", "address_line1",
+            "address_line2", "city", "district", "state", "pincode", "guarantor_info",
+            "insurance_info", "permanent_address", "emergency_contact_name",
+            "emergency_contact_phone", "emergency_details", "employer_info", "occupation",
+            "additional_demographics",
+        ):
+            setattr(patient, field, None)
+        patient.notifications_enabled = False
+        patient.notification_channels = []
         await db.flush()
 
 
 patient_service = PatientService()
-

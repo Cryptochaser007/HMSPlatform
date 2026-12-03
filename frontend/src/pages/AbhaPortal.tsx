@@ -411,7 +411,7 @@ export const AbhaPortal: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* Header Banner */}
-      <div className="bg-gradient-to-r from-brand-800 via-brand-700 to-indigo-900 rounded-2xl p-6 text-white shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="bg-gradient-to-r from-brand-800 via-brand-700 to-slate-900 rounded-2xl p-6 text-white shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-white/10 backdrop-blur-md rounded-full text-xs font-semibold text-emerald-300 mb-2">
             <ShieldCheck className="w-3.5 h-3.5" /> ABDM v3 M1 / M2 / M3 Adapter • Mode:{' '}
@@ -845,7 +845,7 @@ export const AbhaPortal: React.FC = () => {
             {step === 3 && generatedProfile && (
               <div className="space-y-6">
                 {/* Official Style Digital ABHA Card */}
-                <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 text-white rounded-2xl p-6 shadow-xl border border-slate-700 relative overflow-hidden">
+                <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-brand-900 text-white rounded-2xl p-6 shadow-xl border border-slate-700 relative overflow-hidden">
                   <div className="absolute top-0 right-0 -mr-8 -mt-8 w-36 h-36 bg-emerald-500/10 rounded-full blur-2xl"></div>
 
                   <div className="flex justify-between items-start border-b border-slate-700 pb-4 mb-4">
@@ -954,7 +954,7 @@ export const AbhaPortal: React.FC = () => {
                   </button>
                   <button
                     onClick={handleDownloadCard}
-                    className="py-3 px-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold transition-colors flex items-center justify-center gap-2 shadow-sm"
+                    className="py-3 px-4 bg-brand-600 hover:bg-brand-700 text-white rounded-lg text-sm font-semibold transition-colors flex items-center justify-center gap-2 shadow-sm"
                     title="View & Print ABHA Card (CRT_ABHA_114/209/308)"
                   >
                     <CreditCard className="w-4 h-4" />

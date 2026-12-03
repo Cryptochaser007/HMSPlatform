@@ -188,6 +188,8 @@ def build_medication_request(
     dosage: str,
     frequency: str,
     duration_days: int,
+    snomed_ct_code: str | None = None,
+    additional_instructions: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build FHIR R4 MedicationRequest resource."""
     return {
@@ -200,6 +202,8 @@ def build_medication_request(
         "intent": "order",
         "medicationCodeableConcept": {
             "text": medication_name,
+            **({"coding": [{"system": "http://snomed.info/sct", "code": snomed_ct_code,
+                           "display": medication_name}]} if snomed_ct_code else {}),
         },
         "subject": {"reference": f"Patient/{patient_id}"},
         "encounter": {"reference": f"Encounter/{encounter_id}"},
@@ -209,6 +213,8 @@ def build_medication_request(
             {
                 "text": f"{dosage} {frequency} for {duration_days} days",
                 "timing": {"code": {"text": frequency}},
+                **({"additionalInstruction": [{"text": value} for value in additional_instructions]}
+                   if additional_instructions else {}),
             }
         ],
     }

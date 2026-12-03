@@ -1,8 +1,10 @@
 """Pharmacy, Drug Inventory, and Dispensing endpoints."""
 
 from typing import Any
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import AuditAction, get_audit_logger
@@ -18,11 +20,45 @@ from app.schemas.pharmacy import (
     DrugInventoryCreate,
     DrugInventoryResponse,
     DrugResponse,
+    QuickStockBatch,
     StockAlertResponse,
 )
+from app.schemas.rx_catalog import MedicineMatch, MedicineSearchResponse
+from app.services import rx_catalog_service
 from app.services.pharmacy_service import pharmacy_service
 
 router = APIRouter(prefix="/pharmacy", tags=["Pharmacy & Inventory"])
+
+
+@router.get("/drugs/search", response_model=MedicineSearchResponse | list[MedicineMatch],
+            dependencies=[Depends(require_permissions(Permission.DRUG_INVENTORY_READ.value))])
+async def medicine_autocomplete(
+    response: Response,
+    current_user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    q: str = Query(min_length=2, max_length=100),
+    in_stock_only: bool = False,
+    include_metadata: bool = False,
+    limit: int = Query(20, ge=1, le=50),
+) -> dict | list[dict]:
+    hospital = current_user["hospital_id"]
+    inhouse = await rx_catalog_service.pharmacy_mode(db, hospital)
+    response.headers["X-Has-Inhouse-Pharmacy"] = str(inhouse).lower()
+    items = await rx_catalog_service.search(db, hospital, q, in_stock_only, limit,
+                                            actor=current_user["user_id"], inhouse=inhouse)
+    return {"has_inhouse_pharmacy": inhouse, "items": items} if include_metadata else items
+
+
+@router.post("/drugs/{drug_id}/favorite")
+@router.delete("/drugs/{drug_id}/favorite")
+async def toggle_favorite(
+    drug_id: UUID, request: Request, user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> dict:
+    if user["role"] != "DOCTOR":
+        raise HTTPException(403, "Only doctors can manage their personal favorites")
+    enabled = request.method == "POST"
+    await rx_catalog_service.favorite(db, user["hospital_id"], user["user_id"], drug_id, enabled)
+    return {"is_doctor_favorite": enabled}
 
 
 @router.post(
@@ -81,6 +117,33 @@ async def add_inventory_batch(
     """Receive and record a new drug inventory batch with expiry and pricing."""
     inv = await pharmacy_service.add_inventory(db, data)
     return DrugInventoryResponse.model_validate(inv)
+
+
+@router.post("/inventory/batch", response_model=DrugInventoryResponse, status_code=201,
+             dependencies=[Depends(require_permissions(Permission.DRUG_INVENTORY_MANAGE.value))])
+async def quick_stock_in(
+    data: QuickStockBatch, user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> DrugInventoryResponse:
+    if user["role"] not in {"HOSPITAL_ADMIN", "PHARMACIST"}:
+        raise HTTPException(403, "Only pharmacists and hospital administrators can stock medicines")
+    hospital = user["hospital_id"]
+    if not await rx_catalog_service.pharmacy_mode(db, hospital):
+        raise HTTPException(409, "Enable in-house pharmacy mode before receiving stock")
+    if not await db.scalar(text("SELECT CAST(:expiry AS date)>CURRENT_DATE"), {"expiry": data.expiry_date}):
+        raise HTTPException(422, "The batch expiry must be in the future")
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+                     {"key": f"stock-batch:{hospital}:{data.drug_id}:{data.batch_number}"})
+    if await db.scalar(text("""
+        SELECT EXISTS(SELECT 1 FROM public.drug_inventory WHERE hospital_id=:hospital AND drug_id=:drug
+            AND batch_number=:batch AND NOT is_deleted)
+    """), {"hospital": hospital, "drug": data.drug_id, "batch": data.batch_number}):
+        raise HTTPException(409, "This medicine batch is already recorded")
+    item = await pharmacy_service.add_inventory(db, DrugInventoryCreate.model_validate(data.model_dump(mode="json")))
+    await (await get_audit_logger()).log(
+        db, user_id=user["user_id"], action=AuditAction.CREATE, entity_type="DrugInventoryBatch",
+        entity_id=item.id, new_value={"drug_id": str(data.drug_id), "quantity": data.quantity_in_stock},
+    )
+    return DrugInventoryResponse.model_validate(item)
 
 
 @router.post(

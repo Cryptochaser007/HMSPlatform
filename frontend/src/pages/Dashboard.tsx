@@ -1,248 +1,129 @@
-import React, { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useState, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
+import { ArrowUpRight, BedDouble, Clock, CreditCard, LayoutGrid, ShieldCheck, Stethoscope, Users } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ABHA_UNAVAILABLE, useAbdmEnabled } from '../context/AbdmAvailability';
-import { patientsApi, encountersApi } from '../services/api';
-import {
-  Users,
-  Clock,
-  Stethoscope,
-  ArrowRight,
-  ShieldCheck,
-  CreditCard,
-  Sliders,
-  Bed,
-  Command,
-} from 'lucide-react';
+import { ClearSelection, EmptyState, Skeleton, StatusPill } from '../components/ui/ClinicalUI';
+import { cardFocusState, FocusCard, useFocusGroup } from '../components/ui/FocusCard';
+import { encountersApi, patientsApi, wardsApi } from '../services/api';
+import type { Encounter, WardOccupancyStats } from '../types';
 
-export const Dashboard: React.FC = () => {
+type DashboardData = { patients: number | null; waiting: number | null; queue: Encounter[]; beds: WardOccupancyStats | null };
+
+function Metric({ id, title, value, detail, icon, active, onSelect }: {
+  id: string; title: string; value: ReactNode; detail: string; icon: ReactNode;
+  active: string | null; onSelect: (id: string) => void;
+}) {
+  return <FocusCard itemId={id} selectedId={active} onSelect={onSelect} className="clinical-surface min-w-0 space-y-4 p-4 sm:p-5">
+    <span className="flex flex-wrap items-center justify-between gap-2">
+      <span className="text-sm font-medium text-slate-600">{title}</span>
+      <span className="rounded-lg bg-sky-50 p-2 text-sky-800">{icon}</span>
+    </span>
+    <span className="block text-3xl font-semibold tracking-tight text-slate-900 tabular-nums">{value}</span>
+    <span className="block text-xs text-slate-600">{detail}</span>
+  </FocusCard>;
+}
+
+export function Dashboard() {
   const { user } = useAuth();
   const abdmEnabled = useAbdmEnabled();
-  const navigate = useNavigate();
-  const [stats, setStats] = useState({
-    patientCount: 0,
-    activeEncounters: 0,
-    loading: true,
-  });
+  const metrics = useFocusGroup();
+  const actions = useFocusGroup();
+  const [data, setData] = useState<DashboardData | null>(null);
+  const canSeeBeds = ['SUPER_ADMIN','HOSPITAL_ADMIN','DOCTOR','NURSE','FRONT_DESK','BILLING_CLERK','LAB_TECHNICIAN'].includes(user?.role ?? '');
 
   useEffect(() => {
-    const fetchDashboardData = async () => {
-      try {
-        const [patientsRes, encountersRes] = await Promise.all([
-          patientsApi.list().catch(() => ({ total: 0 })),
-          encountersApi.list({ status_filter: 'CHECKED_IN' }).catch(() => ({ total: 0 })),
-        ]);
-        setStats({
-          patientCount: patientsRes.total,
-          activeEncounters: encountersRes.total,
-          loading: false,
-        });
-      } catch (err) {
-        console.error('Failed to load dashboard metrics', err);
-        setStats((prev) => ({ ...prev, loading: false }));
-      }
-    };
+    let active = true;
+    const controller = new AbortController();
+    void Promise.all([
+      patientsApi.list().catch(() => null),
+      encountersApi.list({ status_filter: 'CHECKED_IN' }).catch(() => null),
+      canSeeBeds ? wardsApi.getOccupancy(controller.signal).catch(() => null) : Promise.resolve(null),
+    ]).then(([registry, queue, beds]) => {
+      if (active) setData({ patients: registry?.total ?? null, waiting: queue?.total ?? null, queue: queue?.items ?? [], beds });
+    });
+    return () => { active = false; controller.abort(); };
+  }, [canSeeBeds]);
 
-    fetchDashboardData();
-  }, []);
+  const quickActions = [
+    { id: 'registry', title: 'Patient registry', text: 'Find a patient or register a new UHID.', href: '/patients', Icon: Users },
+    { id: 'wards', title: 'Bed inventory', text: 'Review capacity by ward and floor.', href: '/wards', Icon: BedDouble },
+    { id: 'emr', title: 'Doctor station', text: 'Open consultations and prescriptions.', href: '/emr', Icon: Stethoscope },
+    { id: 'rbac', title: 'Access matrix', text: 'Inspect permissions by hospital role.', href: '/rbac', Icon: ShieldCheck },
+    ...(canSeeBeds ? [{ id: 'ipd', title: 'IPD Command Center', text: 'Manage admissions and bedside workflows.', href: '/ipd', Icon: LayoutGrid }] : []),
+    { id: 'abha', title: 'ABHA care portal', text: abdmEnabled ? 'Manage ABHA and consent-based record sharing.' : ABHA_UNAVAILABLE, href: '/abha', Icon: CreditCard, disabled: !abdmEnabled },
+  ];
+  const oldest = data?.queue.reduce<Encounter | undefined>((current, item) =>
+    !current || Date.parse(item.created_at) < Date.parse(current.created_at) ? item : current, undefined);
+  const waited = oldest ? Math.max(0, Math.floor((Date.now() - Date.parse(oldest.created_at)) / 60000)) : null;
 
-  return (
-    <div className="space-y-6">
-      {/* Welcome Banner */}
-      <div className="bg-gradient-to-r from-brand-800 to-brand-900 rounded-2xl p-6 text-white shadow-md flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+  return <div className="space-y-6">
+    <header className="relative isolate overflow-hidden rounded-2xl bg-slate-950 p-5 text-white shadow-sm sm:p-7">
+      <div aria-hidden="true" className="pointer-events-none absolute -right-16 -top-40 -z-10 h-96 w-96 rounded-full border-[42px] border-sky-400/10 bg-sky-400/10" />
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <span className="text-xs uppercase tracking-wider font-semibold text-brand-200">
-            Clinical Care Operations
-          </span>
-          <h2 className="text-2xl font-bold mt-1">Welcome back, {user?.full_name}</h2>
-          <p className="text-sm text-brand-100 mt-1">
-            Department of {user?.department || 'Hospital Administration'} • Role: {user?.role}
-          </p>
+          <p className="text-sm font-medium text-sky-200">{user?.department || 'Hospital workspace'}</p>
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight sm:text-3xl">Welcome, {user?.full_name}</h1>
+          <p className="mt-2 text-sm text-slate-300">Review the queue and open your clinical workspace.</p>
         </div>
-        <div className="flex flex-wrap gap-2">
-          <button
-            onClick={() => navigate('/abha')}
-            disabled={!abdmEnabled}
-            title={abdmEnabled ? undefined : ABHA_UNAVAILABLE}
-            className="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-600 text-white rounded-lg text-xs font-semibold transition-colors shadow-sm flex items-center gap-1.5"
-          >
-            <CreditCard className="w-3.5 h-3.5" />
-            {abdmEnabled ? 'Generate ABHA' : 'ABHA unavailable'}
-          </button>
-          <button
-            onClick={() => navigate('/wards')}
-            className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold transition-colors shadow-sm flex items-center gap-1.5"
-          >
-            <Bed className="w-3.5 h-3.5" />
-            Ward Census
-          </button>
-          <button
-            onClick={() => navigate('/emr')}
-            className="px-3.5 py-2 bg-white text-brand-800 hover:bg-brand-50 rounded-lg text-xs font-semibold transition-colors shadow-sm flex items-center gap-1.5"
-          >
-            <Stethoscope className="w-3.5 h-3.5" />
-            Doctor Station
-          </button>
-        </div>
+        <Link to="/queue" className="clinical-button text-sky-950">Open OPD queue <ArrowUpRight size={16} aria-hidden="true" /></Link>
       </div>
+    </header>
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
-            <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-              Waiting in OPD
-            </div>
-            <div className="text-2xl font-bold text-slate-900 mt-1">
-              {stats.loading ? '...' : stats.activeEncounters}
-            </div>
-            <div className="text-xs text-amber-600 font-medium mt-1 flex items-center gap-1">
-              <Clock className="w-3.5 h-3.5" /> Tokens In Queue
-            </div>
-          </div>
-          <div className="w-12 h-12 bg-amber-50 rounded-xl flex items-center justify-center text-amber-600">
-            <Clock className="w-6 h-6" />
-          </div>
-        </div>
-
-        <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
-            <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-              Registered Patients
-            </div>
-            <div className="text-2xl font-bold text-slate-900 mt-1">
-              {stats.loading ? '...' : stats.patientCount}
-            </div>
-            <div className="text-xs text-brand-600 font-medium mt-1 flex items-center gap-1">
-              <Users className="w-3.5 h-3.5" /> UHID Assigned
-            </div>
-          </div>
-          <div className="w-12 h-12 bg-brand-50 rounded-xl flex items-center justify-center text-brand-600">
-            <Users className="w-6 h-6" />
-          </div>
-        </div>
-
-        <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
-            <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-              IPD Bed Census
-            </div>
-            <div className="text-2xl font-bold text-indigo-600 mt-1">75%</div>
-            <div className="text-xs text-indigo-600 font-medium mt-1 flex items-center gap-1">
-              <Bed className="w-3.5 h-3.5" /> 42 Occupied / 14 Vacant
-            </div>
-          </div>
-          <div className="w-12 h-12 bg-indigo-50 rounded-xl flex items-center justify-center text-indigo-600">
-            <Bed className="w-6 h-6" />
-          </div>
-        </div>
-
-        <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
-            <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-              ABDM Status
-            </div>
-            <div className="text-2xl font-bold text-emerald-600 mt-1">Active</div>
-            <div className="text-xs text-emerald-600 font-medium mt-1 flex items-center gap-1">
-              <ShieldCheck className="w-3.5 h-3.5" /> M1, M2, M3 Compliant
-            </div>
-          </div>
-          <div className="w-12 h-12 bg-emerald-50 rounded-xl flex items-center justify-center text-emerald-600">
-            <ShieldCheck className="w-6 h-6" />
-          </div>
-        </div>
+    <section className="space-y-3" aria-labelledby="dashboard-census-title">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 id="dashboard-census-title" className="text-lg font-semibold">Hospital overview</h2>
+        {metrics.selected && <ClearSelection onClick={metrics.clear} />}
       </div>
+      {!data ? <Skeleton label="Loading hospital overview" rows={3} /> : <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+        <Metric id="queue" title="Waiting in OPD" value={data.waiting ?? '—'} detail={data.waiting === null ? 'Queue data unavailable' : 'Checked-in encounters'} icon={<Clock size={18} />} active={metrics.selected} onSelect={metrics.toggle} />
+        <Metric id="patients" title="Registered patients" value={data.patients ?? '—'} detail={data.patients === null ? 'Registry data unavailable' : 'Hospital patient records'} icon={<Users size={18} />} active={metrics.selected} onSelect={metrics.toggle} />
+        <Metric id="beds" title="IPD occupancy" value={data.beds ? data.beds.occupancy_rate + '%' : '—'}
+          detail={data.beds ? data.beds.occupied + ' occupied · ' + data.beds.available + ' available' : 'Census unavailable'}
+          icon={<BedDouble size={18} />} active={metrics.selected} onSelect={metrics.toggle} />
+        <Metric id="abdm" title="ABHA access" value={abdmEnabled ? 'Enabled' : 'Off'} detail="Current workspace access" icon={<CreditCard size={18} />} active={metrics.selected} onSelect={metrics.toggle} />
+      </div>}
+    </section>
 
-      {/* Keyboard Shortcuts Hint Banner */}
-      <div className="p-3 bg-gradient-to-r from-slate-900 to-indigo-950 text-white rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex items-center gap-2">
-          <Command className="w-4 h-4 text-emerald-400" />
-          <span className="font-bold">Keyboard-First Clinical Power:</span>
-          <span className="text-slate-300">
-            Press <kbd className="px-1.5 py-0.5 bg-white/10 rounded font-mono text-[11px]">Ctrl+K</kbd> anywhere for Quick Commands. Use <kbd className="px-1.5 py-0.5 bg-white/10 rounded font-mono text-[11px]">Alt+E</kbd> for EMR, <kbd className="px-1.5 py-0.5 bg-white/10 rounded font-mono text-[11px]">Alt+W</kbd> for Wards, <kbd className="px-1.5 py-0.5 bg-white/10 rounded font-mono text-[11px]">Alt+A</kbd> for ABHA.
-          </span>
+    <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
+      <section className="clinical-surface min-w-0 space-y-4 p-4 sm:p-5" aria-labelledby="dashboard-queue-title">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="dashboard-queue-title" className="text-lg font-semibold">Waiting activity</h2>
+          {waited !== null && Number.isFinite(waited) && <StatusPill tone="info">Oldest loaded token · {waited} min since issue</StatusPill>}
         </div>
-        <span className="text-[10px] bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded-full font-mono">
-          Instant Navigation Active
-        </span>
-      </div>
+        {!data ? <Skeleton label="Loading waiting activity" /> : data.queue.length ? <ul className="divide-y divide-slate-100">
+          {data.queue.slice(0,5).map(visit => <li className="flex items-center gap-3 py-3 text-sm" key={visit.id}>
+            <span className="grid min-h-9 min-w-12 place-content-center rounded-lg bg-sky-50 px-2 font-semibold text-sky-900 tabular-nums">#{visit.token_number ?? '—'}</span>
+            <div className="min-w-0 flex-1">
+              <p className="font-semibold">{visit.department}</p>
+              <p className="text-xs text-slate-600">Issued {new Date(visit.created_at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}</p>
+            </div>
+            <StatusPill tone={visit.priority === 'EMERGENCY' ? 'danger' : visit.priority === 'URGENT' ? 'warning' : 'neutral'}>
+              {visit.priority === 'NORMAL' ? 'Routine' : visit.priority === 'URGENT' ? 'Urgent' : 'Emergency'}
+            </StatusPill>
+          </li>)}
+        </ul> : <EmptyState title={data.waiting === null ? 'Queue activity unavailable' : 'No waiting encounters'} />}
+      </section>
 
-      {/* Quick Launch Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
-        <button
-          type="button"
-          onClick={() => navigate('/abha')}
-          disabled={!abdmEnabled}
-          className="text-left bg-white p-6 rounded-xl border border-slate-200 enabled:hover:border-emerald-500 enabled:hover:shadow-md disabled:opacity-60 transition-all group"
-        >
-          <div className="w-10 h-10 bg-emerald-50 rounded-lg flex items-center justify-center text-emerald-600 mb-4 group-hover:scale-110 transition-transform">
-            <CreditCard className="w-5 h-5" />
-          </div>
-          <h3 className="text-base font-bold text-slate-900 group-hover:text-emerald-600 transition-colors">
-            ABHA Care Portal
-          </h3>
-          <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-            {abdmEnabled ? 'Manage ABHA accounts and consent-based health record sharing.' : ABHA_UNAVAILABLE}
-          </p>
-          {abdmEnabled && <div className="mt-4 flex items-center text-xs font-semibold text-emerald-600 gap-1 group-hover:gap-2 transition-all">
-            Open ABHA Portal <ArrowRight className="w-3.5 h-3.5" />
-          </div>}
-        </button>
-
-        <div
-          onClick={() => navigate('/wards')}
-          className="bg-white p-6 rounded-xl border border-slate-200 hover:border-indigo-500 cursor-pointer transition-all hover:shadow-md group"
-        >
-          <div className="w-10 h-10 bg-indigo-50 rounded-lg flex items-center justify-center text-indigo-600 mb-4 group-hover:scale-110 transition-transform">
-            <Bed className="w-5 h-5" />
-          </div>
-          <h3 className="text-base font-bold text-slate-900 group-hover:text-indigo-600 transition-colors">
-            Inpatient Bed & Ward Map
-          </h3>
-          <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-            Live visual bed census for MICU, General Wards, and Emergency. Manage admissions, bed cleaning, and discharges.
-          </p>
-          <div className="mt-4 flex items-center text-xs font-semibold text-indigo-600 gap-1 group-hover:gap-2 transition-all">
-            View Bed Matrix <ArrowRight className="w-3.5 h-3.5" />
-          </div>
+      <section className="space-y-3" aria-labelledby="dashboard-shortcuts-title">
+        <div className="flex items-center justify-between gap-2">
+          <h2 id="dashboard-shortcuts-title" className="text-lg font-semibold">Quick actions</h2>
+          {actions.selected && <ClearSelection onClick={actions.clear} />}
         </div>
-
-        <div
-          onClick={() => navigate('/emr')}
-          className="bg-white p-6 rounded-xl border border-slate-200 hover:border-brand-500 cursor-pointer transition-all hover:shadow-md group"
-        >
-          <div className="w-10 h-10 bg-brand-50 rounded-lg flex items-center justify-center text-brand-600 mb-4 group-hover:scale-110 transition-transform">
-            <Stethoscope className="w-5 h-5" />
-          </div>
-          <h3 className="text-base font-bold text-slate-900 group-hover:text-brand-600 transition-colors">
-            Doctor Consultation (EMR)
-          </h3>
-          <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-            CPOE 1-click clinical quick-sets, FHIR R4 abnormal lab reports, and SMS/WhatsApp digital prescription dispatch.
-          </p>
-          <div className="mt-4 flex items-center text-xs font-semibold text-brand-600 gap-1 group-hover:gap-2 transition-all">
-            Open Doctor Station <ArrowRight className="w-3.5 h-3.5" />
-          </div>
+        <div className="grid gap-2 sm:grid-cols-2">
+          {quickActions.map(({ id, title, text, href, Icon, disabled }) =>
+            <article key={id} {...cardFocusState(actions.selected,id)} className="clinical-surface focus-surface min-w-0 p-2">
+              <div className="flex items-center gap-1">
+                <FocusCard itemId={id} selectedId={actions.selected} visual="trigger" onSelect={actions.toggle} disabled={disabled}
+                  className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 text-sm font-semibold hover:bg-slate-50">
+                  <Icon size={17} className="shrink-0 text-sky-800" aria-hidden="true" />{title}
+                </FocusCard>
+                {!disabled && <Link to={href} aria-label={'Open '+title} className="clinical-button !px-2.5"><ArrowUpRight size={16} /></Link>}
+              </div>
+              <p className="px-2 pb-2 text-xs text-slate-600">{text}</p>
+            </article>)}
         </div>
-
-        <div
-          onClick={() => navigate('/rbac')}
-          className="bg-white p-6 rounded-xl border border-slate-200 hover:border-slate-800 cursor-pointer transition-all hover:shadow-md group"
-        >
-          <div className="w-10 h-10 bg-slate-100 rounded-lg flex items-center justify-center text-slate-700 mb-4 group-hover:scale-110 transition-transform">
-            <Sliders className="w-5 h-5" />
-          </div>
-          <h3 className="text-base font-bold text-slate-900 group-hover:text-slate-900 transition-colors">
-            RBAC Access Matrix
-          </h3>
-          <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-            Explore 9 hospital roles, information access meters, and fine-grained permissions under DPDP Act 2023.
-          </p>
-          <div className="mt-4 flex items-center text-xs font-semibold text-slate-700 gap-1 group-hover:gap-2 transition-all">
-            Inspect RBAC Matrix <ArrowRight className="w-3.5 h-3.5" />
-          </div>
-        </div>
-      </div>
+      </section>
     </div>
-  );
-};
+  </div>;
+}

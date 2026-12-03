@@ -1,3 +1,4 @@
+import { Skeleton } from '../components/ui/ClinicalUI';
 import { isAxiosError } from 'axios';
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
@@ -40,7 +41,7 @@ export const WardSetupOnboarding = ({ children }: { children: ReactNode }) => {
   const isAdmin = user?.role === 'HOSPITAL_ADMIN';
   const status = useWardSetupStatus(isAdmin);
 
-  if (isAdmin && status === 'loading') return <p role="status">Checking ward setup…</p>;
+  if (isAdmin && status === 'loading') return <Skeleton label="Checking ward setup" />;
   if (isAdmin && status === 'pending') return <Navigate to="/wards/setup" replace />;
   return children;
 };
@@ -100,17 +101,17 @@ export const WardSetup = () => {
 
   return (
     <section className="max-w-4xl space-y-5">
-      <header>
+      <header className="clinical-pagebar block">
         <h1 className="text-2xl font-bold text-slate-900">Set up wards and beds</h1>
         <p className="mt-1 text-sm text-slate-600">
           Add each inpatient ward and its bed count. The beds will appear in your hospital’s beds matrix.
         </p>
       </header>
 
-      {status === 'loading' && <p role="status">Checking ward setup…</p>}
+      {status === 'loading' && <Skeleton label="Checking ward setup" />}
       {status === 'error' && <p role="alert">Could not check ward setup. Refresh this page to try again.</p>}
       {status === 'configured' && (
-        <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-5">
+        <div className="clinical-surface space-y-3 p-5">
           <p>Wards and beds are already configured for this hospital.</p>
           <Link to="/wards" className="font-semibold text-brand-700">View beds matrix</Link>
         </div>
@@ -129,29 +130,29 @@ export const WardSetup = () => {
                   ? `${prefix}-${Number(ward.floor)}01${count > 1 ? ` to ${prefix}-${Number(ward.floor)}${String(count).padStart(2, '0')}` : ''}`
                   : '';
                 return (
-                  <fieldset key={ward.key} className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+                  <fieldset key={ward.key} className="clinical-surface space-y-3 p-4">
                     <legend className="px-1 text-sm font-semibold text-slate-700">Ward {index + 1}</legend>
                     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                       <label className="space-y-1 text-sm">Ward name
                         <input required maxLength={100} value={ward.name} placeholder="e.g. General East"
                           onChange={event => updateWard(ward.key, { name: event.target.value })}
-                          className="block w-full rounded-lg border border-slate-300 px-3 py-2" />
+                          className="clinical-field" />
                       </label>
                       <label className="space-y-1 text-sm">Ward type
                         <select value={ward.ward_type} onChange={event => updateWard(ward.key, { ward_type: event.target.value as WardType })}
-                          className="block w-full rounded-lg border border-slate-300 px-3 py-2">
+                          className="clinical-field">
                           {Object.entries(wardLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                         </select>
                       </label>
                       <label className="space-y-1 text-sm">Floor
                         <input type="number" required min={-10} max={100} value={ward.floor}
                           onChange={event => updateWard(ward.key, { floor: event.target.value })}
-                          className="block w-full rounded-lg border border-slate-300 px-3 py-2" />
+                          className="clinical-field" />
                       </label>
                       <label className="space-y-1 text-sm">Number of beds
                         <input type="number" required min={1} max={500} value={ward.total_beds}
                           onChange={event => updateWard(ward.key, { total_beds: event.target.value })}
-                          className="block w-full rounded-lg border border-slate-300 px-3 py-2" />
+                          className="clinical-field" />
                       </label>
                     </div>
                     <div className="flex min-h-5 justify-between gap-3 text-sm text-slate-600">
@@ -174,12 +175,12 @@ export const WardSetup = () => {
               </div>
               {error && <p role="alert" className="text-sm text-rose-700">{error}</p>}
               <div className="flex flex-wrap gap-3">
-                <button type="submit" className="rounded-lg bg-brand-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">
+                <button type="submit" className="clinical-primary">
                   {saving ? 'Saving…' : 'Save wards and beds'}
                 </button>
                 {status === 'pending' && (
                   <button type="button" onClick={() => void save('OPD_ONLY')}
-                    className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold disabled:opacity-50">
+                    className="clinical-button">
                     Skip for now (OPD only)
                   </button>
                 )}

@@ -1,16 +1,21 @@
 """Encounter service: OPD/IPD workflow, queue, appointments."""
 
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from redis.exceptions import RedisError
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import Role
+from app.core.redis_state import get_redis
 from app.models.encounter import Encounter, EncounterStatus, EncounterType
 from app.models.user import User
 from app.schemas.encounter import EncounterCreate, EncounterUpdate
 from app.services.departments import canonical, doctor_department, hospital_specialties
+
+OPD_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
 
 class EncounterService:
@@ -44,10 +49,13 @@ class EncounterService:
         department = data.department
         token_number = None
         if data.encounter_type == "OPD":
+            if data.appointment_time is not None:
+                raise HTTPException(422, "Use Appointments to schedule an OPD visit")
             department = await doctor_department(db, hospital_id, doctor.department)
             if canonical(data.department) != department:
                 raise HTTPException(422, "The selected doctor does not belong to this department. Refresh the doctor list.")
-            token_number = await self._get_next_token(db, department)
+            if data.appointment_time is None:
+                token_number = await self._get_next_token(db, department, hospital_id)
 
         initial_status = EncounterStatus.SCHEDULED
         if data.appointment_time is None:
@@ -70,10 +78,9 @@ class EncounterService:
         await db.refresh(encounter)
         return encounter
 
-    async def get_encounter(self, db: AsyncSession, encounter_id: str) -> Encounter:
-        result = await db.execute(
-            select(Encounter).where(Encounter.id == encounter_id, Encounter.is_deleted == False)
-        )
+    async def get_encounter(self, db: AsyncSession, encounter_id: str, *, lock: bool = False) -> Encounter:
+        query = select(Encounter).where(Encounter.id == encounter_id, Encounter.is_deleted == False)
+        result = await db.execute(query.with_for_update().execution_options(populate_existing=True) if lock else query)
         encounter = result.scalar_one_or_none()
         if encounter is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Encounter not found")
@@ -101,7 +108,9 @@ class EncounterService:
         if status_filter:
             query = query.where(Encounter.status == status_filter)
         if date_filter:
-            query = query.where(func.date(Encounter.created_at) == date_filter)
+            query = query.where(func.date(func.timezone("Asia/Kolkata", func.coalesce(
+                Encounter.check_in_time, Encounter.appointment_time, Encounter.created_at,
+            ))) == date_filter)
 
         count_q = select(func.count()).select_from(query.subquery())
         total = (await db.execute(count_q)).scalar() or 0
@@ -113,21 +122,23 @@ class EncounterService:
         return {"items": items, "total": total, "page": page, "page_size": page_size}
 
     async def check_in(self, db: AsyncSession, encounter_id: str) -> Encounter:
-        encounter = await self.get_encounter(db, encounter_id)
+        encounter = await self.get_encounter(db, encounter_id, lock=True)
         if encounter.status not in (EncounterStatus.SCHEDULED,):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Cannot check in from status {encounter.status}",
             )
+        if encounter.appointment_time and encounter.appointment_time.astimezone(OPD_TIMEZONE).date() != datetime.now(OPD_TIMEZONE).date():
+            raise HTTPException(409, "Check-in is available on the scheduled date")
         encounter.status = EncounterStatus.CHECKED_IN
         encounter.check_in_time = datetime.now(UTC)
         if encounter.token_number is None:
-            encounter.token_number = await self._get_next_token(db, encounter.department)
+            encounter.token_number = await self._get_next_token(db, encounter.department, encounter.hospital_id)
         await db.flush()
         return encounter
 
     async def start_consultation(self, db: AsyncSession, encounter_id: str, doctor_id: str) -> Encounter:
-        encounter = await self.get_encounter(db, encounter_id)
+        encounter = await self.get_encounter(db, encounter_id, lock=True)
         if encounter.status != EncounterStatus.CHECKED_IN:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -139,7 +150,7 @@ class EncounterService:
         return encounter
 
     async def complete_encounter(self, db: AsyncSession, encounter_id: str) -> Encounter:
-        encounter = await self.get_encounter(db, encounter_id)
+        encounter = await self.get_encounter(db, encounter_id, lock=True)
         if encounter.status != EncounterStatus.IN_PROGRESS:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -153,8 +164,28 @@ class EncounterService:
     async def update_encounter(
         self, db: AsyncSession, encounter_id: str, data: EncounterUpdate
     ) -> Encounter:
-        encounter = await self.get_encounter(db, encounter_id)
+        encounter = await self.get_encounter(db, encounter_id, lock=True)
         update_data = data.model_dump(exclude_unset=True)
+        if "status" in update_data:
+            try:
+                new_status = EncounterStatus(update_data["status"])
+            except ValueError as exc:
+                raise HTTPException(422, "Invalid encounter status") from exc
+            managed = await db.scalar(text("""
+                SELECT EXISTS (SELECT 1 FROM public.appointments
+                WHERE hospital_id=:hospital AND encounter_id=:encounter)
+            """), {"hospital": encounter.hospital_id, "encounter": encounter.id})
+            if managed and new_status != encounter.status:
+                allowed = {
+                    EncounterStatus.CHECKED_IN: {EncounterStatus.IN_PROGRESS, EncounterStatus.COMPLETED},
+                    EncounterStatus.IN_PROGRESS: {EncounterStatus.COMPLETED},
+                }
+                if new_status not in allowed.get(encounter.status, set()):
+                    raise HTTPException(409, "Use Appointments to change the status of this booking")
+                if new_status == EncounterStatus.IN_PROGRESS:
+                    encounter.start_time = datetime.now(UTC)
+                if new_status == EncounterStatus.COMPLETED:
+                    encounter.end_time = datetime.now(UTC)
         for field, value in update_data.items():
             setattr(encounter, field, value)
         encounter.updated_at = datetime.now(UTC)
@@ -164,14 +195,14 @@ class EncounterService:
 
     async def get_queue(self, db: AsyncSession, department: str) -> list:
         """Get OPD queue for a department, ordered by priority and token."""
-        today = date.today()
+        today = datetime.now(OPD_TIMEZONE).date()
         result = await db.execute(
             select(Encounter)
             .where(
                 Encounter.department == department,
                 Encounter.encounter_type == EncounterType.OPD,
                 Encounter.status.in_([EncounterStatus.CHECKED_IN, EncounterStatus.IN_PROGRESS]),
-                func.date(Encounter.created_at) == today,
+                func.date(func.timezone("Asia/Kolkata", func.coalesce(Encounter.check_in_time, Encounter.created_at))) == today,
                 Encounter.is_deleted == False,
             )
             .order_by(
@@ -198,55 +229,36 @@ class EncounterService:
     async def get_appointment_slots(
         self, db: AsyncSession, doctor_id: str, target_date: date
     ) -> dict:
-        """Get available 30-minute slots for a doctor on a given date."""
-        # Fetch existing appointments for the doctor on that date
-        result = await db.execute(
-            select(Encounter.appointment_time)
-            .where(
-                Encounter.doctor_id == doctor_id,
-                func.date(Encounter.appointment_time) == target_date,
-                Encounter.status != EncounterStatus.CANCELLED,
-                Encounter.is_deleted == False,
-            )
-        )
-        booked_times = {row[0].strftime("%H:%M") for row in result.all() if row[0]}
+        from app.services.appointment_service import appointment_service
 
-        # Generate slots from 09:00 to 17:00 in 30-min intervals
-        all_slots = []
-        current = time(9, 0)
-        end = time(17, 0)
-        while current < end:
-            slot_str = current.strftime("%H:%M")
-            if slot_str not in booked_times:
-                all_slots.append(slot_str)
-            # Add 30 minutes
-            dt = datetime.combine(target_date, current) + timedelta(minutes=30)
-            current = dt.time()
-
-        # Get doctor name
-        doc_result = await db.execute(select(User).where(User.id == doctor_id))
-        doctor = doc_result.scalar_one_or_none()
-        doctor_name = doctor.full_name if doctor else "Unknown"
-
+        hospital = await db.scalar(text("SELECT public.hms_current_hospital_id()::text"))
+        schedule = await appointment_service.slots(db, str(hospital), doctor_id, target_date)
         return {
             "doctor_id": doctor_id,
-            "doctor_name": doctor_name,
+            "doctor_name": schedule["doctor_name"],
             "date": target_date,
-            "available_slots": all_slots,
+            "available_slots": [slot["start_time"].strftime("%H:%M") for slot in schedule["slots"]
+                                if slot["status"] == "AVAILABLE"],
         }
 
-    async def _get_next_token(self, db: AsyncSession, department: str) -> int:
-        """Get next sequential token number for the department today."""
-        today = date.today()
-        result = await db.execute(
-            select(func.max(Encounter.token_number))
-            .where(
-                Encounter.department == department,
-                func.date(Encounter.created_at) == today,
-            )
-        )
-        max_token = result.scalar() or 0
-        return max_token + 1
+    async def _get_next_token(self, db: AsyncSession, department: str, hospital: str) -> int:
+        today = datetime.now(OPD_TIMEZONE).date()
+        key = f"opd:token:{hospital}:{today}:{department}"
+        await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"), {"key": key})
+        floor = await db.scalar(select(func.max(Encounter.token_number)).where(
+            Encounter.hospital_id == hospital, Encounter.department == department,
+            func.date(func.timezone("Asia/Kolkata", func.coalesce(Encounter.check_in_time, Encounter.created_at))) == today,
+        )) or 0
+        cache = await get_redis()
+        try:
+            if int(await cache.get(key) or 0) < floor:
+                await cache.set(key, str(floor), ex=172800)
+            token = await cache.incr(key)
+            await cache.expire(key, 172800)
+            # A cache restart between the read and increment cannot reuse a committed token.
+            return max(token, floor + 1)
+        except RedisError:
+            return floor + 1
 
 
 encounter_service = EncounterService()

@@ -1,180 +1,591 @@
-"""Billing service: invoice generation, itemized charges, payment processing."""
+"""The tenant-scoped invoice, receipt, and credit ledger."""
 
-from datetime import UTC, datetime
-from decimal import Decimal
+from datetime import UTC, datetime, timedelta, timezone
+from decimal import ROUND_DOWN, Decimal
+from uuid import UUID, uuid4
 
-from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from fastapi import HTTPException
+from sqlalchemy import exists, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models.billing import Bill, BillItem, Payment, PaymentStatus
-from app.schemas.billing import BillCreate, PaymentCreate
-from app.utils.helpers import generate_bill_number, generate_receipt_number
+from app.core.audit import AuditAction, get_audit_logger
+from app.core.config import get_settings
+from app.core.encryption import decrypt_field, encrypt_field, hash_field
+from app.core.wasa_security import mask_identifier, mask_pii_text
+from app.models.billing import Bill, BillItem, BillType, Payment, PaymentStatus
+from app.models.encounter import Encounter
+from app.models.ipd import Payer
+from app.models.patient import Patient
+from app.models.tenant import Hospital
+from app.schemas.billing import (
+    BillCreate,
+    BillItemCreate,
+    BillResponse,
+    ChargePricing,
+    PaymentCreate,
+    PaymentResponse,
+    RefundInput,
+    TariffInput,
+)
+
+TENANT = text("public.hms_current_hospital_id()")
+ZERO = Decimal("0.00")
+CENT = Decimal("0.01")
+
+
+async def billing_audit(db, actor, entity, entity_id, values, action=AuditAction.UPDATE):
+    await (await get_audit_logger()).log(
+        db, user_id=actor, action=action, entity_type=entity, entity_id=str(entity_id),
+        new_value=values,
+    )
 
 
 class BillingService:
-    """Business logic for OPD/IPD billing, payment collections, receipts, and summaries."""
-
-    async def create_bill(self, db: AsyncSession, data: BillCreate, created_by: str) -> Bill:
-        bill_no = generate_bill_number()
-
-        subtotal = Decimal("0.00")
-        tax_total = Decimal("0.00")
-
-        bill_items = []
-        for item_data in data.items:
-            unit_price = Decimal(str(item_data.unit_price))
-            qty = Decimal(str(item_data.quantity))
-            disc_pct = Decimal(str(item_data.discount_percent))
-            tax_pct = Decimal(str(item_data.tax_percent))
-
-            gross = unit_price * qty
-            disc_val = gross * (disc_pct / Decimal("100.00"))
-            after_disc = gross - disc_val
-            tax_val = after_disc * (tax_pct / Decimal("100.00"))
-            line_total = after_disc + tax_val
-
-            subtotal += gross
-            tax_total += tax_val
-
-            bill_item = BillItem(
-                item_type=item_data.item_type,
-                description=item_data.description,
-                quantity=item_data.quantity,
-                unit_price=item_data.unit_price,
-                discount_percent=item_data.discount_percent,
-                tax_percent=item_data.tax_percent,
-                total=line_total,
-                reference_id=item_data.reference_id,
-            )
-            bill_items.append(bill_item)
-
-        discount_amount = Decimal(str(data.discount_amount))
-        total_amount = (subtotal - discount_amount) + tax_total
-
+    async def capture_opd_consultation(
+        self, db: AsyncSession, encounter: Encounter, tariff: dict, price: Decimal,
+        discount_percent: Decimal, actor: str,
+    ) -> Bill:
+        identifier = str(uuid4())
         bill = Bill(
-            bill_number=bill_no,
-            encounter_id=data.encounter_id,
-            patient_id=data.patient_id,
-            bill_type=data.bill_type,
-            subtotal=subtotal,
-            discount_amount=discount_amount,
-            tax_amount=tax_total,
-            total_amount=total_amount,
-            payment_status=PaymentStatus.PENDING,
-            notes=data.notes,
-            created_by=created_by,
+            id=identifier, bill_number=f"BILL-{identifier}", encounter_id=encounter.id,
+            reference_id=encounter.id, patient_id=encounter.patient_id, bill_type=BillType.OPD,
+            created_by=actor,
         )
-        bill.items = bill_items
         db.add(bill)
         await db.flush()
-        await db.refresh(bill)
-        return bill
+        await db.execute(text("""
+            SELECT public.rcm_post_service_charge(
+                :bill,NULL,'encounters',:encounter,:code,'CONSULTATION','OPD',
+                :name,:price,1,:tax,:hsn,false,:discount,:actor)
+        """), {
+            "bill": identifier, "encounter": encounter.id, "code": tariff["service_code"],
+            "name": tariff["service_name"], "price": price, "tax": tariff["gst_percentage"],
+            "hsn": tariff["hsn_sac_code"], "discount": discount_percent, "actor": actor,
+        })
+        await billing_audit(db, actor, "Bill", identifier, {}, AuditAction.CREATE)
+        return await self.get_bill(db, identifier)
 
-    async def get_bill(self, db: AsyncSession, bill_id: str) -> Bill:
-        result = await db.execute(
-            select(Bill)
-            .options(selectinload(Bill.items), selectinload(Bill.payments))
-            .where(Bill.id == bill_id, Bill.is_deleted == False)
+    async def lock_patient_encounter(self, db: AsyncSession, encounter_id: str, patient_id: str) -> None:
+        if not await db.scalar(select(Encounter.id).where(
+            Encounter.hospital_id == TENANT, Encounter.id == encounter_id,
+            Encounter.patient_id == patient_id, Encounter.is_deleted.is_(False)
+        ).with_for_update()):
+            raise HTTPException(404, "Patient encounter not found")
+
+    async def create_bill(self, db: AsyncSession, data: BillCreate, created_by: str) -> Bill:
+        patient_id = str(data.patient_id)
+        if not await db.scalar(select(Patient.id).where(
+            Patient.id == patient_id, Patient.hospital_id == TENANT, Patient.is_deleted.is_(False)
+        )):
+            raise HTTPException(404, "Patient not found")
+        encounter_id = str(data.encounter_id) if data.encounter_id else None
+        if encounter_id:
+            await self.lock_patient_encounter(db, encounter_id, patient_id)
+            if await self.managed_ipd_bill(db, encounter_id=encounter_id):
+                raise HTTPException(409, "Use the existing inpatient ledger")
+        if data.reference_id:
+            await db.execute(text("""
+                SELECT pg_advisory_xact_lock(hashtextextended(
+                    public.hms_current_hospital_id()::text || ':bill:' || :reference,0))
+            """), {"reference": str(data.reference_id)})
+            prior = await db.scalar(select(Bill).where(
+                Bill.reference_id == str(data.reference_id), Bill.hospital_id == TENANT
+            ))
+            if prior:
+                if (prior.patient_id, prior.encounter_id, prior.bill_type) != (
+                    patient_id, encounter_id, data.bill_type
+                ):
+                    raise HTTPException(409, "Bill reference already used")
+                return await self.get_bill(db, prior.id)
+        identifier = str(uuid4())
+        bill = Bill(
+            id=identifier, bill_number=f"BILL-{identifier}", encounter_id=encounter_id,
+            reference_id=str(data.reference_id) if data.reference_id else None,
+            patient_id=patient_id, bill_type=data.bill_type, notes=data.notes,
+            created_by=created_by,
         )
-        bill = result.scalar_one_or_none()
+        db.add(bill)
+        await db.flush()
+        for item in data.items:
+            await self.post_service_charge(db, identifier, item, created_by, data.bill_type)
+        if data.discount_amount:
+            await self.set_discount(db, identifier, data.discount_amount, created_by)
+        await billing_audit(db, created_by, "Bill", identifier, {}, AuditAction.CREATE)
+        return await self.get_bill(db, identifier)
+
+    async def get_bill(self, db: AsyncSession, bill_id: str, *, for_update: bool = False) -> Bill:
+        if for_update:
+            # Keep the same lock order as inpatient transfer, charge capture, and discharge.
+            await db.execute(text("""
+                SELECT a.id FROM public.admissions a JOIN public.ipd_cases c
+                  ON (a.hospital_id,a.id)=(c.hospital_id,c.admission_id)
+                WHERE c.bill_id=:bid AND c.hospital_id=public.hms_current_hospital_id()
+                FOR UPDATE OF a
+            """), {"bid": bill_id})
+        query = (
+            select(Bill)
+            .options(
+                selectinload(Bill.items.and_(BillItem.hospital_id == TENANT, BillItem.is_deleted.is_(False))),
+                selectinload(Bill.payments.and_(Payment.hospital_id == TENANT, Payment.is_deleted.is_(False))),
+            )
+            .where(Bill.id == bill_id, Bill.hospital_id == TENANT, Bill.is_deleted.is_(False))
+            .execution_options(populate_existing=True)
+        )
+        bill = await db.scalar(query.with_for_update() if for_update else query)
         if bill is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bill not found")
+            raise HTTPException(404, "Bill not found")
         return bill
 
     async def list_bills(
-        self,
-        db: AsyncSession,
-        page: int = 1,
-        page_size: int = 20,
-        patient_id: str | None = None,
-        payment_status: str | None = None,
+        self, db: AsyncSession, page: int = 1, page_size: int = 20,
+        patient_id: str | None = None, payment_status: PaymentStatus | None = None,
+        department: BillType | None = None, search: str | None = None,
     ) -> dict:
-        query = select(Bill).options(selectinload(Bill.items)).where(Bill.is_deleted == False)
+        query = select(Bill).where(Bill.hospital_id == TENANT, Bill.is_deleted.is_(False))
         if patient_id:
             query = query.where(Bill.patient_id == patient_id)
         if payment_status:
             query = query.where(Bill.payment_status == payment_status)
+        if department:
+            query = query.where(or_(
+                Bill.bill_type == department,
+                exists().where(
+                    BillItem.bill_id == Bill.id, BillItem.hospital_id == Bill.hospital_id,
+                    BillItem.rcm_department == department.value, BillItem.is_deleted.is_(False),
+                ),
+            ))
+        if search:
+            search = search.strip()
+            uh_search = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            query = query.where(exists().where(
+                Patient.id == Bill.patient_id, Patient.hospital_id == Bill.hospital_id,
+                Patient.is_deleted.is_(False),
+                or_(Patient.registration_number.ilike(f"%{uh_search}%", escape="\\"),
+                    Patient.name_search_hash == hash_field(search)),
+            ))
+        total = await db.scalar(select(func.count()).select_from(query.subquery()))
+        result = await db.scalars(
+            query.options(
+                selectinload(Bill.items.and_(BillItem.hospital_id == TENANT, BillItem.is_deleted.is_(False))),
+                selectinload(Bill.payments.and_(Payment.hospital_id == TENANT, Payment.is_deleted.is_(False))),
+            ).order_by(Bill.created_at.desc(), Bill.id.desc()).offset((page-1)*page_size).limit(page_size)
+        )
+        return {"items": await self.present_bills(db, list(result)), "total": total or 0,
+                "page": page, "page_size": page_size}
 
-        count_q = select(func.count()).select_from(query.subquery())
-        total = (await db.execute(count_q)).scalar() or 0
+    async def present_bills(self, db: AsyncSession, bills: list[Bill]) -> list[BillResponse]:
+        if not bills:
+            return []
+        patients = {row.id: row for row in (await db.execute(select(
+            Patient.id, Patient.first_name, Patient.last_name, Patient.registration_number,
+        ).where(Patient.hospital_id == TENANT, Patient.id.in_({b.patient_id for b in bills})))).all()}
+        refund_rows = (await db.execute(text("""
+            SELECT bill_id::text AS bill_id, sum(amount) AS refunded FROM public.bill_refunds
+            WHERE hospital_id=public.hms_current_hospital_id() AND bill_id=ANY(CAST(:ids AS uuid[]))
+            GROUP BY bill_id
+        """), {"ids": [b.id for b in bills]})).mappings()
+        refunded = {row["bill_id"]: row["refunded"] for row in refund_rows}
+        result = []
+        for bill in bills:
+            patient = patients.get(bill.patient_id)
+            paid = sum((Decimal(p.amount) for p in bill.payments), ZERO) - refunded.get(bill.id, ZERO)
+            result.append(BillResponse.model_validate(bill).model_copy(update={
+                "paid_amount": paid,
+                "balance_due": ZERO if bill.payment_status == PaymentStatus.CANCELLED
+                else max(ZERO, bill.total_amount - paid),
+                "has_unpriced_items": any(item.ipd_unpriced for item in bill.items),
+                "patient_name": f"{patient.first_name} {patient.last_name}" if patient else None,
+                "uhid": patient.registration_number if patient else None,
+            }))
+        return result
 
-        query = query.order_by(Bill.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
-        items = list((await db.execute(query)).scalars().all())
-        return {"items": items, "total": total, "page": page, "page_size": page_size}
+    async def detail(self, db: AsyncSession, bill: Bill) -> dict:
+        refunds = await db.execute(text("""
+            SELECT id,payment_id,amount,credit_amount,refund_method,refunded_at,credit_note_number
+            FROM public.bill_refunds WHERE hospital_id=public.hms_current_hospital_id()
+              AND bill_id=:bid ORDER BY refunded_at,id
+        """), {"bid": bill.id})
+        policy = await db.scalar(select(Patient.insurance_info).where(
+            Patient.id == bill.patient_id, Patient.hospital_id == TENANT, Patient.is_deleted.is_(False)
+        ))
+        coverage = None
+        if policy:
+            coverage = {key: policy.get(key) for key in ("insurer_name", "tpa_name", "valid_until")}
+            coverage["policy_number_masked"] = (
+                mask_identifier(policy["policy_number"]) if policy.get("policy_number") else None
+            )
+        return {
+            "bill": (await self.present_bills(db, [bill]))[0],
+            "payments": [self.present_payment(p) for p in bill.payments],
+            "refunds": [dict(row) for row in refunds.mappings()],
+            "payers": await self.payer_balances(db, bill.id, bill.total_amount),
+            "patient_coverage": coverage,
+            "estimated_unposted_stay": await self.estimate_open_stay(db, bill.id)
+            if bill.bill_type == BillType.IPD else ZERO,
+        }
 
-    async def record_payment(
-        self, db: AsyncSession, data: PaymentCreate, received_by: str
-    ) -> Payment:
-        bill = await self.get_bill(db, data.bill_id)
-        if bill.payment_status == PaymentStatus.PAID:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bill is already fully paid")
-        if bill.payment_status == PaymentStatus.CANCELLED:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot pay against cancelled bill")
+    async def estimate_open_stay(self, db: AsyncSession, bill_id) -> Decimal:
+        return await db.scalar(text("""
+            SELECT coalesce(sum(a.total),0) FROM public.ipd_cases c
+            JOIN public.ipd_bed_stays s USING(hospital_id,admission_id)
+            CROSS JOIN LATERAL (VALUES ('BED_CHARGE',s.bed_daily),('NURSING',s.nursing_daily))
+                AS rate(code,daily)
+            LEFT JOIN public.service_tariffs t ON t.hospital_id=s.hospital_id
+                AND t.service_code=rate.code AND t.is_active
+            CROSS JOIN LATERAL public.rcm_line_amounts(1,
+              round(rate.daily*greatest(extract(epoch FROM statement_timestamp()-s.started_at),0)/86400,2),
+              0,coalesce(t.gst_percentage,0),false) a
+            WHERE c.hospital_id=public.hms_current_hospital_id() AND c.bill_id=:bid AND s.ended_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM public.ipd_case_packages cp JOIN public.package_inclusions pi
+                ON (pi.hospital_id,pi.package_id)=(cp.hospital_id,cp.package_id)
+                WHERE (cp.hospital_id,cp.admission_id)=(s.hospital_id,s.admission_id)
+                  AND pi.charge_code=rate.code)
+        """), {"bid": bill_id}) or ZERO
 
-        rcp_no = generate_receipt_number()
+    @staticmethod
+    def present_payment(payment: Payment) -> PaymentResponse:
+        reference = payment.transaction_reference
+        if reference and reference.startswith(("v1:", "gAAAA")):
+            reference = decrypt_field(reference)
+        return PaymentResponse(
+            id=UUID(payment.id), bill_id=payment.bill_id, amount=payment.amount,
+            payment_method=payment.payment_method, payment_date=payment.payment_date,
+            receipt_number=payment.receipt_number,
+            transaction_reference=mask_identifier(reference) if reference else None,
+            notes=mask_pii_text(payment.notes) if payment.notes else None,
+            payer=Payer(payment.ipd_payer) if payment.ipd_payer else None,
+        )
+
+    async def post_service_charge(
+        self, db: AsyncSession, bill_id: str, data: BillItemCreate, actor: str,
+        default_department: BillType,
+    ) -> str:
+        if data.unit_price * data.quantity * (1 + data.tax_percent / 100) >= 100_000_000:
+            raise HTTPException(422, "Charge exceeds the invoice line limit")
+        return str(await db.scalar(text("""
+            SELECT public.rcm_post_service_charge(:bill,NULL,:source,:reference,NULL,
+                CAST(:kind AS public.bill_item_type_enum),:department,:description,
+                :price,:quantity,:rate,:hsn,false,:discount,:actor)
+        """), {
+            "bill": bill_id, "source": f"MANUAL:{data.item_type.value}",
+            "reference": data.reference_id or uuid4(), "kind": data.item_type.value,
+            "department": (data.department or default_department).value,
+            "description": mask_pii_text(data.description), "price": data.unit_price,
+            "quantity": data.quantity, "rate": data.tax_percent, "hsn": data.hsn_sac_code,
+            "discount": data.discount_percent, "actor": actor,
+        }))
+
+    async def add_item(self, db: AsyncSession, bill_id: str, data: BillItemCreate, actor: str) -> Bill:
+        bill = await self.get_bill(db, bill_id, for_update=True)
+        await self.require_editable(db, bill)
+        await self.post_service_charge(db, bill.id, data, actor, bill.bill_type)
+        return await self.get_bill(db, bill.id)
+
+    async def require_editable(self, db: AsyncSession, bill: Bill, *, pricing: bool = False) -> None:
+        if bill.rcm_legacy_total is not None:
+            raise HTTPException(409, "Use a supplementary invoice for changes to a historical bill")
+        if (bill.payments and not pricing) or bill.payment_status in {
+            PaymentStatus.CANCELLED, PaymentStatus.REFUNDED
+        }:
+            raise HTTPException(409, "Charges and discounts are fixed once payments are received")
+        closed = await db.scalar(text("""
+            SELECT EXISTS(SELECT FROM public.ipd_cases WHERE bill_id=:bid
+              AND hospital_id=public.hms_current_hospital_id() AND billing_stopped_at IS NOT NULL)
+        """), {"bid": bill.id})
+        if closed:
+            raise HTTPException(409, "Reopen the inpatient ledger before editing charges")
+
+    async def set_discount(self, db: AsyncSession, bill_id: str, amount: Decimal, actor: str) -> Bill:
+        bill = await self.get_bill(db, bill_id, for_update=True)
+        await self.require_editable(db, bill)
+        if amount and (bill.tax_amount > 0 or amount > bill.total_amount + bill.rcm_adjustment):
+            raise HTTPException(422, "Use line discounts on GST invoices. Discount cannot exceed charges.")
+        bill.rcm_adjustment = amount
+        await db.flush()
+        await self.refresh(db, bill_id)
+        await billing_audit(db, actor, "BillDiscount", bill_id, {"amount": str(amount)})
+        return await self.get_bill(db, bill_id)
+
+    async def price_item(
+        self, db: AsyncSession, bill_id: str, item_id: str, data: ChargePricing, actor: str,
+    ) -> Bill:
+        bill = await self.get_bill(db, bill_id, for_update=True)
+        await self.require_editable(db, bill, pricing=True)
+        changed = await db.scalar(text("""
+            UPDATE public.bill_items i SET unit_price=:price,tax_percent=:rate,hsn_sac_code=:hsn,
+              ipd_unpriced=false, total=(SELECT total FROM public.rcm_line_amounts(
+                i.quantity,:price,i.discount_percent,:rate,i.tax_inclusive)), updated_at=now()
+            WHERE i.hospital_id=public.hms_current_hospital_id() AND i.bill_id=:bid AND i.id=:iid
+              AND NOT i.is_deleted AND i.ipd_unpriced RETURNING i.id
+        """), {"price": data.unit_price, "rate": data.gst_percentage, "hsn": data.hsn_sac_code,
+               "bid": bill_id, "iid": item_id})
+        if not changed:
+            raise HTTPException(404, "Unpriced charge not found")
+        await self.refresh(db, bill_id)
+        await billing_audit(db, actor, "BillItemPricing", item_id, {"unit_price": str(data.unit_price)})
+        return await self.get_bill(db, bill_id)
+
+    @staticmethod
+    async def next_document(db: AsyncSession, prefix: str) -> str:
+        return str(await db.scalar(text("SELECT public.rcm_next_document(:prefix)"), {"prefix": prefix}))
+
+    @staticmethod
+    async def refresh(db: AsyncSession, bill_id: str) -> None:
+        await db.execute(text("SELECT public.rcm_refresh_bill(:bid)"), {"bid": bill_id})
+
+    async def payer_balances(self, db: AsyncSession, bill_id, total: Decimal) -> list[dict]:
+        rows = (await db.execute(text("""
+            WITH splits AS (
+              SELECT payer,share_bps FROM public.bill_payer_splits
+              WHERE bill_id=:bid AND hospital_id=public.hms_current_hospital_id()
+            ), allocations AS (
+              SELECT * FROM splits
+              UNION ALL SELECT 'SELF_PAY',10000 WHERE NOT EXISTS(SELECT FROM splits)
+            ), paid AS (
+              SELECT coalesce(p.ipd_payer,'SELF_PAY') AS payer,
+                sum(p.amount-coalesce(r.cash,0)) AS received,sum(coalesce(r.credit,0)) AS credit
+              FROM public.payments p LEFT JOIN LATERAL (
+                SELECT sum(amount) AS cash,sum(credit_amount) AS credit FROM public.bill_refunds r
+                WHERE r.hospital_id=p.hospital_id AND r.bill_id=p.bill_id AND r.payment_id=p.id
+              ) r ON true
+              WHERE p.bill_id=:bid AND p.hospital_id=public.hms_current_hospital_id() AND NOT p.is_deleted
+              GROUP BY 1
+            )
+            SELECT s.payer,s.share_bps,coalesce(p.received,0) AS paid,coalesce(p.credit,0) AS credit
+            FROM allocations s LEFT JOIN paid p USING(payer)
+            ORDER BY s.share_bps DESC,s.payer
+        """), {"bid": bill_id})).mappings()
+        balances = [dict(row) for row in rows]
+        original_total = total + sum((row["credit"] for row in balances), ZERO)
+        for row in balances:
+            row["allocated"] = (original_total * row["share_bps"] / 10000).quantize(
+                CENT, rounding=ROUND_DOWN
+            )
+        if balances:
+            balances[0]["allocated"] += original_total - sum(row["allocated"] for row in balances)
+        for row in balances:
+            row["allocated"] -= row.pop("credit")
+            row["balance_due"] = max(ZERO, row["allocated"] - row["paid"])
+        return balances
+
+    async def set_splits(self, db: AsyncSession, bill_id: str, shares: dict, actor: str) -> Bill:
+        bill = await self.get_bill(db, bill_id, for_update=True)
+        # A settled stay may still be allocated while there are no receipts.
+        if bill.payments or bill.payment_status == PaymentStatus.CANCELLED:
+            raise HTTPException(409, "Payer shares are fixed once payments are received")
+        for payer in Payer:
+            await db.execute(text("""
+                INSERT INTO public.bill_payer_splits(bill_id,payer,share_bps) VALUES(:bid,:payer,:share)
+                ON CONFLICT(bill_id,payer) DO UPDATE SET share_bps=excluded.share_bps
+            """), {"bid": bill_id, "payer": payer.value, "share": shares.get(payer, 0)})
+        await self.refresh(db, bill_id)
+        await billing_audit(db, actor, "BillPayerSplit", bill_id, {"shares": shares})
+        return await self.get_bill(db, bill_id)
+
+    async def record_payment(self, db: AsyncSession, data: PaymentCreate, received_by: str) -> Payment:
+        bill = await self.get_bill(db, str(data.bill_id), for_update=True)
+        payment_id = str(data.payment_id or uuid4())
+        for prior in bill.payments:
+            if prior.id == payment_id:
+                if (prior.amount, prior.payment_method, prior.ipd_payer or Payer.SELF_PAY) != (
+                    data.amount, data.payment_method, data.payer
+                ):
+                    raise HTTPException(409, "Payment ID already used with different details")
+                return prior
+        if bill.payment_status in {PaymentStatus.CANCELLED, PaymentStatus.REFUNDED}:
+            raise HTTPException(409, "The invoice is closed")
+        if any(item.ipd_unpriced for item in bill.items):
+            raise HTTPException(409, "Price every captured charge before receiving payment")
+        balances = await self.payer_balances(db, bill.id, bill.total_amount)
+        due = next((r["balance_due"] for r in balances if r["payer"] == data.payer), ZERO)
+        if data.amount > due:
+            raise HTTPException(409, "Payment exceeds the selected payer's balance")
+        receipt = await self.next_document(db, "RCP")
         payment = Payment(
-            bill_id=data.bill_id,
-            amount=data.amount,
-            payment_method=data.payment_method,
-            transaction_reference=data.transaction_reference,
-            payment_date=datetime.now(UTC),
-            received_by=received_by,
-            receipt_number=rcp_no,
-            notes=data.notes,
+            id=payment_id, bill_id=bill.id, amount=data.amount, payment_method=data.payment_method,
+            transaction_reference=encrypt_field(data.transaction_reference) if data.transaction_reference else None,
+            payment_date=datetime.now(UTC), received_by=received_by, receipt_number=receipt,
+            notes=mask_pii_text(data.notes) if data.notes else None, ipd_payer=data.payer.value,
         )
         db.add(payment)
-
-        # Calculate total paid so far
-        total_paid = sum(Decimal(str(p.amount)) for p in bill.payments) + Decimal(str(data.amount))
-        if total_paid >= Decimal(str(bill.total_amount)):
-            bill.payment_status = PaymentStatus.PAID
-        elif total_paid > Decimal("0.00"):
-            bill.payment_status = PaymentStatus.PARTIAL
-
         await db.flush()
-        await db.refresh(payment)
+        await self.refresh(db, bill.id)
+        await billing_audit(db, received_by, "Payment", payment.id, {
+            "receipt": receipt, "amount": str(data.amount), "payer": data.payer.value,
+        }, AuditAction.CREATE)
         return payment
 
-    async def cancel_bill(self, db: AsyncSession, bill_id: str) -> Bill:
-        bill = await self.get_bill(db, bill_id)
+    async def refund(self, db: AsyncSession, bill_id: str, data: RefundInput, actor: str) -> dict:
+        bill = await self.get_bill(db, bill_id, for_update=True)
+        payment = next((p for p in bill.payments if p.id == str(data.payment_id)), None)
+        if payment is None:
+            raise HTTPException(404, "Receipt not found on this bill")
+        key = data.refund_id or uuid4()
+        credit = data.amount if data.issue_credit else ZERO
+        prior = (await db.execute(text("""
+            SELECT id,payment_id,amount,credit_amount,refund_method,refunded_at,credit_note_number
+            FROM public.bill_refunds WHERE id=:id AND bill_id=:bid
+              AND hospital_id=public.hms_current_hospital_id()
+        """), {"id": key, "bid": bill.id})).mappings().one_or_none()
+        if prior:
+            if (prior["payment_id"], prior["amount"], prior["credit_amount"], prior["refund_method"]) != (
+                data.payment_id, data.amount, credit, data.refund_method
+            ):
+                raise HTTPException(409, "Refund ID already used with different details")
+            return dict(prior)
+        if not data.issue_credit and await db.scalar(text("""
+            SELECT EXISTS(SELECT FROM public.ipd_discharges d JOIN public.ipd_cases c
+              USING(hospital_id,admission_id) WHERE c.bill_id=:bid
+                AND c.hospital_id=public.hms_current_hospital_id() AND d.billing_cleared)
+        """), {"bid": bill.id}):
+            raise HTTPException(409, "A discharged stay requires a matching invoice credit")
+        refunded = await db.scalar(text("""
+            SELECT coalesce(sum(amount),0) FROM public.bill_refunds
+            WHERE hospital_id=public.hms_current_hospital_id() AND bill_id=:bid AND payment_id=:pid
+        """), {"bid": bill_id, "pid": payment.id})
+        if data.amount > payment.amount - refunded or credit > bill.total_amount:
+            raise HTTPException(409, "Refund or credit exceeds the refundable balance")
+        note = await self.next_document(db, "CN")
+        refund = (await db.execute(text("""
+            INSERT INTO public.bill_refunds(id,bill_id,payment_id,amount,credit_amount,reason,
+                refund_method,refunded_by,credit_note_number)
+            VALUES(:id,:bid,:pid,:amount,:credit,:reason,CAST(:method AS public.payment_method_enum),:actor,:number)
+            RETURNING id,payment_id,amount,credit_amount,refund_method,refunded_at,credit_note_number
+        """), {"id": key, "bid": bill.id, "pid": payment.id, "amount": data.amount, "credit": credit,
+               "reason": encrypt_field(data.reason), "method": data.refund_method.value,
+               "actor": actor, "number": note})).mappings().one()
+        await self.refresh(db, bill.id)
+        await billing_audit(db, actor, "BillRefund", key, {
+            "amount": str(data.amount), "credit": str(credit), "credit_note": note,
+        }, AuditAction.CREATE)
+        return dict(refund)
+
+    async def cancel_bill(self, db: AsyncSession, bill_id: str, actor: str) -> Bill:
+        bill = await self.get_bill(db, bill_id, for_update=True)
+        if await self.managed_ipd_bill(db, bill_id=bill_id):
+            raise HTTPException(409, "An inpatient ledger cannot be cancelled here")
         if bill.payments:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot cancel bill with existing payments. Process refund first.",
-            )
-        bill.payment_status = PaymentStatus.CANCELLED
-        await db.flush()
+            raise HTTPException(409, "Issue a refund and credit for a bill with payment history")
+        if bill.payment_status != PaymentStatus.CANCELLED:
+            bill.payment_status = PaymentStatus.CANCELLED
+            await db.flush()
+            await billing_audit(db, actor, "BillCancellation", bill_id, {})
         return bill
 
+    @staticmethod
+    async def managed_ipd_bill(db: AsyncSession, bill_id=None, encounter_id=None) -> bool:
+        return bool(await db.scalar(text("""
+            SELECT EXISTS(SELECT FROM public.ipd_cases c JOIN public.bills b
+              ON (b.hospital_id,b.id)=(c.hospital_id,c.bill_id)
+            WHERE c.hospital_id=public.hms_current_hospital_id()
+              AND (c.bill_id=CAST(:bill AS uuid) OR b.encounter_id=CAST(:encounter AS uuid)))
+        """), {"bill": bill_id, "encounter": encounter_id}))
+
+    async def list_tariffs(self, db: AsyncSession) -> list[dict]:
+        result = await db.execute(text("""
+            SELECT id,service_code,service_name,category,unit_price,gst_percentage,hsn_sac_code,is_active
+            FROM public.service_tariffs WHERE hospital_id=public.hms_current_hospital_id()
+            ORDER BY category,service_code
+        """))
+        return [dict(row) for row in result.mappings()]
+
+    async def upsert_tariff(self, db: AsyncSession, data: TariffInput, actor: str) -> dict:
+        values = data.model_dump()
+        values["service_code"] = data.service_code.upper()
+        row = (await db.execute(text("""
+            INSERT INTO public.service_tariffs(service_code,service_name,category,unit_price,
+              gst_percentage,hsn_sac_code,is_active)
+            VALUES(:service_code,:service_name,:category,:unit_price,:gst_percentage,:hsn_sac_code,:is_active)
+            ON CONFLICT(hospital_id,service_code) DO UPDATE SET service_name=excluded.service_name,
+              category=excluded.category,unit_price=excluded.unit_price,gst_percentage=excluded.gst_percentage,
+              hsn_sac_code=excluded.hsn_sac_code,is_active=excluded.is_active,updated_at=now()
+            RETURNING id,service_code,service_name,category,unit_price,gst_percentage,hsn_sac_code,is_active
+        """), values)).mappings().one()
+        await billing_audit(db, actor, "ServiceTariff", row["id"], {
+            "code": row["service_code"], "unit_price": str(row["unit_price"]), "active": row["is_active"],
+        })
+        return dict(row)
+
     async def get_billing_summary(self, db: AsyncSession, period: str = "today") -> dict:
-        query = select(Bill).where(Bill.is_deleted == False)
-        bills = list((await db.execute(query)).scalars().all())
+        moment = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+        start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+        if period == "monthly":
+            start = start.replace(day=1)
+        row = (await db.execute(text("""
+            WITH ledger AS (
+              SELECT b.*, coalesce(p.amount,0)-coalesce(r.amount,0) AS paid,
+                coalesce(t.balance,0) AS tpa_due
+              FROM public.bills b
+              LEFT JOIN LATERAL (
+                SELECT sum(amount) AS amount FROM public.payments
+                WHERE bill_id=b.id AND hospital_id=b.hospital_id AND NOT is_deleted
+              ) p ON true
+              LEFT JOIN LATERAL (
+                SELECT sum(amount) AS amount FROM public.bill_refunds WHERE bill_id=b.id
+                  AND hospital_id=b.hospital_id
+              ) r ON true
+              LEFT JOIN LATERAL (
+                SELECT greatest(round((b.total_amount+coalesce(all_credits.amount,0))*s.share_bps/10000,2)
+                  -coalesce(payer.amount,0)-coalesce(payer_returns.credits,0)+coalesce(payer_returns.cash,0),0) AS balance
+                FROM public.bill_payer_splits s
+                CROSS JOIN LATERAL (
+                  SELECT sum(amount) AS amount FROM public.payments WHERE bill_id=b.id
+                    AND hospital_id=b.hospital_id AND ipd_payer='INSURANCE_TPA' AND NOT is_deleted
+                ) payer
+                CROSS JOIN LATERAL (
+                  SELECT sum(rf.amount) AS cash,sum(rf.credit_amount) AS credits FROM public.bill_refunds rf
+                  JOIN public.payments pp ON pp.id=rf.payment_id AND pp.hospital_id=rf.hospital_id
+                  WHERE rf.bill_id=b.id AND rf.hospital_id=b.hospital_id AND pp.ipd_payer='INSURANCE_TPA'
+                ) payer_returns
+                CROSS JOIN LATERAL (
+                  SELECT sum(credit_amount) AS amount FROM public.bill_refunds
+                  WHERE bill_id=b.id AND hospital_id=b.hospital_id
+                ) all_credits
+                WHERE s.bill_id=b.id AND s.hospital_id=b.hospital_id AND s.payer='INSURANCE_TPA'
+              ) t ON true
+              WHERE b.hospital_id=public.hms_current_hospital_id() AND NOT b.is_deleted
+            )
+            SELECT count(*) AS total_bills,coalesce(sum(total_amount),0) AS total_amount,
+              coalesce(sum(greatest(total_amount-paid,0)) FILTER (WHERE payment_status IN ('PENDING','PARTIAL')),0)
+                AS total_pending,
+              coalesce(sum(total_amount) FILTER (WHERE payment_status='CANCELLED'),0) AS total_cancelled,
+              (
+                SELECT coalesce(sum(amount),0) FROM public.payments
+                WHERE hospital_id=public.hms_current_hospital_id() AND payment_date>=:start AND NOT is_deleted
+              ) - (
+                SELECT coalesce(sum(amount),0) FROM public.bill_refunds
+                WHERE hospital_id=public.hms_current_hospital_id() AND refunded_at>=:start
+              ) AS total_collected,
+              count(*) FILTER (WHERE EXISTS (
+                SELECT FROM public.ipd_cases c JOIN public.admissions a ON (c.hospital_id,c.admission_id)=(a.hospital_id,a.id)
+                WHERE c.hospital_id=ledger.hospital_id AND c.bill_id=ledger.id AND a.status='ADMITTED'
+              )) AS active_ipd_bills,
+              coalesce(sum(tpa_due) FILTER (WHERE payment_status IN ('PENDING','PARTIAL')),0) AS insurance_pending
+            FROM ledger
+        """), {"start": start})).mappings().one()
+        return dict(row, period=period)
 
-        total_bills = len(bills)
-        total_amount = sum(Decimal(str(b.total_amount)) for b in bills)
-        paid_amount = sum(
-            Decimal(str(b.total_amount)) for b in bills if b.payment_status == PaymentStatus.PAID
-        )
-        pending_amount = sum(
-            Decimal(str(b.total_amount))
-            for b in bills
-            if b.payment_status in (PaymentStatus.PENDING, PaymentStatus.PARTIAL)
-        )
-        cancelled_amount = sum(
-            Decimal(str(b.total_amount)) for b in bills if b.payment_status == PaymentStatus.CANCELLED
-        )
-
+    async def invoice_context(self, db: AsyncSession, bill: Bill) -> dict:
+        identity = (await db.execute(select(
+            Hospital.name, Patient.abha_id,
+        ).join(Patient, Patient.hospital_id == Hospital.id).where(
+            Hospital.id == TENANT, Patient.id == bill.patient_id
+        ))).one()
+        raw_tax = await db.execute(text("""
+            SELECT i.tax_percent AS rate,sum(v.base-v.discount) AS taxable,sum(v.tax) AS tax
+            FROM public.bill_items i CROSS JOIN LATERAL public.rcm_line_amounts(
+              i.quantity,i.unit_price,i.discount_percent,i.tax_percent,i.tax_inclusive
+            ) v WHERE i.bill_id=:bid AND i.hospital_id=public.hms_current_hospital_id()
+              AND NOT i.is_deleted AND NOT i.is_package_included
+            GROUP BY i.tax_percent ORDER BY i.tax_percent
+        """), {"bid": bill.id})
         return {
-            "total_bills": total_bills,
-            "total_amount": total_amount,
-            "total_collected": paid_amount,
-            "total_pending": pending_amount,
-            "total_cancelled": cancelled_amount,
-            "period": period,
+            "hospital": identity.name,
+            "abha": mask_identifier(identity.abha_id)
+            if identity.abha_id and get_settings().ABDM_ENABLED else None,
+            "tax_breakdown": [dict(row) for row in raw_tax.mappings()],
         }
 
 
 billing_service = BillingService()
-

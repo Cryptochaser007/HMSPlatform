@@ -91,7 +91,16 @@ class StorageProvider(ABC):
     async def signed_url(self, object_key: str, expires_in: int = 300, **kwargs) -> str: ...
 
     @abstractmethod
-    async def put_object(self, object_key: str, body: bytes, content_type: str = "application/octet-stream") -> dict: ...
+    async def put_object(
+        self, object_key: str, body: bytes, content_type: str = "application/octet-stream",
+        *, overwrite: bool = False,
+    ) -> dict: ...
+
+    @abstractmethod
+    async def ensure_private(self) -> None: ...
+
+    @abstractmethod
+    async def delete_object(self, object_key: str) -> None: ...
 
 
 class SupabaseStorageAdapter(StorageProvider):
@@ -114,18 +123,42 @@ class SupabaseStorageAdapter(StorageProvider):
             raise RuntimeError("Supabase Storage did not return a signed URL")
         return signed if signed.startswith("http") else f"{self.url}/storage/v1{signed}"
 
-    async def put_object(self, object_key: str, body: bytes, content_type: str = "application/octet-stream") -> dict:
+    async def ensure_private(self) -> None:
+        import httpx
+        async with httpx.AsyncClient(timeout=10) as client:
+            result = await client.get(
+                f"{self.url}/storage/v1/bucket/{quote(self.bucket, safe='')}",
+                headers={"apikey": self.key, "Authorization": f"Bearer {self.key}"},
+            )
+            result.raise_for_status()
+            if result.json().get("public") is not False:
+                raise RuntimeError("Private storage bucket required")
+
+    async def put_object(
+        self, object_key: str, body: bytes, content_type: str = "application/octet-stream",
+        *, overwrite: bool = False,
+    ) -> dict:
         import httpx
         path = quote(object_key, safe="/")
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.post(
                 f"{self.url}/storage/v1/object/{quote(self.bucket)}/{path}",
                 headers={"apikey": self.key, "Authorization": f"Bearer {self.key}",
-                         "Content-Type": content_type, "x-upsert": "false"},
+                         "Content-Type": content_type, "x-upsert": str(overwrite).lower()},
                 content=body,
             )
             response.raise_for_status()
             return response.json() if response.content else {"stored": True}
+
+    async def delete_object(self, object_key: str) -> None:
+        import httpx
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.delete(
+                f"{self.url}/storage/v1/object/{quote(self.bucket, safe='')}/{quote(object_key, safe='/')}",
+                headers={"apikey": self.key, "Authorization": f"Bearer {self.key}"},
+            )
+            if response.status_code != 404:
+                response.raise_for_status()
 
 
 class S3StorageAdapter(StorageProvider):
@@ -143,8 +176,28 @@ class S3StorageAdapter(StorageProvider):
     async def signed_url(self, object_key: str, expires_in: int = 300, **kwargs) -> str:
         return self._s3.generate_presigned_url("get_object", Params={"Bucket": self.bucket, "Key": object_key, "ResponseContentType": kwargs.get("content_type", "application/octet-stream")}, ExpiresIn=expires_in)
 
-    async def put_object(self, object_key: str, body: bytes, content_type: str = "application/octet-stream") -> dict:
-        return self._s3.put_object(Bucket=self.bucket, Key=object_key, Body=body, ContentType=content_type, ServerSideEncryption="aws:kms", SSEKMSKeyId=self.kms_key_id)
+    async def ensure_private(self) -> None:
+        from asyncio import to_thread
+        response = await to_thread(self._s3.get_public_access_block, Bucket=self.bucket)
+        if not all(response["PublicAccessBlockConfiguration"].get(key) for key in (
+            "BlockPublicAcls", "BlockPublicPolicy", "IgnorePublicAcls", "RestrictPublicBuckets",
+        )):
+            raise RuntimeError("Private storage bucket required")
+
+    async def put_object(
+        self, object_key: str, body: bytes, content_type: str = "application/octet-stream",
+        *, overwrite: bool = False,
+    ) -> dict:
+        from asyncio import to_thread
+        condition = {} if overwrite else {"IfNoneMatch": "*"}
+        return await to_thread(
+            self._s3.put_object, Bucket=self.bucket, Key=object_key, Body=body, ContentType=content_type,
+            ServerSideEncryption="aws:kms", SSEKMSKeyId=self.kms_key_id, **condition,
+        )
+
+    async def delete_object(self, object_key: str) -> None:
+        from asyncio import to_thread
+        await to_thread(self._s3.delete_object, Bucket=self.bucket, Key=object_key)
 
 
 def get_kms_provider() -> KMSProvider:

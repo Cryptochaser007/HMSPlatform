@@ -1,0 +1,75 @@
+# Source: Common Drug Codes for India (CDCI) Flat Files, NRCeS / C-DAC, Pune, CC BY 4.0.
+# https://www.nrces.in/services/national-releases#drug_codes | https://creativecommons.org/licenses/by/4.0/
+# SNOMED CT content is governed by the SNOMED CT Affiliate Licence. Product names belong to their owners.
+# Subset and derived display fields for use in India. Source mirror: https://github.com/ohcnetwork/cdci/tree/c6c800b9f00e3371a1fcac2f918551c7a8a7f383/data/source
+snomed_ct_code	name	generic_name	brand_name	substance_name	drug_type	strength	dose_form	route_of_administration	manufacturer	cdci_type
+2767031000189109	1-AL (levocetirizine) 2.5 mg/5 ml oral syrup	Levocetirizine 2.5 mg/5 mL oral syrup	1-AL	Levocetirizine	SYRUP	2.5 mg + 5 ml	Oral syrup	Oral route	FDC Limited	BRAND
+763281000189108	3a (azithromycin) 250 mg oral tablet	Azithromycin 250 mg oral tablet	3a	Azithromycin	TABLET	250 mg	Oral tablet	Oral route	Reliance Formulation Private Limited	BRAND
+510751000189103	ADP (amlodipine besilate) 5 mg oral tablet	Amlodipine (as amlodipine besylate) 5 mg oral tablet	ADP	Amlodipine besylate	TABLET	5 mg	Oral tablet	Oral route	Caplet India Private Limited	BRAND
+1722431000189109	Adol (ibuprofen) 200 mg oral tablet	Ibuprofen 200 mg oral tablet	Adol	Ibuprofen	TABLET	200 mg	Oral tablet	Oral route	Legend Advanced Biomedicinals	BRAND
+2897261000189105	Asat (atorvastatin calcium) 5 mg oral tablet	Atorvastatin (as atorvastatin calcium) 5 mg oral tablet	Asat	Atorvastatin calcium	TABLET	5 mg	Oral tablet	Oral route	Sain Medicaments Private Limited	BRAND
+611711000189102	Bisod (bisoprolol fumarate) 5 mg oral tablet	Bisoprolol fumarate 5 mg oral tablet	Bisod	Bisoprolol fumarate	TABLET	5 mg	Oral tablet	Oral route	Medreich Life Care Limited	BRAND
+445781000189102	Bql (enalapril maleate) 5 mg oral tablet	Enalapril maleate 5 mg oral tablet	Bql	Enalapril maleate	TABLET	5 mg	Oral tablet	Oral route	Zydus Healthcare Limited	BRAND
+408551000189102	Celin (ascorbic acid) 100 mg oral tablet	Ascorbic acid 100 mg oral tablet	Celin	Ascorbic acid	TABLET	100 mg	Oral tablet	Oral route	Glaxosmithkline Asia Private Limited	BRAND
+1387821000189104	Cz 3 (cetirizine) 5 mg/5 mL oral syrup	Cetirizine 5 mg/5 mL oral syrup	Cz 3	Cetirizine	SYRUP	5 mg + 5 mL	Oral syrup	Oral route	Lupin Limited	BRAND
+1733531000189104	Dmp (domperidone) 10 mg orodispersible tablet	Domperidone 10 mg orodispersible tablet	Dmp	Domperidone	TABLET	10 mg	Orodispersible tablet	Oral route	Glorious Biotech	BRAND
+812211000189108	Fa (folic acid) 5 mg oral tablet	Folic acid 5 mg oral tablet	Fa	Folic acid	TABLET	5 mg	Oral tablet	Oral route	Glyco Labs Private Limited	BRAND
+1881451000189101	Ferrous Sulphate (ferrous sulfate) 200 mg oral tablet	Ferrous sulfate 200 mg oral tablet	Ferrous Sulphate	Ferrous sulfate	TABLET	200 mg	Oral tablet	Oral route	Leo Pharmaceuticals	BRAND
+835901000189102	Fexo (fexofenadine) 120 mg oral tablet	Fexofenadine 120 mg oral tablet	Fexo	Fexofenadine	TABLET	120 mg	Oral tablet	Oral route	Torrent Pharmaceuticals Limited	BRAND
+819311000189108	GP (glimepiride) 1 mg oral tablet	Glimepiride 1 mg oral tablet	GP	Glimepiride	TABLET	1 mg	Oral tablet	Oral route	USV Private Limited	BRAND
+502891000189102	Glz (gliclazide) 40 mg oral tablet	Gliclazide 40 mg oral tablet	Glz	Gliclazide	TABLET	40 mg	Oral tablet	Oral route	Alembic Pharmaceuticals Limited	BRAND
+683291000189104	Hyros (hydrochlorothiazide) 25 mg oral tablet	Hydrochlorothiazide 25 mg oral tablet	Hyros	Hydrochlorothiazide	TABLET	25 mg	Oral tablet	Oral route	Roussel Laboratories Private Limited	BRAND
+838001000189109	Isv (ondansetron hydrochloride) 4 mg oral tablet	Ondansetron (as ondansetron hydrochloride) 4 mg oral tablet	Isv	Ondansetron hydrochloride	TABLET	4 mg	Oral tablet	Oral route	Galpha Laboratories Limited	BRAND
+954061000189107	Kamox (amoxicillin) 500 mg oral tablet	Amoxicillin 500 mg oral tablet	Kamox	Amoxicillin	TABLET	500 mg	Oral tablet	Oral route	Kivi Labs Limited	BRAND
+994361000189104	Kast (montelukast sodium) 4 mg oral tablet	Montelukast sodium 4 mg oral tablet	Kast	Montelukast sodium	TABLET	4 mg	Oral tablet	Oral route	Vintech Formulations	BRAND
+1442211000189109	LO (losartan potassium) 25 mg oral tablet	Losartan potassium 25 mg oral tablet	LO	Losartan potassium	TABLET	25 mg	Oral tablet	Oral route	East West Pharma India Private Limited	BRAND
+524671000189100	Lasix (furosemide) 40 mg oral tablet	Furosemide 40 mg oral tablet	Lasix	Furosemide	TABLET	40 mg	Oral tablet	Oral route	Sanofi Aventis Pharma India	BRAND
+1356161000189109	Ld (loratadine) 10 mg oral tablet	Loratadine 10 mg oral tablet	Ld	Loratadine	TABLET	10 mg	Oral tablet	Oral route	Alobiote Healthcare	BRAND
+555661000189109	Lethyrox (levothyroxine) 12.5 mcg oral tablet	Levothyroxine 12.5 mcg oral tablet	Lethyrox	Levothyroxine	TABLET	12.5 mcg	Oral tablet	Oral route	Intas Pharmaceuticals Limited	BRAND
+841461000189105	MB (metoprolol tartrate) 25 mg oral tablet	Metoprolol tartrate 25 mg oral tablet	MB	Metoprolol tartrate	TABLET	25 mg	Oral tablet	Oral route	Lincoln Pharmaceuticals Limited	BRAND
+941251000189101	MF (metformin hydrochloride) 500 mg oral tablet	Metformin hydrochloride 500 mg oral tablet	MF	Metformin hydrochloride	TABLET	500 mg	Oral tablet	Oral route	Psychotropics India Limited	BRAND
+1618081000189100	Ometab (omeprazole) 10 mg oral tablet	Omeprazole 10 mg oral tablet	Ometab	Omeprazole	TABLET	10 mg	Oral tablet	Oral route	Intas Pharmaceuticals Limited	BRAND
+1726521000189107	Ors (sodium chloride and sodium citrate and glucose and potassium chloride) 2.6 g/sachet + 2.9 g/sachet + 13.5 g/sachet + 1.5 g/sachet powder for oral solution	Glucose 13.5 g and potassium chloride 1.5 g and sodium chloride 2.6 g and sodium citrate 2.9 g powder for oral solution sachet	Ors	Sodium chloride / Glucose / Potassium chloride / Sodium citrate	POWDER	2.6 g + 2.9 g + 13.5 g + 1.5 g	Powder for oral solution	Oral route	Intas Pharmaceuticals Limited	BRAND
+991091000189108	Oxra (dapagliflozin propanediol) 5 mg oral tablet	Dapagliflozin (as dapagliflozin propanediol) 5 mg oral tablet	Oxra	Dapagliflozin propanediol	TABLET	5 mg	Oral tablet	Oral route	Sun Pharmaceutical Industries Limited	BRAND
+825581000189104	PA (paracetamol) 500 mg oral tablet	Acetaminophen 500 mg oral tablet	PA	Acetaminophen	TABLET	500 mg	Oral tablet	Oral route	Lincoln Pharmaceuticals Limited	BRAND
+1550931000189100	PP (pantoprazole sodium) 40 mg oral tablet	Pantoprazole sodium 40 mg oral tablet	PP	Pantoprazole sodium	TABLET	40 mg	Oral tablet	Oral route	Allentis Pharmaceuticals Private Limited	BRAND
+681711000189100	Rl (ramipril) 5 mg oral tablet	Ramipril 5 mg oral tablet	Rl	Ramipril	TABLET	5 mg	Oral tablet	Oral route	Sunij Pharma Private Limited	BRAND
+1582941000189102	Rost (rosuvastatin calcium) 5 mg oral tablet	Rosuvastatin (as rosuvastatin calcium) 5 mg oral tablet	Rost	Rosuvastatin calcium	TABLET	5 mg	Oral tablet	Oral route	Hetero Drugs Limited	BRAND
+2022621000189107	Sitaxa (sitagliptin phosphate) 25 mg oral tablet	Sitagliptin (as sitagliptin phosphate) 25 mg oral tablet	Sitaxa	Sitagliptin phosphate	TABLET	25 mg	Oral tablet	Oral route	Torrent Pharmaceuticals Limited	BRAND
+1577281000189109	Tht (telmisartan) 20 mg oral tablet	Telmisartan 20 mg oral tablet	Tht	Telmisartan	TABLET	20 mg	Oral tablet	Oral route	Strides shasun Limited	BRAND
+1597231000189103	Znr (rabeprazole sodium) 10 mg gastro-resistant oral tablet	Rabeprazole sodium 10 mg gastro-resistant oral tablet	Znr	Rabeprazole sodium	TABLET	10 mg	Gastro-resistant oral tablet	Oral route	Sundyota Numandis Probioceuticals Private Limited	BRAND
+322236009	Acetaminophen 500 mg oral tablet	Acetaminophen 500 mg oral tablet		Acetaminophen	TABLET	500 mg	Oral tablet	Oral route		GENERIC
+783049000	Amlodipine (as amlodipine besylate) 5 mg oral tablet	Amlodipine (as amlodipine besylate) 5 mg oral tablet		Amlodipine besylate	TABLET	5 mg	Oral tablet	Oral route		GENERIC
+374646004	Amoxicillin 500 mg oral tablet	Amoxicillin 500 mg oral tablet		Amoxicillin	TABLET	500 mg	Oral tablet	Oral route		GENERIC
+329316006	Ascorbic acid 100 mg oral tablet	Ascorbic acid 100 mg oral tablet		Ascorbic acid	TABLET	100 mg	Oral tablet	Oral route		GENERIC
+2760561000189109	Atorvastatin (as atorvastatin calcium) 5 mg oral tablet	Atorvastatin (as atorvastatin calcium) 5 mg oral tablet		Atorvastatin calcium	TABLET	5 mg	Oral tablet	Oral route		GENERIC
+1145423002	Azithromycin 250 mg oral tablet	Azithromycin 250 mg oral tablet		Azithromycin	TABLET	250 mg	Oral tablet	Oral route		GENERIC
+318590006	Bisoprolol fumarate 5 mg oral tablet	Bisoprolol fumarate 5 mg oral tablet		Bisoprolol fumarate	TABLET	5 mg	Oral tablet	Oral route		GENERIC
+6341000189104	Cetirizine 5 mg/5 mL oral syrup	Cetirizine 5 mg/5 mL oral syrup		Cetirizine	SYRUP	5 mg + 5 mL	Oral syrup	Oral route		GENERIC
+1145542000	Dapagliflozin (as dapagliflozin propanediol) 5 mg oral tablet	Dapagliflozin (as dapagliflozin propanediol) 5 mg oral tablet		Dapagliflozin propanediol	TABLET	5 mg	Oral tablet	Oral route		GENERIC
+1179452000	Domperidone 10 mg orodispersible tablet	Domperidone 10 mg orodispersible tablet		Domperidone	TABLET	10 mg	Orodispersible tablet	Oral route		GENERIC
+318851002	Enalapril maleate 5 mg oral tablet	Enalapril maleate 5 mg oral tablet		Enalapril maleate	TABLET	5 mg	Oral tablet	Oral route		GENERIC
+327438003	Ferrous sulfate 200 mg oral tablet	Ferrous sulfate 200 mg oral tablet		Ferrous sulfate	TABLET	200 mg	Oral tablet	Oral route		GENERIC
+8311000189101	Fexofenadine 120 mg oral tablet	Fexofenadine 120 mg oral tablet		Fexofenadine	TABLET	120 mg	Oral tablet	Oral route		GENERIC
+327550006	Folic acid 5 mg oral tablet	Folic acid 5 mg oral tablet		Folic acid	TABLET	5 mg	Oral tablet	Oral route		GENERIC
+317972000	Furosemide 40 mg oral tablet	Furosemide 40 mg oral tablet		Furosemide	TABLET	40 mg	Oral tablet	Oral route		GENERIC
+3111000189106	Gliclazide 40 mg oral tablet	Gliclazide 40 mg oral tablet		Gliclazide	TABLET	40 mg	Oral tablet	Oral route		GENERIC
+325261003	Glimepiride 1 mg oral tablet	Glimepiride 1 mg oral tablet		Glimepiride	TABLET	1 mg	Oral tablet	Oral route		GENERIC
+1204306003	Glucose 13.5 g and potassium chloride 1.5 g and sodium chloride 2.6 g and sodium citrate 2.9 g powder for oral solution sachet	Glucose 13.5 g and potassium chloride 1.5 g and sodium chloride 2.6 g and sodium citrate 2.9 g powder for oral solution sachet		Sodium chloride / Glucose / Potassium chloride / Sodium citrate	POWDER	13.5 g + 1.5 g + 2.6 g + 2.9 g	Powder for oral solution	Oral route		GENERIC
+376209006	Hydrochlorothiazide 25 mg oral tablet	Hydrochlorothiazide 25 mg oral tablet		Hydrochlorothiazide	TABLET	25 mg	Oral tablet	Oral route		GENERIC
+329652003	Ibuprofen 200 mg oral tablet	Ibuprofen 200 mg oral tablet		Ibuprofen	TABLET	200 mg	Oral tablet	Oral route		GENERIC
+2752261000189101	Levocetirizine 2.5 mg/5 mL oral syrup	Levocetirizine 2.5 mg/5 mL oral syrup		Levocetirizine	SYRUP	2.5 mg + 5 mL	Oral syrup	Oral route		GENERIC
+6291000189101	Levothyroxine 12.5 mcg oral tablet	Levothyroxine 12.5 mcg oral tablet		Levothyroxine	TABLET	12.5 mcg	Oral tablet	Oral route		GENERIC
+320822001	Loratadine 10 mg oral tablet	Loratadine 10 mg oral tablet		Loratadine	TABLET	10 mg	Oral tablet	Oral route		GENERIC
+318955005	Losartan potassium 25 mg oral tablet	Losartan potassium 25 mg oral tablet		Losartan potassium	TABLET	25 mg	Oral tablet	Oral route		GENERIC
+325278007	Metformin hydrochloride 500 mg oral tablet	Metformin hydrochloride 500 mg oral tablet		Metformin hydrochloride	TABLET	500 mg	Oral tablet	Oral route		GENERIC
+409226009	Metoprolol tartrate 25 mg oral tablet	Metoprolol tartrate 25 mg oral tablet		Metoprolol tartrate	TABLET	25 mg	Oral tablet	Oral route		GENERIC
+376830007	Montelukast sodium 4 mg oral tablet	Montelukast sodium 4 mg oral tablet		Montelukast sodium	TABLET	4 mg	Oral tablet	Oral route		GENERIC
+317305007	Omeprazole 10 mg oral tablet	Omeprazole 10 mg oral tablet		Omeprazole	TABLET	10 mg	Oral tablet	Oral route		GENERIC
+322173001	Ondansetron (as ondansetron hydrochloride) 4 mg oral tablet	Ondansetron (as ondansetron hydrochloride) 4 mg oral tablet		Ondansetron hydrochloride	TABLET	4 mg	Oral tablet	Oral route		GENERIC
+373960005	Pantoprazole sodium 40 mg oral tablet	Pantoprazole sodium 40 mg oral tablet		Pantoprazole sodium	TABLET	40 mg	Oral tablet	Oral route		GENERIC
+317324005	Rabeprazole sodium 10 mg gastro-resistant oral tablet	Rabeprazole sodium 10 mg gastro-resistant oral tablet		Rabeprazole sodium	TABLET	10 mg	Gastro-resistant oral tablet	Oral route		GENERIC
+408051007	Ramipril 5 mg oral tablet	Ramipril 5 mg oral tablet		Ramipril	TABLET	5 mg	Oral tablet	Oral route		GENERIC
+409108001	Rosuvastatin (as rosuvastatin calcium) 5 mg oral tablet	Rosuvastatin (as rosuvastatin calcium) 5 mg oral tablet		Rosuvastatin calcium	TABLET	5 mg	Oral tablet	Oral route		GENERIC
+423962004	Sitagliptin (as sitagliptin phosphate) 25 mg oral tablet	Sitagliptin (as sitagliptin phosphate) 25 mg oral tablet		Sitagliptin phosphate	TABLET	25 mg	Oral tablet	Oral route		GENERIC
+134463001	Telmisartan 20 mg oral tablet	Telmisartan 20 mg oral tablet		Telmisartan	TABLET	20 mg	Oral tablet	Oral route		GENERIC

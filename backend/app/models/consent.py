@@ -12,6 +12,11 @@ from app.core.database import Base, TenantOwned
 
 
 class ConsentType(str, enum.Enum):
+    ABDM_LINK = "ABDM_LINK"
+    DATA_SHARE = "DATA_SHARE"
+    TELEMEDICINE = "TELEMEDICINE"
+    SURGERY = "SURGERY"
+    GENERAL = "GENERAL"
     TREATMENT = "TREATMENT"
     DATA_PROCESSING = "DATA_PROCESSING"
     DATA_SHARING = "DATA_SHARING"

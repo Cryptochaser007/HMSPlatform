@@ -73,6 +73,13 @@ class Permission(str, Enum):
     ADMISSION_UPDATE = "ADMISSION_UPDATE"
     ADMISSION_READ = "ADMISSION_READ"
 
+    IPD_CLINICAL_READ = "IPD_CLINICAL_READ"
+    IPD_ADMINISTER = "IPD_ADMINISTER"
+    IPD_VITALS_RECORD = "IPD_VITALS_RECORD"
+    IPD_MONITOR_INGEST = "IPD_MONITOR_INGEST"
+    IPD_DISCHARGE = "IPD_DISCHARGE"
+    IPD_SUPPLIES = "IPD_SUPPLIES"
+
     # Quality & Incidents
     QUALITY_MANAGE = "QUALITY_MANAGE"
     QUALITY_READ = "QUALITY_READ"
@@ -108,6 +115,7 @@ ROLE_PERMISSIONS: dict[Role, set[Permission]] = {
     Role.SUPER_ADMIN: set(Permission),  # all permissions
 
     Role.HOSPITAL_ADMIN: {
+        Permission.IPD_CLINICAL_READ, Permission.IPD_MONITOR_INGEST,
         Permission.PATIENT_CREATE, Permission.PATIENT_READ, Permission.PATIENT_UPDATE,
         Permission.PATIENT_DELETE,
         Permission.EMR_READ,
@@ -131,6 +139,7 @@ ROLE_PERMISSIONS: dict[Role, set[Permission]] = {
     },
 
     Role.DOCTOR: {
+        Permission.IPD_CLINICAL_READ, Permission.IPD_VITALS_RECORD, Permission.IPD_DISCHARGE,
         Permission.PATIENT_CREATE, Permission.PATIENT_READ, Permission.PATIENT_UPDATE,
         Permission.EMR_CREATE, Permission.EMR_READ, Permission.EMR_UPDATE,
         Permission.PRESCRIPTION_CREATE, Permission.PRESCRIPTION_READ,
@@ -150,6 +159,7 @@ ROLE_PERMISSIONS: dict[Role, set[Permission]] = {
     },
 
     Role.NURSE: {
+        Permission.IPD_CLINICAL_READ, Permission.IPD_ADMINISTER, Permission.IPD_VITALS_RECORD, Permission.IPD_SUPPLIES,
         Permission.PATIENT_READ, Permission.PATIENT_UPDATE,
         Permission.EMR_CREATE, Permission.EMR_READ, Permission.EMR_UPDATE,
         Permission.PRESCRIPTION_READ,
@@ -175,6 +185,7 @@ ROLE_PERMISSIONS: dict[Role, set[Permission]] = {
     },
 
     Role.LAB_TECHNICIAN: {
+        Permission.IPD_SUPPLIES, Permission.ADMISSION_READ,
         Permission.PATIENT_READ,
         Permission.LAB_ORDER_READ,
         Permission.LAB_RESULT_CREATE, Permission.LAB_RESULT_UPDATE,
@@ -192,6 +203,7 @@ ROLE_PERMISSIONS: dict[Role, set[Permission]] = {
     },
 
     Role.BILLING_CLERK: {
+        Permission.ADMISSION_READ,
         Permission.PATIENT_READ,
         Permission.BILLING_CREATE, Permission.BILLING_READ, Permission.BILLING_UPDATE,
         Permission.PAYMENT_RECEIVE,

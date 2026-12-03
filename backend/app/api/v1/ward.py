@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import AuditAction, get_audit_logger
@@ -21,6 +21,7 @@ from app.schemas.ward import (
     WardSetupRequest,
     WardSetupStatus,
 )
+from app.services import ipd_service
 from app.services.ward_service import ward_service
 
 router = APIRouter(prefix="/wards", tags=["Ward & Bed Management"])
@@ -90,8 +91,13 @@ async def update_bed_status(
     bed_id: str,
     body: BedStatusUpdate,
     db: AsyncSession = Depends(get_db),
+    user: dict[str, Any] = Depends(get_current_user),
 ) -> BedResponse:
     """Update bed status (AVAILABLE, MAINTENANCE, OCCUPIED)."""
+    if await ipd_service.legacy_managed_case(db):
+        if body.status == "OCCUPIED":
+            raise HTTPException(409, "Use inpatient admission to occupy this bed")
+        await ipd_service.bed_status(db, user, bed_id, body.status)
     bed = await ward_service.update_bed_status(db, bed_id, body.status)
     return BedResponse.model_validate(bed)
 
@@ -108,6 +114,8 @@ async def admit_patient(
     db: AsyncSession = Depends(get_db),
 ) -> AdmissionResponse:
     """Admit patient to an inpatient bed (IPD intake)."""
+    if await ipd_service.legacy_managed_case(db):
+        raise HTTPException(409, "Use POST /api/v1/ipd/admissions for inpatient admission")
     admission = await ward_service.admit_patient(
         db, data, admitted_by=current_user["user_id"]
     )
@@ -135,6 +143,8 @@ async def transfer_bed(
     db: AsyncSession = Depends(get_db),
 ) -> AdmissionResponse:
     """Transfer admitted patient to another bed / ward."""
+    if await ipd_service.legacy_managed_case(db, admission_id):
+        raise HTTPException(409, "Use the IPD command center to transfer this admission")
     admission = await ward_service.transfer_bed(db, admission_id, new_bed_id)
     return AdmissionResponse.model_validate(admission)
 
@@ -150,6 +160,8 @@ async def discharge_patient(
     db: AsyncSession = Depends(get_db),
 ) -> AdmissionResponse:
     """Discharge inpatient, releasing occupied bed."""
+    if await ipd_service.legacy_managed_case(db, admission_id):
+        raise HTTPException(409, "Use the IPD command center to discharge this admission")
     admission = await ward_service.discharge_patient(db, admission_id, data)
     return AdmissionResponse.model_validate(admission)
 

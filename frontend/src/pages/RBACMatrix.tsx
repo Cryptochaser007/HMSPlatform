@@ -1,3 +1,5 @@
+import { ClearSelection } from '../components/ui/ClinicalUI';
+import { FocusCard, useFocusGroup } from '../components/ui/FocusCard';
 import React, { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { UserRole } from '../types';
@@ -7,7 +9,6 @@ import {
   Eye,
   Lock,
   UserCheck,
-  Sliders,
   FileText,
   CreditCard,
   Info,
@@ -350,7 +351,8 @@ const PERMISSION_MATRIX: MatrixRow[] = [
 
 export const RBACMatrix: React.FC = () => {
   const { user } = useAuth();
-  const [selectedRole, setSelectedRole] = useState<UserRole>(user?.role || 'DOCTOR');
+  const preview = useFocusGroup();
+  const selectedRole = (preview.selected as UserRole | null) ?? user?.role ?? 'DOCTOR';
   const [filterCategory, setFilterCategory] = useState<string>('ALL');
 
   const currentRoleInfo = ROLES_INFO.find((r) => r.role === selectedRole) || ROLES_INFO[2];
@@ -387,60 +389,34 @@ export const RBACMatrix: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* Header Banner */}
-      <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-brand-900 rounded-2xl p-6 text-white shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <header className="clinical-pagebar">
         <div>
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-white/10 backdrop-blur-md rounded-full text-xs font-semibold text-emerald-300 mb-2">
-            <ShieldCheck className="w-3.5 h-3.5" /> DPDP Act 2023 & NABH 5th Edition Standard
-          </div>
-          <h1 className="text-2xl font-bold tracking-tight">Role-Based Access Control (RBAC) Matrix</h1>
-          <p className="text-sm text-slate-300 mt-1 max-w-2xl">
-            Granular permission boundaries governing who can access patient records, clinical notes, prescriptions, and
-            billing data under statutory privacy and medical confidentiality laws.
-          </p>
+          <h1>Role and permission matrix</h1>
+          <p className="mt-1 text-sm text-slate-600">Review hospital access by role and module.</p>
         </div>
-        <div className="bg-white/10 backdrop-blur-md border border-white/20 p-4 rounded-xl flex items-center gap-3 self-start md:self-auto">
-          <div className="p-2 bg-brand-500 rounded-lg text-white">
-            <Sliders className="w-6 h-6" />
-          </div>
-          <div>
-            <div className="text-xs uppercase font-medium text-slate-300">Active Viewing Role</div>
-            <div className="text-sm font-bold text-white font-mono">{user?.role}</div>
+        <div className="flex items-center gap-3 rounded-xl bg-sky-100 p-3 text-sky-900">
+          <ShieldCheck className="h-5 w-5" aria-hidden="true" />
+          <div><p className="text-xs font-medium">Your signed-in role</p>
+            <p className="text-sm font-semibold">{ROLES_INFO.find(r=>r.role===user?.role)?.title ?? '—'}</p>
           </div>
         </div>
-      </div>
+      </header>
 
-      {/* Role Picker Carousel / Pills */}
-      <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-4">
-        <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-3">
-          Select Role to Inspect Access Boundaries & Simulate Permissions:
+      <section className="clinical-surface space-y-3 p-4" aria-label="Role preview">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-semibold">Preview a role</h2>
+          {preview.selected && <ClearSelection onClick={preview.clear} />}
         </div>
-        <div className="flex flex-wrap gap-2">
-          {ROLES_INFO.map((r) => (
-            <button
-              key={r.role}
-              onClick={() => setSelectedRole(r.role)}
-              className={`py-2 px-3.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-2 border ${
-                selectedRole === r.role
-                  ? 'bg-brand-600 text-white border-brand-600 shadow-sm ring-2 ring-brand-500/20'
-                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-              }`}
-            >
-              <span>{r.title}</span>
-              <span
-                className={`text-[10px] px-1.5 py-0.2 rounded font-mono ${
-                  selectedRole === r.role ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-600'
-                }`}
-              >
-                {r.accessScore}%
-              </span>
-            </button>
-          ))}
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-5">
+          {ROLES_INFO.map(r => <FocusCard key={r.role} itemId={r.role} selectedId={preview.selected} onSelect={preview.toggle}
+            className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold">
+            {r.title}
+          </FocusCard>)}
         </div>
-      </div>
+      </section>
 
       {/* Role Detail Spotlight */}
-      <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-6 grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div className="clinical-surface grid gap-6 p-4 sm:p-5 lg:grid-cols-3">
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
@@ -451,7 +427,7 @@ export const RBACMatrix: React.FC = () => {
             </div>
             <div className="text-right">
               <div className="text-2xl font-bold text-slate-900">{currentRoleInfo.accessScore}%</div>
-              <div className="text-[10px] text-slate-500 font-semibold uppercase">Platform Scope</div>
+              <div className="text-[10px] text-slate-500 font-semibold uppercase">Reference scope</div>
             </div>
           </div>
 
@@ -459,7 +435,7 @@ export const RBACMatrix: React.FC = () => {
           <div>
             <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden">
               <div
-                className={`h-full rounded-full transition-all duration-500 ${
+                className={`h-full rounded-full transition-[width] duration-200 ${
                   currentRoleInfo.accessScore >= 80
                     ? 'bg-emerald-500'
                     : currentRoleInfo.accessScore >= 50
@@ -496,7 +472,7 @@ export const RBACMatrix: React.FC = () => {
 
           <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
             <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
-              <CreditCard className="w-4 h-4 text-amber-600" />
+              <CreditCard className="w-4 h-4 text-sky-700" />
               Billing & Revenue
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">{currentRoleInfo.financialAccess}</p>
@@ -505,7 +481,7 @@ export const RBACMatrix: React.FC = () => {
       </div>
 
       {/* Interactive Permission Matrix Table */}
-      <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+      <div className="clinical-surface overflow-hidden">
         <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50">
           <div>
             <h3 className="text-sm font-bold text-slate-900">Hospital Operational Permission Matrix</h3>
@@ -516,6 +492,7 @@ export const RBACMatrix: React.FC = () => {
           <div className="flex items-center gap-2">
             <span className="text-xs font-semibold text-slate-600">Module:</span>
             <select
+              aria-label="Filter permission module"
               value={filterCategory}
               onChange={(e) => setFilterCategory(e.target.value)}
               className="px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-brand-500"
@@ -530,11 +507,11 @@ export const RBACMatrix: React.FC = () => {
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
+          <table className="clinical-table min-w-[65rem]">
             <thead>
               <tr className="bg-slate-100 text-[11px] font-bold text-slate-700 uppercase tracking-wider border-b border-slate-200">
-                <th className="py-3 px-4 w-72">Operation / Resource</th>
-                <th className="py-3 px-3 text-center">Selected: {selectedRole}</th>
+                <th scope="col" className="sticky left-0 z-[2] w-64 border-r border-slate-200 px-4 py-3">Operation / Resource</th>
+                <th scope="col" className="border-x border-sky-200 px-3 py-3 text-center !bg-sky-100">Preview: {currentRoleInfo.title}</th>
                 <th className="py-3 px-3 text-center">DOCTOR</th>
                 <th className="py-3 px-3 text-center">NURSE</th>
                 <th className="py-3 px-3 text-center">FRONT_DESK</th>
@@ -546,11 +523,11 @@ export const RBACMatrix: React.FC = () => {
             <tbody className="divide-y divide-slate-200 text-xs">
               {filteredMatrix.map((item, idx) => (
                 <tr key={idx} className="hover:bg-slate-50/80 transition-colors">
-                  <td className="py-3 px-4">
+                  <td className="sticky left-0 z-[1] border-r border-slate-200 bg-white px-4 py-3">
                     <div className="font-semibold text-slate-800">{item.permission}</div>
                     <div className="text-[11px] text-slate-500">{item.description}</div>
                   </td>
-                  <td className="py-3 px-3 text-center bg-brand-50/40 border-x border-brand-100 font-medium">
+                  <td className="py-3 px-3 text-center bg-sky-50 border-x border-sky-100 font-medium">
                     {renderBadge(item.access[selectedRole])}
                   </td>
                   <td className="py-3 px-3 text-center">{renderBadge(item.access.DOCTOR)}</td>
@@ -567,15 +544,15 @@ export const RBACMatrix: React.FC = () => {
 
         {/* Legend Footer */}
         <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-600">
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-3">
             <span className="font-semibold">Legend:</span>
             <span className="flex items-center gap-1.5">{renderBadge('FULL')} Can modify, prescribe or bill</span>
             <span className="flex items-center gap-1.5">{renderBadge('VIEW')} Read-only observation</span>
-            <span className="flex items-center gap-1.5">{renderBadge('RESTRICTED')} Blocked by DPDP policy</span>
+            <span className="flex items-center gap-1.5">{renderBadge('RESTRICTED')} Access restricted</span>
           </div>
           <div className="text-[11px] text-slate-500 flex items-center gap-1">
             <Info className="w-3.5 h-3.5" />
-            Permissions are cryptographically enforced on all FastAPI backend endpoints.
+            This preview reflects role permissions. Your session keeps its assigned role.
           </div>
         </div>
       </div>

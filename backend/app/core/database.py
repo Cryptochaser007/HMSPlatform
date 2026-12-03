@@ -36,6 +36,7 @@ if os.environ.get("VERCEL") == "1":
     engine = create_async_engine(
         settings.DATABASE_URL,
         echo=settings.DEBUG,
+        hide_parameters=True,
         poolclass=NullPool,
         connect_args=connect_args,
     )
@@ -43,6 +44,7 @@ else:
     engine = create_async_engine(
         settings.DATABASE_URL,
         echo=settings.DEBUG,
+        hide_parameters=True,
         pool_size=20,
         max_overflow=10,
         pool_pre_ping=True,

@@ -318,7 +318,8 @@ async def test_signup_isolation_idle_lockout_and_audit(monkeypatch):
         profile = await first.get("/api/v1/auth/me")
         assert profile.status_code == 200, profile.text
         patient = {"first_name": "Private", "last_name": "Patient", "date_of_birth": "1990-01-01",
-                   "gender": "MALE", "phone": "9876543210"}
+                   "gender": "MALE", "phone": "9876543210", "state": "Karnataka",
+                   "district": "Bengaluru", "privacy_consent": True}
         assert (await first.post("/api/v1/patients/", json={**patient, "abha_id": "12345678901234"})).status_code == 403
         created = await first.post("/api/v1/patients/", json=patient)
         assert created.status_code == 201, created.text
@@ -422,7 +423,8 @@ async def test_opd_assigns_only_active_doctors_from_the_hospital():
 
         patient = await first.post("/api/v1/patients/", json={
             "first_name": "Synthetic", "last_name": "Patient", "date_of_birth": "1990-01-01",
-            "gender": "MALE", "phone": "9876543210",
+            "gender": "MALE", "phone": "9876543210", "state": "Karnataka",
+            "district": "Bengaluru", "privacy_consent": True,
         })
         assert patient.status_code == 201
         encounter = {
@@ -462,14 +464,18 @@ async def test_duplicate_signup_rolls_back_hospital():
 
 @DATABASE_TEST
 @pytest.mark.asyncio
-async def test_migration_can_be_reapplied_without_deleting_data():
+async def test_current_migration_can_be_reapplied_without_deleting_data():
     owner = await asyncpg.connect(OWNER_URL)
     try:
         before = await owner.fetchval("SELECT count(*) FROM users")
-        migration = Path(__file__).parents[1] / "migrations/003_stage1_multitenancy_and_rls.sql"
+        # Stage 1 itself is reapplied twice on its original schema in the upgrade test below.
+        # Replaying a historical migration on today's schema would recreate superseded drug FKs.
+        global_drugs = await owner.fetchval("SELECT count(*) FROM drugs WHERE hospital_id IS NULL")
+        migration = Path(__file__).parents[1] / "migrations/008_cdci_drugs_and_emr_rx_templates.sql"
         await owner.execute(migration.read_text(encoding="utf-8"))
         await owner.execute(migration.read_text(encoding="utf-8"))
         assert await owner.fetchval("SELECT count(*) FROM users") == before
+        assert await owner.fetchval("SELECT count(*) FROM drugs WHERE hospital_id IS NULL") == global_drugs
         assert await owner.fetchval(
             "SELECT tgenabled='O' FROM pg_trigger WHERE tgname='trg_audit_logs_no_mutation'"
         )

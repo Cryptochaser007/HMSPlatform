@@ -1,8 +1,11 @@
+import { ClearSelection, EmptyState, Skeleton } from '../components/ui/ClinicalUI';
+import { cardFocusState, FocusCard, useFocusGroup } from '../components/ui/FocusCard';
 import React, { useState, useEffect } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { encountersApi, clinicalApi } from '../services/api';
-import { Encounter, Vitals, PrescriptionItem, LabResultItem } from '../types';
-import { DigitalRxModal } from '../components/common/DigitalRxModal';
+import { encountersApi } from '../services/api';
+import { clinicalApi } from '../api';
+import { Encounter, Vitals, LabResultItem, RecordedVitals } from '../types';
+import { PrescriptionEditor } from '../components/emr/PrescriptionEditor';
 import { HIULongitudinalPanel } from '../components/emr/HIULongitudinalPanel';
 import { ABHA_UNAVAILABLE, useAbdmEnabled } from '../context/AbdmAvailability';
 import { useAuth } from '../context/AuthContext';
@@ -10,174 +13,17 @@ import {
   Stethoscope,
   Activity,
   FileText,
-  Pill,
   CheckCircle2,
   AlertCircle,
-  Plus,
-  Trash2,
   ArrowLeft,
   Microscope,
-  Sparkles,
   ArrowUpRight,
   ArrowDownRight,
   Printer,
   ShieldCheck,
 } from 'lucide-react';
 
-interface ClinicalTemplate {
-  id: string;
-  name: string;
-  icon: string;
-  assessment: string;
-  plan: string;
-  drugs: PrescriptionItem[];
-}
-
-const CLINICAL_TEMPLATES: ClinicalTemplate[] = [
-  {
-    id: 'uri',
-    name: 'Acute Pharyngitis / URI',
-    icon: '🌡️',
-    assessment: 'Acute viral pharyngitis with mild nasal congestion and low-grade pyrexia. Chest clear bilaterally.',
-    plan: 'Adequate hydration, steam inhalation BD, warm saline gargles. Prescribed antipyretic & antihistaminic.',
-    drugs: [
-      {
-        drug_name: 'Paracetamol 650mg',
-        dosage: '1 Tablet',
-        frequency: 'TDS (Thrice daily)',
-        duration_days: 3,
-        instructions: 'After food for fever/body aches',
-      },
-      {
-        drug_name: 'Cetirizine 10mg',
-        dosage: '1 Tablet',
-        frequency: 'OD (Once daily)',
-        duration_days: 5,
-        instructions: 'At night after food',
-      },
-      {
-        drug_name: 'Azithromycin 500mg',
-        dosage: '1 Tablet',
-        frequency: 'OD (Once daily)',
-        duration_days: 3,
-        instructions: '1 hour before food',
-      },
-    ],
-  },
-  {
-    id: 'diabetes',
-    name: 'Type 2 Diabetes Routine',
-    icon: '🩺',
-    assessment: 'Type 2 Diabetes Mellitus with sub-optimal glycemic control (HbA1c 7.8%). No ketonuria.',
-    plan: 'Low glycemic index diabetic diet, 30 min daily aerobic walks. Fasting blood sugar log. Serum creatinine in 3 months.',
-    drugs: [
-      {
-        drug_name: 'Metformin 500mg SR',
-        dosage: '1 Tablet',
-        frequency: 'BD (Twice daily)',
-        duration_days: 30,
-        instructions: 'Take with main meals',
-      },
-      {
-        drug_name: 'Glimepiride 1mg',
-        dosage: '1 Tablet',
-        frequency: 'OD (Once daily)',
-        duration_days: 30,
-        instructions: 'Before breakfast',
-      },
-      {
-        drug_name: 'Methylcobalamin 1500mcg',
-        dosage: '1 Tablet',
-        frequency: 'OD (Once daily)',
-        duration_days: 30,
-        instructions: 'After dinner',
-      },
-    ],
-  },
-  {
-    id: 'hypertension',
-    name: 'Hypertension Regimen',
-    icon: '💓',
-    assessment: 'Essential Systemic Hypertension (Stage 1). Sitting BP 146/92 mmHg. Fundus examination normal.',
-    plan: 'DASH low-sodium diet (<2g sodium/day). Daily morning home BP logging. Review in 4 weeks.',
-    drugs: [
-      {
-        drug_name: 'Telmisartan 40mg',
-        dosage: '1 Tablet',
-        frequency: 'OD (Once daily)',
-        duration_days: 30,
-        instructions: 'Morning after breakfast',
-      },
-      {
-        drug_name: 'Amlodipine 5mg',
-        dosage: '1 Tablet',
-        frequency: 'OD (Once daily)',
-        duration_days: 30,
-        instructions: 'Bedtime',
-      },
-    ],
-  },
-  {
-    id: 'gastritis',
-    name: 'Acute Gastritis / GERD',
-    icon: '🦠',
-    assessment: 'Acute erosive gastritis with dyspepsia and mild gastroesophageal reflux. No hematemesis.',
-    plan: 'Avoid spicy, oily food and carbonated drinks. Small frequent meals. Do not recline within 2 hrs of meals.',
-    drugs: [
-      {
-        drug_name: 'Pantoprazole 40mg',
-        dosage: '1 Tablet',
-        frequency: 'OD (Once daily)',
-        duration_days: 14,
-        instructions: '30 mins before breakfast',
-      },
-      {
-        drug_name: 'Domperidone 10mg',
-        dosage: '1 Tablet',
-        frequency: 'BD (Twice daily)',
-        duration_days: 5,
-        instructions: 'Before meals',
-      },
-      {
-        drug_name: 'Sucralfate Syrup 10ml',
-        dosage: '10 ml',
-        frequency: 'TDS (Thrice daily)',
-        duration_days: 7,
-        instructions: 'Between meals',
-      },
-    ],
-  },
-  {
-    id: 'pain',
-    name: 'Lumbar Strain / Joint Pain',
-    icon: '🦴',
-    assessment: 'Acute lower lumbar musculoskeletal strain. Paravertebral spasm present. Straight leg raise negative.',
-    plan: 'Ergonomic lumbar support, avoid heavy lifting. Ice packs for 48 hrs, followed by gentle core exercises.',
-    drugs: [
-      {
-        drug_name: 'Aceclofenac 100mg + Paracetamol 325mg',
-        dosage: '1 Tablet',
-        frequency: 'BD (Twice daily)',
-        duration_days: 5,
-        instructions: 'Strictly after meals',
-      },
-      {
-        drug_name: 'Thiocolchicoside 4mg',
-        dosage: '1 Capsule',
-        frequency: 'BD (Twice daily)',
-        duration_days: 5,
-        instructions: 'Muscle relaxant at bedtime',
-      },
-      {
-        drug_name: 'Diclofenac Gel 1%',
-        dosage: 'Local Application',
-        frequency: 'TDS (Thrice daily)',
-        duration_days: 7,
-        instructions: 'Apply gently over lower back',
-      },
-    ],
-  },
-];
+const emptySoap = { subjective: '', objective: '', assessment: '', plan: '' };
 
 const SAMPLE_LAB_RESULTS: LabResultItem[] = [
   // Hematology (CBC)
@@ -301,6 +147,7 @@ export const DoctorEMR: React.FC = () => {
   const navigate = useNavigate();
   const encounterIdFromUrl = searchParams.get('encounter_id');
 
+  const panelFocus = useFocusGroup();
   const [activeTab, setActiveTab] = useState<'soap' | 'labs' | 'hiu'>('soap');
   const [encounters, setEncounters] = useState<Encounter[]>([]);
   const [selectedEncounterId, setSelectedEncounterId] = useState<string>(encounterIdFromUrl || '');
@@ -308,20 +155,10 @@ export const DoctorEMR: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
-  const [rxModalOpen, setRxModalOpen] = useState(false);
   const { user } = useAuth();
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   // Vitals State
-  const [vitals, setVitals] = useState<Vitals>({
-    temperature: 98.6,
-    systolic: 120,
-    diastolic: 80,
-    pulse: 76,
-    spo2: 99,
-    weight: 70,
-    height: 175,
-  });
+  const [vitals, setVitals] = useState<Vitals>({});
 
   // Computed BMI
   const bmi =
@@ -329,39 +166,15 @@ export const DoctorEMR: React.FC = () => {
       ? (vitals.weight / Math.pow(vitals.height / 100, 2)).toFixed(1)
       : '—';
 
-  // SOAP Note State
-  const [soap, setSoap] = useState({
-    subjective: 'Patient reports persistent headache and mild fatigue for the past 48 hours. No shortness of breath.',
-    objective: 'Chest clear bilaterally. Heart sounds S1 S2 heard, no murmurs. Abdomen soft, non-tender. Throat mildly congested.',
-    assessment: 'Acute viral pharyngitis with tension headache. Rule out secondary hypertension.',
-    plan: 'Adequate hydration, warm saline gargles. Prescribed antipyretic and antihistaminic. Follow-up after 3 days if fever persists.',
-  });
-
-  // Prescriptions State
-  const [prescriptions, setPrescriptions] = useState<PrescriptionItem[]>([
-    {
-      drug_name: 'Paracetamol 650mg',
-      dosage: '1 Tablet',
-      frequency: 'TDS (Thrice daily)',
-      duration_days: 3,
-      instructions: 'After food for fever/body aches',
-    },
-    {
-      drug_name: 'Cetirizine 10mg',
-      dosage: '1 Tablet',
-      frequency: 'OD (Once daily at bedtime)',
-      duration_days: 5,
-      instructions: 'At night after meals',
-    },
-  ]);
-
-  const [newDrug, setNewDrug] = useState<PrescriptionItem>({
-    drug_name: '',
-    dosage: '1 Tablet',
-    frequency: 'BD (Twice daily)',
-    duration_days: 5,
-    instructions: 'After meals',
-  });
+  const { temperature, systolic, diastolic, ...otherVitals } = vitals;
+  const recordedVitals: RecordedVitals = {
+    ...otherVitals, bp_systolic: systolic, bp_diastolic: diastolic,
+    temperature: temperature === undefined ? undefined : Number(((temperature - 32) * 5 / 9).toFixed(1)),
+    bmi: bmi === '—' ? undefined : Number(bmi),
+  };
+  const [soap, setSoap] = useState(emptySoap);
+  useEffect(() => { setSoap(emptySoap); setVitals({}); }, [selectedEncounterId]);
+  useEffect(() => { if (encounterIdFromUrl) setSelectedEncounterId(encounterIdFromUrl); }, [encounterIdFromUrl]);
 
   useEffect(() => {
     const fetchEncounters = async () => {
@@ -385,32 +198,9 @@ export const DoctorEMR: React.FC = () => {
 
   const activeEncounter = encounters.find((e) => e.id === selectedEncounterId);
 
-  const handleApplyTemplate = (tmpl: ClinicalTemplate) => {
-    setSoap((prev) => ({
-      ...prev,
-      assessment: tmpl.assessment,
-      plan: tmpl.plan,
-    }));
-    setPrescriptions(tmpl.drugs);
-    setToastMsg(`Applied CPOE Template: ${tmpl.name}!`);
-    setTimeout(() => setToastMsg(null), 3000);
-  };
-
-  const handleAddDrug = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newDrug.drug_name.trim()) return;
-    setPrescriptions([...prescriptions, newDrug]);
-    setNewDrug({
-      drug_name: '',
-      dosage: '1 Tablet',
-      frequency: 'BD (Twice daily)',
-      duration_days: 5,
-      instructions: 'After meals',
-    });
-  };
-
-  const handleRemoveDrug = (index: number) => {
-    setPrescriptions(prescriptions.filter((_, i) => i !== index));
+  const openPrescription = () => {
+    setActiveTab('soap');
+    window.setTimeout(() => document.getElementById('digital-prescription')?.scrollIntoView({ block: 'start' }), 0);
   };
 
   const handleSaveConsultation = async () => {
@@ -432,10 +222,7 @@ export const DoctorEMR: React.FC = () => {
         objective: soap.objective,
         assessment: soap.assessment,
         plan: soap.plan,
-        vitals: {
-          ...vitals,
-          bmi: parseFloat(bmi as string) || undefined,
-        },
+        vitals: recordedVitals,
       });
 
       // 2. Mark Encounter as Completed
@@ -453,15 +240,10 @@ export const DoctorEMR: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* Toast Alert */}
-      {toastMsg && (
-        <div className="fixed top-20 right-6 z-50 p-3 bg-slate-900 text-white text-xs font-semibold rounded-xl shadow-xl border border-slate-700 flex items-center gap-2 animate-in fade-in slide-in-from-top-2">
-          <Sparkles className="w-4 h-4 text-emerald-400" />
-          <span>{toastMsg}</span>
-        </div>
-      )}
+
 
       {/* Top Navigation */}
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+      <header className="clinical-pagebar">
         <div>
           <button
             onClick={() => navigate('/queue')}
@@ -473,24 +255,25 @@ export const DoctorEMR: React.FC = () => {
             <Stethoscope className="w-6 h-6 text-brand-600" /> Doctor Consultation Station (EMR)
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            SOAP Clinical Notes, Physiological Vitals, CPOE Quick-Sets & Digital e-Prescriptions.
+            SOAP Clinical Notes, Physiological Vitals, Digital e-Prescriptions.
           </p>
         </div>
 
         {/* Encounter Selector & Digital Rx Share */}
-        <div className="flex items-center gap-2">
-          <label className="text-xs font-semibold text-slate-600 shrink-0">Consulting Patient:</label>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <label htmlFor="emr-consulting-patient" className="text-sm font-semibold text-slate-700">Consulting patient</label>
           {loading ? (
-            <span className="text-xs text-slate-400">Loading queue...</span>
+            <span role="status" className="text-sm text-slate-600">Loading queue…</span>
           ) : (
             <select
+              id="emr-consulting-patient"
               value={selectedEncounterId}
               onChange={(e) => {
                 setSelectedEncounterId(e.target.value);
                 setSuccess(false);
-                setRxModalOpen(false);
+                panelFocus.clear();
               }}
-              className="text-sm font-semibold bg-white border border-slate-300 rounded-lg p-2 focus:ring-2 focus:ring-brand-500 focus:outline-none"
+              className="clinical-field !mt-0 max-w-full sm:w-auto"
             >
               {encounters.map((enc) => (
                 <option key={enc.id} value={enc.id}>
@@ -503,14 +286,14 @@ export const DoctorEMR: React.FC = () => {
           )}
 
           <button
-            onClick={() => setRxModalOpen(true)}
+            onClick={openPrescription}
             disabled={!activeEncounter}
-            className="py-2 px-3 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shadow-sm ml-2 disabled:opacity-50"
+            className="clinical-primary"
           >
-            <Printer className="w-3.5 h-3.5" /> Preview Prescription
+            <Printer className="w-3.5 h-3.5" /> Open prescription
           </button>
         </div>
-      </div>
+      </header>
 
       {/* Success Notification */}
       {success && (
@@ -525,10 +308,10 @@ export const DoctorEMR: React.FC = () => {
             </div>
           </div>
           <button
-            onClick={() => setRxModalOpen(true)}
+            onClick={openPrescription}
             className="py-1.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-xs"
           >
-            <Printer className="w-3.5 h-3.5" /> Preview Prescription
+            <Printer className="w-3.5 h-3.5" /> Open prescription
           </button>
         </div>
       )}
@@ -542,10 +325,10 @@ export const DoctorEMR: React.FC = () => {
 
       {/* Patient Clinical Banner */}
       {activeEncounter && (
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-4">
+        <div className="clinical-surface flex flex-wrap items-center justify-between gap-4 border-l-4 border-l-sky-600 p-4">
           <div className="flex items-center gap-4">
             <div className="w-12 h-12 bg-brand-50 rounded-xl flex items-center justify-center text-brand-700 font-bold font-mono text-lg border border-brand-200">
-              #{activeEncounter.token_number || '1'}
+              #{activeEncounter.token_number ?? '—'}
             </div>
             <div>
               <div className="text-base font-bold text-slate-900">
@@ -579,8 +362,9 @@ export const DoctorEMR: React.FC = () => {
       )}
 
       {/* View Switcher: Clinical Consultation vs Diagnostics */}
-      <div className="flex border-b border-slate-200 bg-white rounded-t-xl px-4 pt-2 gap-4">
+      <div className="clinical-tabs" aria-label="Consultation views">
         <button
+          aria-pressed={activeTab === 'soap'}
           onClick={() => setActiveTab('soap')}
           className={`pb-3 px-3 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
             activeTab === 'soap'
@@ -592,6 +376,7 @@ export const DoctorEMR: React.FC = () => {
           Clinical SOAP & Prescriptions
         </button>
         <button
+          aria-pressed={activeTab === 'labs'}
           onClick={() => setActiveTab('labs')}
           className={`pb-3 px-3 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
             activeTab === 'labs'
@@ -600,12 +385,10 @@ export const DoctorEMR: React.FC = () => {
           }`}
         >
           <Microscope className="w-4 h-4" />
-          FHIR R4 Diagnostic & Lab Reports
-          <span className="text-[10px] bg-rose-100 text-rose-700 px-1.5 py-0.2 rounded-full font-bold">
-            5 Abnormal
-          </span>
+          Diagnostic reports
         </button>
         <button
+          aria-pressed={activeTab === 'hiu'}
           onClick={() => setActiveTab('hiu')}
           disabled={!abdmEnabled}
           title={abdmEnabled ? undefined : ABHA_UNAVAILABLE}
@@ -620,36 +403,19 @@ export const DoctorEMR: React.FC = () => {
         </button>
       </div>
 
-      {/* TAB 1: CLINICAL SOAP & PRESCRIPTION */}
-      {activeTab === 'soap' && (
-        <div className="space-y-6">
-          {/* 1-Click CPOE OPD Quick-Sets Bar */}
-          <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
-            <div className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2 flex items-center justify-between">
-              <span className="flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-brand-600" /> 1-Click Clinical CPOE Quick-Sets & Regimens:
-              </span>
-              <span className="text-[10px] text-slate-500 lowercase">click to auto-populate assessment & Rx</span>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {CLINICAL_TEMPLATES.map((tmpl) => (
-                <button
-                  key={tmpl.id}
-                  onClick={() => handleApplyTemplate(tmpl)}
-                  className="py-1.5 px-3 bg-white hover:bg-brand-50 border border-slate-200 hover:border-brand-400 rounded-lg text-xs font-semibold text-slate-800 transition-all shadow-xs flex items-center gap-1.5 group"
-                >
-                  <span>{tmpl.icon}</span>
-                  <span className="group-hover:text-brand-700">{tmpl.name}</span>
-                </button>
-              ))}
-            </div>
-          </div>
+      {loading && <Skeleton label="Loading the consultation queue" />}
+      {!loading && !activeEncounter && <EmptyState title="No encounter selected">Select an encounter above or return to the OPD queue.</EmptyState>}
 
+      {/* TAB 1: CLINICAL SOAP & PRESCRIPTION */}
+      {activeEncounter && (
+        <div className="space-y-6" hidden={activeTab !== 'soap'}>
+          {panelFocus.selected && <div className="flex justify-end"><ClearSelection onClick={panelFocus.clear} /></div>}
           {/* Vitals Recording Section */}
-          <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-3">
-            <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-2">
-              <Activity className="w-4 h-4 text-rose-500" /> Patient Vitals & Physiological Telemetry
-            </h3>
+          <div {...cardFocusState(panelFocus.selected,'vitals')} className="clinical-surface focus-surface space-y-4 p-4 sm:p-5">
+            <h3><FocusCard itemId="vitals" selectedId={panelFocus.selected} visual="trigger" onSelect={panelFocus.toggle}
+              className="flex w-full items-center gap-2 rounded-lg border-b border-slate-200 px-2 text-base font-semibold">
+              <Activity className="h-4 w-4 text-sky-800" aria-hidden="true" /> Patient vitals
+            </FocusCard></h3>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
               <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
@@ -658,7 +424,7 @@ export const DoctorEMR: React.FC = () => {
                   type="number"
                   step="0.1"
                   value={vitals.temperature || ''}
-                  onChange={(e) => setVitals({ ...vitals, temperature: parseFloat(e.target.value) })}
+                  onChange={(e) => setVitals({ ...vitals, temperature: e.target.value ? e.target.valueAsNumber : undefined })}
                   className="w-full bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 mt-1 focus:ring-1 focus:ring-brand-500 focus:outline-none"
                 />
               </div>
@@ -669,7 +435,7 @@ export const DoctorEMR: React.FC = () => {
                   <input
                     type="number"
                     value={vitals.systolic || ''}
-                    onChange={(e) => setVitals({ ...vitals, systolic: parseInt(e.target.value) })}
+                    onChange={(e) => setVitals({ ...vitals, systolic: e.target.value ? e.target.valueAsNumber : undefined })}
                     className="w-1/2 bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 focus:outline-none"
                     placeholder="120"
                   />
@@ -677,7 +443,7 @@ export const DoctorEMR: React.FC = () => {
                   <input
                     type="number"
                     value={vitals.diastolic || ''}
-                    onChange={(e) => setVitals({ ...vitals, diastolic: parseInt(e.target.value) })}
+                    onChange={(e) => setVitals({ ...vitals, diastolic: e.target.value ? e.target.valueAsNumber : undefined })}
                     className="w-1/2 bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 focus:outline-none"
                     placeholder="80"
                   />
@@ -689,7 +455,7 @@ export const DoctorEMR: React.FC = () => {
                 <input
                   type="number"
                   value={vitals.pulse || ''}
-                  onChange={(e) => setVitals({ ...vitals, pulse: parseInt(e.target.value) })}
+                  onChange={(e) => setVitals({ ...vitals, pulse: e.target.value ? e.target.valueAsNumber : undefined })}
                   className="w-full bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 mt-1 focus:ring-1 focus:ring-brand-500 focus:outline-none"
                 />
               </div>
@@ -699,7 +465,7 @@ export const DoctorEMR: React.FC = () => {
                 <input
                   type="number"
                   value={vitals.spo2 || ''}
-                  onChange={(e) => setVitals({ ...vitals, spo2: parseInt(e.target.value) })}
+                  onChange={(e) => setVitals({ ...vitals, spo2: e.target.value ? e.target.valueAsNumber : undefined })}
                   className="w-full bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 mt-1 focus:ring-1 focus:ring-brand-500 focus:outline-none"
                 />
               </div>
@@ -710,7 +476,7 @@ export const DoctorEMR: React.FC = () => {
                   <input
                     type="number"
                     value={vitals.weight || ''}
-                    onChange={(e) => setVitals({ ...vitals, weight: parseFloat(e.target.value) })}
+                    onChange={(e) => setVitals({ ...vitals, weight: e.target.value ? e.target.valueAsNumber : undefined })}
                     className="w-1/2 bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 focus:outline-none"
                     placeholder="kg"
                   />
@@ -718,7 +484,7 @@ export const DoctorEMR: React.FC = () => {
                   <input
                     type="number"
                     value={vitals.height || ''}
-                    onChange={(e) => setVitals({ ...vitals, height: parseFloat(e.target.value) })}
+                    onChange={(e) => setVitals({ ...vitals, height: e.target.value ? e.target.valueAsNumber : undefined })}
                     className="w-1/2 bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 focus:outline-none"
                     placeholder="cm"
                   />
@@ -733,10 +499,11 @@ export const DoctorEMR: React.FC = () => {
           </div>
 
           {/* SOAP Clinical Note Section */}
-          <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-4">
-            <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-2">
-              <FileText className="w-4 h-4 text-brand-600" /> Structured SOAP Documentation (NABH Mandated)
-            </h3>
+          <div {...cardFocusState(panelFocus.selected,'soap')} className="clinical-surface focus-surface space-y-4 p-4 sm:p-5">
+            <h3><FocusCard itemId="soap" selectedId={panelFocus.selected} visual="trigger" onSelect={panelFocus.toggle}
+              className="flex w-full items-center gap-2 rounded-lg border-b border-slate-200 px-2 text-base font-semibold">
+              <FileText className="h-4 w-4 text-sky-800" aria-hidden="true" /> SOAP clinical note
+            </FocusCard></h3>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
@@ -748,7 +515,7 @@ export const DoctorEMR: React.FC = () => {
                   value={soap.subjective}
                   onChange={(e) => setSoap({ ...soap, subjective: e.target.value })}
                   placeholder="Patient's reported complaints, symptoms onset, duration..."
-                  className="w-full text-xs border border-slate-300 rounded-lg p-2.5 focus:outline-none focus:ring-2 focus:ring-brand-500 leading-relaxed"
+                  className="clinical-field leading-relaxed"
                 />
               </div>
 
@@ -761,7 +528,7 @@ export const DoctorEMR: React.FC = () => {
                   value={soap.objective}
                   onChange={(e) => setSoap({ ...soap, objective: e.target.value })}
                   placeholder="Physical exam findings, auscultation, systemic signs..."
-                  className="w-full text-xs border border-slate-300 rounded-lg p-2.5 focus:outline-none focus:ring-2 focus:ring-brand-500 leading-relaxed"
+                  className="clinical-field leading-relaxed"
                 />
               </div>
 
@@ -774,7 +541,7 @@ export const DoctorEMR: React.FC = () => {
                   value={soap.assessment}
                   onChange={(e) => setSoap({ ...soap, assessment: e.target.value })}
                   placeholder="Provisional or confirmed diagnostic impression..."
-                  className="w-full text-xs border border-slate-300 rounded-lg p-2.5 focus:outline-none focus:ring-2 focus:ring-brand-500 leading-relaxed font-medium text-slate-900"
+                  className="clinical-field leading-relaxed font-medium text-slate-900"
                 />
               </div>
 
@@ -787,112 +554,18 @@ export const DoctorEMR: React.FC = () => {
                   value={soap.plan}
                   onChange={(e) => setSoap({ ...soap, plan: e.target.value })}
                   placeholder="Management strategy, dietary instructions, review interval..."
-                  className="w-full text-xs border border-slate-300 rounded-lg p-2.5 focus:outline-none focus:ring-2 focus:ring-brand-500 leading-relaxed"
+                  className="clinical-field leading-relaxed"
                 />
               </div>
             </div>
           </div>
 
-          {/* Digital Prescriptions Section */}
-          <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-4">
-            <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-2">
-              <Pill className="w-4 h-4 text-emerald-600" /> Digital e-Prescription (Pharmacy Fulfillment)
-            </h3>
-
-            {/* Prescription Table */}
-            <div className="border border-slate-200 rounded-lg overflow-hidden">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 text-slate-600 border-b border-slate-200 font-semibold">
-                    <th className="py-2.5 px-3">Medication Name</th>
-                    <th className="py-2.5 px-3">Dosage</th>
-                    <th className="py-2.5 px-3">Frequency</th>
-                    <th className="py-2.5 px-3">Duration</th>
-                    <th className="py-2.5 px-3">Special Instructions</th>
-                    <th className="py-2.5 px-3 text-right">Remove</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {prescriptions.map((p, idx) => (
-                    <tr key={idx} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-3 font-semibold text-slate-900">{p.drug_name}</td>
-                      <td className="py-2.5 px-3">{p.dosage}</td>
-                      <td className="py-2.5 px-3 font-mono">{p.frequency}</td>
-                      <td className="py-2.5 px-3">{p.duration_days} days</td>
-                      <td className="py-2.5 px-3 text-slate-500">{p.instructions || '—'}</td>
-                      <td className="py-2.5 px-3 text-right">
-                        <button
-                          onClick={() => handleRemoveDrug(idx)}
-                          className="text-slate-400 hover:text-rose-600 p-1 transition-colors"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {/* Quick Add Drug Form */}
-            <form
-              onSubmit={handleAddDrug}
-              className="p-3 bg-slate-50 rounded-lg border border-slate-200 grid grid-cols-1 sm:grid-cols-5 gap-2 items-end"
-            >
-              <div className="sm:col-span-2">
-                <label className="block text-[10px] font-semibold text-slate-600 uppercase mb-1">
-                  Drug Name
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={newDrug.drug_name}
-                  onChange={(e) => setNewDrug({ ...newDrug, drug_name: e.target.value })}
-                  placeholder="e.g. Amoxicillin 500mg"
-                  className="w-full text-xs border border-slate-300 rounded p-1.5 bg-white focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-semibold text-slate-600 uppercase mb-1">
-                  Frequency
-                </label>
-                <select
-                  value={newDrug.frequency}
-                  onChange={(e) => setNewDrug({ ...newDrug, frequency: e.target.value })}
-                  className="w-full text-xs border border-slate-300 rounded p-1.5 bg-white focus:outline-none"
-                >
-                  <option value="OD (Once daily)">OD (Once daily)</option>
-                  <option value="BD (Twice daily)">BD (Twice daily)</option>
-                  <option value="TDS (Thrice daily)">TDS (Thrice daily)</option>
-                  <option value="QID (4 times daily)">QID (4 times daily)</option>
-                  <option value="SOS (As needed)">SOS (As needed)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-semibold text-slate-600 uppercase mb-1">
-                  Days
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  value={newDrug.duration_days}
-                  onChange={(e) => setNewDrug({ ...newDrug, duration_days: parseInt(e.target.value) })}
-                  className="w-full text-xs border border-slate-300 rounded p-1.5 bg-white focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <button
-                  type="submit"
-                  className="w-full py-1.5 px-3 bg-slate-800 hover:bg-slate-900 text-white rounded text-xs font-semibold flex items-center justify-center gap-1 transition-colors"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Add Drug
-                </button>
-              </div>
-            </form>
-          </div>
+          <PrescriptionEditor key={activeEncounter.id} encounterId={activeEncounter.id} patientId={activeEncounter.patient_id}
+            assessment={soap.assessment} doctorName={user?.full_name} department={activeEncounter.department}
+            canPrescribe={user?.role === 'DOCTOR'}
+            allowFavorites={user?.role === 'DOCTOR'} inhouse={!!user?.has_inhouse_pharmacy}
+            vitals={recordedVitals} defaultFollowUp={activeEncounter.follow_up_date}
+            focused={panelFocus.selected} onFocus={panelFocus.toggle} />
 
           {/* Action Footer */}
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col sm:flex-row justify-between items-center gap-3">
@@ -900,13 +573,6 @@ export const DoctorEMR: React.FC = () => {
               Clicking Finalize writes to the SHA-256 cryptographic audit chain and marks the encounter completed.
             </div>
             <div className="flex gap-3">
-              <button
-                onClick={() => setRxModalOpen(true)}
-                disabled={!activeEncounter}
-                className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center gap-1.5 disabled:opacity-50"
-              >
-                <Printer className="w-3.5 h-3.5 text-brand-600" /> Preview Prescription
-              </button>
               <button
                 onClick={handleSaveConsultation}
                 disabled={saving || !selectedEncounterId}
@@ -917,7 +583,7 @@ export const DoctorEMR: React.FC = () => {
                 ) : (
                   <>
                     <CheckCircle2 className="w-4 h-4" />
-                    Sign & Finalize Consultation
+                    Save & Finalize Consultation
                   </>
                 )}
               </button>
@@ -1042,17 +708,7 @@ export const DoctorEMR: React.FC = () => {
         />
       )}
 
-      {rxModalOpen && activeEncounter && (
-        <DigitalRxModal
-          key={activeEncounter.id}
-          onClose={() => setRxModalOpen(false)}
-          patientId={activeEncounter.patient_id}
-          doctorName={user?.full_name}
-          department={activeEncounter.department}
-          diagnosis={soap.assessment}
-          prescriptions={prescriptions}
-        />
-      )}
+
     </div>
   );
 };

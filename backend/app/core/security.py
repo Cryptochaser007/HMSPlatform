@@ -276,6 +276,7 @@ async def get_current_user(
     issued_at = payload.get("iat")
     if revoked_after and issued_at and datetime.fromtimestamp(float(issued_at), UTC) <= revoked_after:
         raise HTTPException(status_code=401, detail="Token has been revoked")
+    await db.execute(text("SELECT set_config('app.current_user_id', :uid, true)"), {"uid": str(user_id)})
     from app.core.tenant_context import current_hospital
     current_hospital.set({"hospital_id": hospital_id, "abdm_env": hospital.abdm_env,
                           "hip_id": hospital.hip_id, "hiu_id": hospital.hiu_id,

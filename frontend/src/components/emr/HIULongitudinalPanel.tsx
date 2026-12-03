@@ -1,3 +1,5 @@
+import { ClearSelection } from '../ui/ClinicalUI';
+import { cardFocusState, FocusCard, useFocusGroup } from '../ui/FocusCard';
 import React, { useState, useEffect } from 'react';
 import { abdmApi } from '../../services/api';
 import { AbdmConsentArtefact, LongitudinalTimelineRecord } from '../../types';
@@ -38,6 +40,7 @@ export const HIULongitudinalPanel: React.FC<HIULongitudinalPanelProps> = ({
   const [selectedHiTypes, setSelectedHiTypes] = useState<string[]>(ALL_HI_TYPES);
 
   const [consents, setConsents] = useState<AbdmConsentArtefact[]>([]);
+  const documentFocus = useFocusGroup();
   const [timeline, setTimeline] = useState<LongitudinalTimelineRecord[]>([]);
   const [requesting, setRequesting] = useState(false);
   const [fetchingId, setFetchingId] = useState<string | null>(null);
@@ -133,7 +136,7 @@ export const HIULongitudinalPanel: React.FC<HIULongitudinalPanelProps> = ({
   return (
     <div className="space-y-6">
       {/* Header Info */}
-      <div className="bg-gradient-to-r from-indigo-950 via-slate-900 to-brand-900 text-white p-5 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="bg-gradient-to-r from-slate-950 via-slate-900 to-brand-900 text-white p-5 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <div className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-300 bg-white/10 px-2.5 py-0.5 rounded-full mb-1.5">
             <Lock className="w-3 h-3" /> ABDM Milestone 3 (HIU) • Fidelius Curve25519 + AES-256-GCM
@@ -273,7 +276,7 @@ export const HIULongitudinalPanel: React.FC<HIULongitudinalPanelProps> = ({
         <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-3">
           <div className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center justify-between">
             <span className="flex items-center gap-2">
-              <Clock className="w-4 h-4 text-indigo-600" />
+              <Clock className="w-4 h-4 text-sky-700" />
               2. Consent Artefacts ({consents.length})
             </span>
           </div>
@@ -328,19 +331,20 @@ export const HIULongitudinalPanel: React.FC<HIULongitudinalPanelProps> = ({
       </div>
 
       {/* Decrypted Longitudinal Health Record Timeline */}
-      <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-5">
+      <div className="clinical-surface space-y-5 p-4 sm:p-6">
         <div className="flex items-center justify-between border-b border-slate-200 pb-3">
           <div>
             <h4 className="text-base font-bold text-slate-900">
-              3. Decrypted Longitudinal Health Record Timeline (FHIR R4)
+              External health record timeline
             </h4>
             <p className="text-xs text-slate-500">
               Cross-facility clinical records decrypted with ephemeral X25519 ECDH keys
             </p>
           </div>
-          <span className="text-xs font-semibold bg-brand-50 text-brand-700 border border-brand-200 px-2.5 py-1 rounded-full">
-            {timeline.length} Record(s)
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="status-pill">{timeline.length} records</span>
+            {documentFocus.selected && <ClearSelection onClick={documentFocus.clear} />}
+          </div>
         </div>
 
         {timeline.length === 0 ? (
@@ -349,18 +353,17 @@ export const HIULongitudinalPanel: React.FC<HIULongitudinalPanelProps> = ({
             render decrypted external clinical records here.
           </div>
         ) : (
-          <div className="relative border-l-2 border-brand-200 ml-3 space-y-5 pl-6">
+          <div className="space-y-3 border-l-2 border-sky-200 pl-3 sm:pl-5">
             {timeline.map((rec) => (
               <div
-                key={rec.bundle_id}
-                className="relative bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3"
+                key={rec.bundle_id} {...cardFocusState(documentFocus.selected,rec.bundle_id)}
+                className="focus-surface rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3"
               >
-                <span className="absolute -left-[31px] top-4 w-3.5 h-3.5 rounded-full bg-brand-600 ring-4 ring-white" />
-
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="text-sm font-bold text-slate-900">{rec.document_type}</span>
+                      <FocusCard itemId={rec.bundle_id} selectedId={documentFocus.selected} visual="trigger" onSelect={documentFocus.toggle}
+                        className="rounded-lg px-2 text-sm font-semibold text-slate-900">{rec.document_type}</FocusCard>
                       <span className="text-[10px] font-mono bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
                         {rec.decryption_cipher || 'Fidelius Verified'}
                       </span>

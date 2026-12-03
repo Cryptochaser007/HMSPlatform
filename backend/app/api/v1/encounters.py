@@ -36,7 +36,7 @@ async def create_encounter(
     current_user: dict[str, Any] = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> EncounterResponse:
-    """Create a new encounter (OPD walk-in, IPD intake, or booked appointment)."""
+    """Create a new walk-in or inpatient encounter."""
     encounter = await encounter_service.create_encounter(db, data, current_user["hospital_id"])
 
     logger = await get_audit_logger()
@@ -123,7 +123,16 @@ async def update_encounter(
 ) -> EncounterResponse:
     """Update encounter notes, room assignment, or follow-up date."""
     encounter = await encounter_service.update_encounter(db, encounter_id, data)
+    if data.status:
+        await log_status(db, current_user, encounter)
     return EncounterResponse.model_validate(encounter)
+
+
+async def log_status(db: AsyncSession, user: dict, encounter) -> None:
+    await (await get_audit_logger()).log(
+        db, user_id=user["user_id"], action=AuditAction.UPDATE, entity_type="Encounter",
+        entity_id=encounter.id, new_value={"status": encounter.status},
+    )
 
 
 @router.post(
@@ -133,10 +142,12 @@ async def update_encounter(
 )
 async def check_in_patient(
     encounter_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> EncounterResponse:
     """Check in patient on arrival and allocate sequential OPD token."""
     encounter = await encounter_service.check_in(db, encounter_id)
+    await log_status(db, current_user, encounter)
     return EncounterResponse.model_validate(encounter)
 
 
@@ -154,6 +165,7 @@ async def start_consultation(
     encounter = await encounter_service.start_consultation(
         db, encounter_id, current_user["user_id"]
     )
+    await log_status(db, current_user, encounter)
     return EncounterResponse.model_validate(encounter)
 
 
@@ -164,10 +176,12 @@ async def start_consultation(
 )
 async def complete_consultation(
     encounter_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> EncounterResponse:
     """Conclude encounter and mark status COMPLETED."""
     encounter = await encounter_service.complete_encounter(db, encounter_id)
+    await log_status(db, current_user, encounter)
     return EncounterResponse.model_validate(encounter)
 
 
@@ -188,13 +202,14 @@ async def get_opd_queue(
 @router.get(
     "/appointments/slots",
     response_model=AppointmentSlot,
+    dependencies=[Depends(require_permissions(Permission.ENCOUNTER_READ.value))],
 )
 async def get_available_appointment_slots(
     doctor_id: str = Query(...),
     target_date: date = Query(...),
     db: AsyncSession = Depends(get_db),
 ) -> AppointmentSlot:
-    """Find doctor's available 30-minute booking slots on a selected date."""
+    """Return the available slots from the appointment schedule in the legacy format."""
     slots = await encounter_service.get_appointment_slots(db, doctor_id, target_date)
     return AppointmentSlot(**slots)
 

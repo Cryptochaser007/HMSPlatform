@@ -1,14 +1,16 @@
 """Clinical models: ClinicalNote, Prescription, PrescriptionItem."""
 
 import enum
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Text
+from sqlalchemy import ARRAY, Boolean, DateTime, ForeignKey, Integer, String, Text, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base, TenantOwned
+from app.core.encryption import EncryptedJSON
 
 
 class NoteType(str, enum.Enum):
@@ -64,6 +66,8 @@ class Prescription(TenantOwned, Base):
         default=PrescriptionStatus.DRAFT,
     )
     notes: Mapped[Any] = mapped_column(Text, nullable=True)
+    signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    clinical_context: Mapped[dict | None] = mapped_column(EncryptedJSON)
 
     # Relationships
     encounter = relationship("Encounter", back_populates="prescriptions")
@@ -80,12 +84,14 @@ class PrescriptionItem(TenantOwned, Base):
     prescription_id: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("prescriptions.id"), nullable=False, index=True)
     drug_id: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("drugs.id"), nullable=True)
     drug_name: Mapped[Any] = mapped_column(String(255), nullable=False)  # Denormalized for display
+    snomed_ct_code: Mapped[str | None] = mapped_column(String(32))
     dosage: Mapped[Any] = mapped_column(String(100), nullable=False)  # e.g., "500mg"
     frequency: Mapped[Any] = mapped_column(String(100), nullable=False)  # e.g., "TID", "BD"
     route: Mapped[Any] = mapped_column(String(50), nullable=False, default="Oral")  # Oral, IV, IM, SC, etc.
     duration_days: Mapped[Any] = mapped_column(Integer, nullable=False)
     quantity: Mapped[Any] = mapped_column(Integer, nullable=False)
     instructions: Mapped[Any] = mapped_column(Text, nullable=True)
+    meal_timing: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False, server_default=text("'{}'"))
     is_substitutable: Mapped[Any] = mapped_column(Boolean, default=True, server_default="TRUE")
 
     # Relationships

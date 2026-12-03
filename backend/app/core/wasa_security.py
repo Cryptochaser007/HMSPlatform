@@ -39,8 +39,12 @@ REDACTED_KEYS = frozenset(
         "private_key",
         "otp",
         "token",
+        "invitation",
         "aadhaar",
         "aadhaar_number",
+        "request_note",
+        "remarks",
+        "contact",
     }
 )
 
@@ -50,6 +54,7 @@ PARTIAL_MASK_KEYS = frozenset(
         "mobile",
         "mobile_number",
         "phone",
+        "secondary_number",
         "emergency_contact_phone",
         "abha_id",
         "healthidnumber",

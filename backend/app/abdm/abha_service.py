@@ -19,6 +19,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -381,6 +382,8 @@ class ABHAService:
             "created_at": now.isoformat(),
         }
 
+        share_row_id: str | None = None
+        share_hospital_id: str = ""
         try:
             from app.models.abdm import ABDMShareProfile
 
@@ -402,6 +405,8 @@ class ABHAService:
             db.add(share_row)
             await db.flush()
             record_dict["id"] = str(share_row.id)
+            share_row_id = str(share_row.id)
+            share_hospital_id = str(share_row.hospital_id)
         except Exception as exc:
             logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
             logger.debug("Using in-memory Scan & Share queue fallback: %s", exc)
@@ -414,6 +419,15 @@ class ABHAService:
             queue = await get_redis()
             await queue.lpush(tenant_cache_key(_SHARE_QUEUE_KEY), encrypt_field(json.dumps(record_dict, separators=(",", ":"))))
             await queue.ltrim(tenant_cache_key(_SHARE_QUEUE_KEY), 0, 499)
+
+        # Keep optional registration fields only for the active share window.
+        if matched_patient_id is None and share_row_id:
+            from app.services.patient_registration_share import remember_demographics
+
+            try:
+                await remember_demographics(share_hospital_id, share_row_id, patient_data, raw_mobile)
+            except (RedisError, RuntimeError, ValueError, TypeError):
+                logger.warning("Scan & Share registration autofill cache unavailable")
 
         # Send async on-share acknowledgement back to NHA Gateway
         on_share_payload = {

@@ -1,8 +1,10 @@
 """Pydantic v2 schemas for Clinical Notes, Prescriptions, and Vitals."""
 
-from datetime import datetime
+from datetime import date, datetime
+from typing import Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class VitalsSchema(BaseModel):
@@ -54,22 +56,74 @@ class ClinicalNoteResponse(BaseModel):
     created_at: datetime
 
 
-class PrescriptionItemCreate(BaseModel):
+class MedicineSelection(BaseModel):
     drug_id: str | None = None
-    drug_name: str
-    dosage: str
-    frequency: str
-    route: str = "Oral"
-    duration_days: int = Field(..., ge=1)
-    quantity: int = Field(..., ge=1)
-    instructions: str | None = None
+    drug_name: str = Field(min_length=1, max_length=255)
+    @field_validator("drug_id")
+    @classmethod
+    def validate_drug_id(cls, value: str | None) -> str | None:
+        return str(UUID(value)) if value else None
+
+
+MealTiming = Literal["Before Food", "After Food", "With Water"]
+
+
+class PrescriptionItemCreate(MedicineSelection):
+    dosage: str = Field(min_length=1, max_length=100)
+    frequency: str = Field(min_length=1, max_length=100)
+    route: str = Field(default="Oral", min_length=1, max_length=50)
+    duration_days: int = Field(..., ge=1, le=365)
+    quantity: int = Field(..., ge=1, le=10000)
+    instructions: str | None = Field(None, max_length=1000)
     is_substitutable: bool = True
+    meal_timing: list[MealTiming] = Field(default_factory=list, max_length=2)
+
+    @field_validator("meal_timing")
+    @classmethod
+    def validate_timing(cls, value: list[MealTiming]) -> list[MealTiming]:
+        chosen = set(value)
+        if len(chosen) != len(value) or {"Before Food", "After Food"} <= chosen:
+            raise ValueError("Choose only one meal timing")
+        return value
+
+
+class PrescriptionContext(BaseModel):
+    diagnosis: str | None = Field(None, max_length=4000)
+    icd10_codes: list[str] = Field(default_factory=list, max_length=20)
+    vitals: VitalsSchema | None = None
+    follow_up_date: date | None = None
 
 
 class PrescriptionCreate(BaseModel):
     encounter_id: str
-    items: list[PrescriptionItemCreate] = Field(..., min_length=1)
+    items: list[PrescriptionItemCreate] = Field(..., min_length=1, max_length=50)
     notes: str | None = None
+    clinical_context: PrescriptionContext | None = None
+
+    @field_validator("encounter_id")
+    @classmethod
+    def validate_encounter_id(cls, value: str) -> str:
+        return str(UUID(value))
+
+
+class AllergyCheck(BaseModel):
+    encounter_id: UUID
+    items: list[MedicineSelection] = Field(min_length=1, max_length=50)
+
+
+class AllergyWarning(BaseModel):
+    drug_id: str | None = None
+    drug_name: str
+    recorded_allergy: str
+
+
+class AllergyReview(BaseModel):
+    warnings: list[AllergyWarning] = Field(default_factory=list)
+    allergy_review: str | None = None
+
+
+class PrescriptionSign(BaseModel):
+    allergy_review: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
 
 
 class PrescriptionItemResponse(BaseModel):
@@ -77,6 +131,7 @@ class PrescriptionItemResponse(BaseModel):
     id: str
     drug_id: str | None = None
     drug_name: str
+    snomed_ct_code: str | None = None
     dosage: str
     frequency: str
     route: str
@@ -84,15 +139,17 @@ class PrescriptionItemResponse(BaseModel):
     quantity: int
     instructions: str | None = None
     is_substitutable: bool
+    meal_timing: list[MealTiming] = Field(default_factory=list)
 
 
-class PrescriptionResponse(BaseModel):
+class PrescriptionResponse(AllergyReview):
     model_config = ConfigDict(from_attributes=True)
     id: str
     encounter_id: str
     doctor_id: str
     status: str
     notes: str | None = None
-    items: list[PrescriptionItemResponse] = []
+    items: list[PrescriptionItemResponse] = Field(default_factory=list)
     created_at: datetime
+    signed_at: datetime | None = None
 

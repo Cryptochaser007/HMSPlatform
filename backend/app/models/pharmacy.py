@@ -4,7 +4,7 @@ import enum
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -27,9 +27,12 @@ class DrugType(str, enum.Enum):
     OTHER = "OTHER"
 
 
-class Drug(TenantOwned, Base):
+class Drug(Base):
     __tablename__ = "drugs"
 
+    hospital_id: Mapped[str | None] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("hospitals.id"), server_default=text("hms_current_hospital_id()"),
+    )
     name: Mapped[Any] = mapped_column(String(255), nullable=False, index=True)
     generic_name: Mapped[Any] = mapped_column(String(255), nullable=False, index=True)
     brand_name: Mapped[Any] = mapped_column(String(255), nullable=True)
@@ -39,6 +42,12 @@ class Drug(TenantOwned, Base):
     hsn_code: Mapped[Any] = mapped_column(String(20), nullable=True)
     schedule: Mapped[Any] = mapped_column(String(10), nullable=True)  # H, H1, X, etc.
     is_active: Mapped[Any] = mapped_column(Boolean, default=True, server_default="TRUE")
+    snomed_ct_code: Mapped[str | None] = mapped_column(String(32))
+    substance_name: Mapped[str | None] = mapped_column(String(255))
+    route_of_administration: Mapped[str | None] = mapped_column(String(100))
+    dose_form: Mapped[str | None] = mapped_column(String(255))
+    cdci_type: Mapped[str] = mapped_column(String(20), server_default="BRAND")
+    is_hospital_formulary: Mapped[bool] = mapped_column(Boolean, server_default="FALSE")
 
     # Relationships
     inventory = relationship("DrugInventory", back_populates="drug", lazy="dynamic")

@@ -1,0 +1,554 @@
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { isAxiosError } from 'axios';
+import { useSearchParams } from 'react-router-dom';
+import { billingApi } from '../api';
+import { EmptyState, Skeleton, StatusPill, statusText } from '../components/ui/ClinicalUI';
+import { FocusCard, useFocusGroup } from '../components/ui/FocusCard';
+import { useAuth } from '../context/AuthContext';
+
+const writable = ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'BILLING_CLERK'];
+const visible = [...writable, 'FRONT_DESK', 'PHARMACIST'];
+const departments = ['OPD', 'IPD', 'LAB', 'PHARMACY', 'RADIOLOGY', 'PROCEDURE'];
+const statuses = ['PENDING', 'PARTIAL', 'PAID', 'REFUNDED', 'CANCELLED'];
+const methods = ['CASH', 'CARD', 'UPI', 'NEFT', 'INSURANCE', 'CHEQUE'];
+const payerNames = ['SELF_PAY', 'INSURANCE_TPA', 'CORPORATE'];
+const categories = ['OPD_CONSULT', 'IPD_BED', 'LAB', 'RADIOLOGY', 'PROCEDURE', 'NURSING', 'CONSUMABLE'];
+const actions = ['Pay', 'Charge', 'Discount', 'Payers', 'Refund'] as const;
+type Action = typeof actions[number];
+
+type Amount = string | number;
+interface Line {
+  id: string;
+  description: string;
+  quantity: number;
+  unit_price: Amount;
+  total: Amount;
+  tax_percent: Amount;
+  hsn_sac_code: string | null;
+  rcm_department: string | null;
+  ipd_unpriced: boolean;
+  is_package_included: boolean;
+}
+interface Invoice {
+  id: string;
+  bill_number: string;
+  patient_name: string | null;
+  uhid: string | null;
+  bill_type: string;
+  total_amount: Amount;
+  paid_amount: Amount;
+  balance_due: Amount;
+  subtotal: Amount;
+  discount_amount: Amount;
+  tax_amount: Amount;
+  created_at: string;
+  payment_status: string;
+  has_unpriced_items: boolean;
+  items: Line[];
+}
+interface Receipt {
+  id: string;
+  payer: string | null;
+  amount: Amount;
+  payment_method: string;
+  receipt_number: string;
+}
+interface Credit {
+  id: string;
+  amount: Amount;
+  credit_amount: Amount;
+  credit_note_number: string;
+}
+interface Payer {
+  payer: string;
+  allocated: Amount;
+  paid: Amount;
+  balance_due: Amount;
+  share_bps: number;
+}
+interface Ledger {
+  bill: Invoice;
+  payments: Receipt[];
+  refunds: Credit[];
+  payers: Payer[];
+  estimated_unposted_stay: Amount;
+  patient_coverage?: { insurer_name?: string; tpa_name?: string; policy_number_masked?: string; valid_until?: string } | null;
+}
+interface Queue {
+  items: Invoice[];
+  total: number;
+  page_size: number;
+}
+interface Summary {
+  total_collected: Amount;
+  total_pending: Amount;
+  active_ipd_bills: number;
+  insurance_pending: Amount;
+}
+interface Tariff {
+  id: string;
+  service_code: string;
+  service_name: string;
+  category: string;
+  unit_price: Amount;
+  gst_percentage: Amount;
+  hsn_sac_code: string | null;
+  is_active: boolean;
+}
+
+const moneyFormat = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
+const dateFormat = new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeZone: 'Asia/Kolkata' });
+const money = (value: Amount) => moneyFormat.format(Number(value));
+const inputClass = 'clinical-field w-full';
+const primary = 'clinical-button clinical-button-primary';
+
+function errorMessage(error: unknown) {
+  const detail: unknown = isAxiosError(error) ? error.response?.data?.detail : null;
+  return typeof detail === 'string' && detail.length <= 280
+    ? detail
+    : 'The request could not be completed. Check the fields and try again.';
+}
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return <label className="space-y-1 text-sm font-medium text-slate-800">
+    <span>{label}</span>
+    {children}
+  </label>;
+}
+
+function Options({ values }: { values: string[] }) {
+  return <>{values.map(value => <option key={value} value={value}>{statusText(value)}</option>)}</>;
+}
+
+function CurrencyInput({ name = 'amount', min = '0.01' }: { name?: string; min?: string }) {
+  return <input className={inputClass} name={name} aria-label={statusText(name)}
+    type="number" step="0.01" min={min} max="99999999.99" required />;
+}
+
+function InvoiceStatus({ invoice }: { invoice: Invoice }) {
+  const status = invoice.payment_status;
+  if (invoice.has_unpriced_items) return <StatusPill tone="warning">Pricing required</StatusPill>;
+  return <StatusPill tone={status === 'PAID' ? 'positive' : status === 'PARTIAL' ? 'info' : status === 'PENDING' ? 'warning' : 'neutral'}>
+    {statusText(status)}
+  </StatusPill>;
+}
+
+export function Billing() {
+  const { user } = useAuth();
+  if (!user || !visible.includes(user.role)) {
+    return <EmptyState title="Billing access is restricted">Sign in with a billing-enabled role.</EmptyState>;
+  }
+  return <BillingWorkspace canUpdate={writable.includes(user.role)} />;
+}
+
+function BillingWorkspace({ canUpdate }: { canUpdate: boolean }) {
+  const metrics = useFocusGroup();
+  const invoices = useFocusGroup();
+  const [params, setParams] = useSearchParams();
+  const requestedPatient = params.get('patient');
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [queue, setQueue] = useState<Queue | null>(null);
+  const [filters, setFilters] = useState({ department: '', payment_status: '', search: '', page: 1 });
+  const [revision, setRevision] = useState(0);
+  const [error, setError] = useState('');
+  const [view, setView] = useState<'queue' | 'tariffs'>('queue');
+
+  useEffect(() => {
+    const controller = new AbortController();
+    billingApi.read<Summary>('/summary', undefined, controller.signal)
+      .then(setSummary).catch(() => {
+        if (!controller.signal.aborted) setSummary(null);
+      });
+    return () => controller.abort();
+  }, [revision]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setQueue(null);
+    setError('');
+    const timer = window.setTimeout(() => {
+      const { page, ...params } = filters;
+      billingApi.read<Queue>('/bills', {
+        ...Object.fromEntries(Object.entries(params).filter(([, value]) => value)),
+        page, page_size: 20, patient_id: requestedPatient || undefined,
+      }, controller.signal).then(setQueue).catch((failure: unknown) => {
+        if (!controller.signal.aborted) setError(errorMessage(failure));
+      });
+    }, filters.search ? 250 : 0);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [filters, revision, requestedPatient]);
+
+  const refresh = () => setRevision(value => value + 1);
+  const changeFilter = (name: 'department' | 'payment_status' | 'search', value: string) => {
+    invoices.clear();
+    setFilters(previous => ({ ...previous, [name]: value, page: 1 }));
+  };
+  const metricCards = [
+    { name: "Today's net collection", value: summary && money(summary.total_collected) },
+    { name: 'Pending dues', value: summary && money(summary.total_pending) },
+    { name: 'Active IPD bills', value: summary?.active_ipd_bills },
+    { name: 'Insurance / TPA pending', value: summary && money(summary.insurance_pending) },
+  ];
+  return <section className="space-y-5" aria-labelledby="billing-workspace-title">
+    <header className="clinical-hero flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <h1 id="billing-workspace-title" className="text-2xl font-bold text-slate-950">Billing Command Center</h1>
+        <p className="mt-1 text-sm text-slate-700">Find patient invoices, receive payments, and resolve unpriced charges.</p>
+      </div>
+      <div className="flex gap-2">
+        <button aria-pressed={view === 'queue'} type="button" className="clinical-button" onClick={() => setView('queue')}>Invoices</button>
+        <button aria-pressed={view === 'tariffs'} type="button" className="clinical-button" onClick={() => setView('tariffs')}>Service tariffs</button>
+      </div>
+    </header>
+    {view === 'tariffs' ? <TariffMaster canUpdate={canUpdate} /> : <>
+      <section aria-label="Financial summary" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        {metricCards.map(({ name, value }) => <FocusCard key={name} className="p-4 text-left"
+          itemId={name} selectedId={metrics.selected} onSelect={metrics.toggle}>
+          <span className="text-sm font-medium text-slate-700">{name}</span>
+          <strong className="mt-2 block break-words text-xl tabular-nums text-slate-950">{value ?? 'Unavailable'}</strong>
+        </FocusCard>)}
+      </section>
+      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(25rem,1fr)]">
+        <section className="clinical-panel space-y-4 p-4" aria-label="Invoice queue">
+          <h2 className="text-lg font-semibold text-slate-900">Invoice queue</h2>
+          {requestedPatient && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 p-2 text-sm">
+            <span>Showing invoices for the selected patient.</span>
+            <button type="button" className="clinical-button" onClick={() => {
+              invoices.clear(); setFilters(previous => ({...previous, page: 1})); setParams({});
+            }}>Show all invoices</button>
+          </div>}
+          <div className="grid gap-2 sm:grid-cols-2">
+            <Field label="Department"><select className={inputClass} value={filters.department}
+              onChange={event => changeFilter('department', event.target.value)}>
+              <option value="">All departments</option><Options values={departments} />
+            </select></Field>
+            <Field label="Payment status"><select className={inputClass} value={filters.payment_status}
+              onChange={event => changeFilter('payment_status', event.target.value)}>
+              <option value="">All statuses</option><Options values={statuses} />
+            </select></Field>
+            <label className="space-y-1 text-sm font-medium sm:col-span-2">
+              <span>Patient UHID or full name</span>
+              <input className={inputClass} value={filters.search}
+                onChange={event => changeFilter('search', event.target.value)} type="search" maxLength={150} />
+            </label>
+          </div>
+          {error && <div role="alert" className="space-y-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-800">
+            <p>{error}</p><button type="button" className="clinical-button" onClick={refresh}>Retry</button>
+          </div>}
+          {!queue && !error && <Skeleton label="Loading invoices" />}
+          {queue && queue.items.length === 0 && <EmptyState title="No invoices found">Try a different search or filter.</EmptyState>}
+          <div className="space-y-2">{queue?.items.map(invoice => <FocusCard key={invoice.id}
+            itemId={invoice.id} selectedId={invoices.selected} onSelect={invoices.toggle}
+            className="flex w-full flex-wrap items-center justify-between gap-2 p-3 text-left">
+            <span className="min-w-0">
+              <strong className="block break-words">{invoice.patient_name || 'Patient record'}</strong>
+              <span className="block text-sm text-slate-600">{invoice.uhid || 'UHID unavailable'} · {invoice.bill_type} · {dateFormat.format(new Date(invoice.created_at))}</span>
+            </span>
+            <span className="flex flex-wrap items-center justify-end gap-2">
+              <InvoiceStatus invoice={invoice} />
+              <strong className="tabular-nums">{money(invoice.balance_due)} due</strong>
+            </span>
+          </FocusCard>)}</div>
+          {queue && queue.total > queue.page_size && <nav className="flex flex-wrap items-center justify-between gap-2" aria-label="Invoice pages">
+            <button type="button" className="clinical-button" disabled={filters.page === 1}
+              onClick={() => { invoices.clear(); setFilters(p => ({ ...p, page: p.page - 1 })); }}>Previous</button>
+            <span>Page {filters.page} of {Math.ceil(queue.total / queue.page_size)}</span>
+            <button type="button" className="clinical-button" disabled={filters.page * queue.page_size >= queue.total}
+              onClick={() => { invoices.clear(); setFilters(p => ({ ...p, page: p.page + 1 })); }}>Next</button>
+          </nav>}
+        </section>
+        {invoices.selected
+          ? <InvoiceDrawer key={invoices.selected} billId={invoices.selected} canUpdate={canUpdate} close={invoices.clear} refreshQueue={refresh} />
+          : <EmptyState title="Select an invoice">See its charges, payer balances, receipts, and available actions here.</EmptyState>}
+      </div>
+    </>}
+  </section>;
+}
+
+function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
+  billId: string; canUpdate: boolean; close: () => void; refreshQueue: () => void;
+}) {
+  const [ledger, setLedger] = useState<Ledger | null>(null);
+  const [action, setAction] = useState<Action>('Pay');
+  const [unpriced, setUnpriced] = useState<Line | null>(null);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const requestId = useRef(crypto.randomUUID());
+  const base = '/bills/' + billId;
+  const panel = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    billingApi.read<Ledger>(base + '/ledger', undefined, controller.signal)
+      .then(setLedger).catch((failure: unknown) => {
+        if (!controller.signal.aborted) setError(errorMessage(failure));
+      });
+    panel.current?.scrollIntoView({ block: 'nearest' });
+    return () => controller.abort();
+  }, [base]);
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const value = (name: string) => String(data.get(name) || '');
+    const optional = (name: string) => value(name).trim() || null;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      if (unpriced) {
+        await billingApi.write('put', base + '/items/' + unpriced.id + '/pricing', {
+          unit_price: value('amount'), gst_percentage: value('gst'), hsn_sac_code: optional('hsn'),
+        });
+        setUnpriced(null);
+      } else if (action === 'Pay') {
+        await billingApi.write('post', base + '/payments', {
+          amount: value('amount'), payment_method: value('method'), payer: value('payer'),
+          transaction_reference: optional('reference'), payment_id: requestId.current,
+        });
+      } else if (action === 'Refund') {
+        await billingApi.write('post', base + '/refunds', {
+          amount: value('amount'), payment_id: value('payment'), reason: value('reason'),
+          refund_method: value('method'), issue_credit: data.has('credit'), refund_id: requestId.current,
+        });
+      } else if (action === 'Payers') {
+        const shares = Object.fromEntries(payerNames.map(payer => [payer, Math.round(Number(value(payer)) * 100)]));
+        await billingApi.write('put', base + '/payer-splits', { shares });
+      } else if (action === 'Discount') {
+        await billingApi.write('put', base + '/discount', { amount: value('amount') });
+      } else {
+        await billingApi.write('post', base + '/items', {
+          description: value('description'), department: value('department'), item_type: 'OTHER',
+          quantity: Number(value('quantity')), unit_price: value('amount'), tax_percent: value('gst'),
+          discount_percent: value('line_discount'), hsn_sac_code: optional('hsn'),
+          reference_id: requestId.current,
+        });
+      }
+      requestId.current = crypto.randomUUID();
+      form.reset();
+      setNotice('Saved to the invoice.');
+      refreshQueue();
+      setLedger(await billingApi.read<Ledger>(base + '/ledger'));
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function download(filename: string, documentId?: { receipt_id: string } | { credit_id: string }) {
+    setError('');
+    try {
+      const url = URL.createObjectURL(await billingApi.pdf(billId, documentId));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename + '.pdf';
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (failure) { setError(errorMessage(failure)); }
+  }
+
+  if (!ledger) return <aside ref={panel} className="clinical-panel p-4">
+    {error ? <p role="alert">{error}</p> : <Skeleton label="Loading invoice" />}
+    <button type="button" className="clinical-button mt-2" onClick={close}>Close invoice</button>
+  </aside>;
+  const { bill, payments, refunds, payers } = ledger;
+  const open = bill.payment_status !== 'CANCELLED' && bill.payment_status !== 'REFUNDED';
+  const unpaid = open && Number(bill.balance_due) > 0 && !bill.has_unpriced_items;
+  const groups = bill.items.reduce<Record<string, Line[]>>((map, item) => {
+    (map[item.rcm_department || bill.bill_type] ??= []).push(item);
+    return map;
+  }, {});
+  const available = actions.filter(mode => mode === 'Pay' || (canUpdate && (
+    mode === 'Refund' ? payments.length > 0 : open && payments.length === 0
+  )));
+
+  return <aside ref={panel} className="clinical-panel space-y-4 p-4 xl:sticky xl:top-20 xl:max-h-[calc(100dvh-6rem)] xl:overflow-auto"
+    aria-labelledby="billing-invoice-title">
+    <header className="flex flex-wrap items-start justify-between gap-3">
+      <div className="min-w-0">
+        <h2 id="billing-invoice-title" className="text-lg font-semibold">{bill.patient_name || 'Patient invoice'}</h2>
+        <p className="break-all text-sm text-slate-600">{bill.uhid} · {bill.bill_number}</p>
+      </div>
+      <button type="button" className="clinical-button" onClick={close}>Close invoice</button>
+    </header>
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-100 p-3">
+      <InvoiceStatus invoice={bill} />
+      <strong className="tabular-nums">{money(bill.balance_due)} due</strong>
+      <button type="button" className="clinical-button" onClick={() => void download(bill.bill_number)}>Download invoice PDF</button>
+    </div>
+    {Number(ledger.estimated_unposted_stay) > 0 && <p className="rounded-lg bg-sky-50 p-3 text-sm text-slate-800">
+      Bed and nursing accrual since the last transfer is estimated at <strong>{money(ledger.estimated_unposted_stay)}</strong>.
+      This amount posts at the next transfer or when the stay is closed for billing.
+    </p>}
+    {ledger.patient_coverage && <section className="rounded-lg bg-slate-50 p-3 text-sm">
+      <h3 className="font-semibold">Patient policy on file</h3>
+      <p>{[ledger.patient_coverage.insurer_name, ledger.patient_coverage.tpa_name, ledger.patient_coverage.policy_number_masked].filter(Boolean).join(' · ')}</p>
+      {ledger.patient_coverage.valid_until && <p>Valid until {ledger.patient_coverage.valid_until}</p>}
+    </section>}
+    <dl className="grid grid-cols-2 gap-2 text-sm tabular-nums sm:grid-cols-3">
+      {[
+        ['Subtotal', bill.subtotal], ['Discount', bill.discount_amount], ['GST', bill.tax_amount],
+        ['Total', bill.total_amount], ['Net received', bill.paid_amount],
+      ].map(([name, value]) => <div key={name}><dt className="text-slate-600">{name}</dt><dd className="font-semibold">{money(value)}</dd></div>)}
+    </dl>
+    {Object.entries(groups).map(([department, items]) => <section className="space-y-2" key={department}>
+      <h3 className="font-semibold text-slate-900">{department}</h3>
+      <ul className="divide-y divide-slate-200">
+        {items.map(item => <li key={item.id} className="flex flex-wrap items-start justify-between gap-2 py-2 text-sm">
+          <span>{item.description}<span className="block text-slate-600">
+            Qty {item.quantity} · {money(item.unit_price)} · GST {item.tax_percent}%{item.hsn_sac_code && ' · HSN/SAC ' + item.hsn_sac_code}
+          </span></span>
+          {item.ipd_unpriced ? (
+            canUpdate && open ? <button type="button" className="clinical-button" disabled={busy} onClick={() => setUnpriced(item)}>Set price</button>
+              : <StatusPill tone="warning">Pricing required</StatusPill>
+          ) : item.is_package_included ? <StatusPill tone="positive">Included</StatusPill> : <strong className="tabular-nums">{money(item.total)}</strong>}
+        </li>)}
+      </ul>
+    </section>)}
+    <section className="space-y-2">
+      <h3 className="font-semibold">Payer balances</h3>
+      <ul className="space-y-1 text-sm">{payers.filter(payer => payer.share_bps > 0 || Number(payer.paid) > 0).map(payer =>
+        <li className="flex justify-between gap-2 tabular-nums" key={payer.payer}>
+          <span>{statusText(payer.payer)} · {money(payer.allocated)} allocated</span><strong>{money(payer.balance_due)} due</strong>
+        </li>)}</ul>
+    </section>
+    {payments.length > 0 && <section className="space-y-2">
+      <h3 className="font-semibold">Receipts and credits</h3>
+      <ul className="divide-y divide-slate-200 text-sm">
+        {payments.map(payment => <li key={payment.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+          <span>{payment.receipt_number} · {payment.payment_method} · <strong>{money(payment.amount)}</strong></span>
+          <button type="button" className="clinical-button" onClick={() => void download(payment.receipt_number, { receipt_id: payment.id })}>Receipt PDF</button>
+        </li>)}
+        {refunds.map(refund => <li key={refund.id} className="flex flex-wrap justify-between gap-2 py-2">
+          <span>{refund.credit_note_number}</span><strong>{money(refund.amount)} refunded · {money(refund.credit_amount)} credit</strong>
+          <button type="button" className="clinical-button" onClick={() => void download(refund.credit_note_number, { credit_id: refund.id })}>Refund PDF</button>
+        </li>)}
+      </ul>
+    </section>}
+    <div className="flex flex-wrap gap-2" aria-label="Invoice actions">
+      {available.map(mode => <button key={mode} type="button" className="clinical-button" aria-pressed={!unpriced && action === mode}
+        disabled={busy} onClick={() => { setAction(mode); setUnpriced(null); setError(''); setNotice(''); }}>{mode}</button>)}
+    </div>
+    {error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
+    {notice && <p role="status" className="rounded-lg bg-emerald-50 p-2 text-sm text-emerald-800">{notice}</p>}
+    {!unpriced && action === 'Pay' && !unpaid && <p className="text-sm text-slate-600">
+      {bill.has_unpriced_items ? 'Resolve unpriced charges before receiving payment.' : 'No payment is due.'}
+    </p>}
+    {(unpriced || (available.includes(action) && (action !== 'Pay' || unpaid))) &&
+      <form onSubmit={save} key={unpriced?.id || action} className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
+        {unpriced ? <>
+          <h3 className="font-semibold sm:col-span-2">Set price for {unpriced.description}</h3>
+          <Field label="Unit price"><CurrencyInput min="0" /></Field>
+          <TaxFields />
+        </> : action === 'Payers' ? payerNames.map(name => <Field key={name} label={statusText(name) + ' (%)'}>
+          <input className={inputClass} name={name} type="number" step="0.01" min="0" max="100" required
+            defaultValue={(payers.find(payer => payer.payer === name)?.share_bps ?? 0) / 100} />
+        </Field>) : action === 'Discount' ? <Field label="Invoice discount"><CurrencyInput min="0" /></Field>
+          : action === 'Charge' ? <>
+            <Field label="Description"><input className={inputClass} name="description" required maxLength={500} /></Field>
+            <Field label="Department"><select className={inputClass} name="department" defaultValue={bill.bill_type}>
+              <Options values={departments} />
+            </select></Field>
+            <Field label="Quantity"><input className={inputClass} name="quantity" type="number" min="1" defaultValue="1" required /></Field>
+            <Field label="Unit price"><CurrencyInput min="0" /></Field>
+            <Field label="Line discount (%)"><input className={inputClass} name="line_discount" type="number" min="0" max="100" step="0.01" defaultValue="0" required /></Field>
+            <TaxFields />
+          </> : <>
+            <Field label={action === 'Refund' ? 'Refund amount' : 'Payment amount'}><CurrencyInput /></Field>
+            <Field label="Payment method"><select className={inputClass} name="method"><Options values={methods} /></select></Field>
+            {action === 'Pay' ? <>
+              <Field label="Payer"><select className={inputClass} name="payer">
+                {payers.filter(payer => Number(payer.balance_due) > 0).map(payer =>
+                  <option key={payer.payer} value={payer.payer}>{statusText(payer.payer)} · {money(payer.balance_due)} due</option>)}
+              </select></Field>
+              <Field label="Transaction reference (optional)"><input className={inputClass} name="reference" maxLength={96} /></Field>
+            </> : <>
+              <Field label="Original receipt"><select className={inputClass} name="payment" required>
+                {payments.map(payment => <option key={payment.id} value={payment.id}>{payment.receipt_number}</option>)}
+              </select></Field>
+              <Field label="Reason"><input className={inputClass} name="reason" required minLength={3} maxLength={500} /></Field>
+              <label className="flex items-center gap-2 text-sm sm:col-span-2">
+                <input name="credit" type="checkbox" defaultChecked /> Apply a matching credit to the invoice
+              </label>
+            </>}
+          </>}
+        <button type="submit" className={primary + ' sm:col-span-2'} disabled={busy}>
+          {busy ? 'Saving…' : unpriced ? 'Save price' : action === 'Pay' ? 'Record payment' : action === 'Refund' ? 'Record refund' : 'Save ' + action.toLowerCase()}
+        </button>
+      </form>}
+  </aside>;
+}
+
+function TaxFields() {
+  return <>
+    <Field label="GST (%)"><input className={inputClass} name="gst" type="number" min="0" max="100" step="0.01" defaultValue="0" required /></Field>
+    <Field label="HSN / SAC (optional)"><input className={inputClass} name="hsn" inputMode="numeric" pattern="[0-9]+" maxLength={20} /></Field>
+  </>;
+}
+
+function TariffMaster({ canUpdate }: { canUpdate: boolean }) {
+  const [tariffs, setTariffs] = useState<Tariff[] | null>(null);
+  const [selected, setSelected] = useState<Tariff | null>(null);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    billingApi.read<Tariff[]>('/tariffs', undefined, controller.signal).then(setTariffs).catch((failure: unknown) => {
+      if (!controller.signal.aborted) setError(errorMessage(failure));
+    });
+    return () => controller.abort();
+  }, []);
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    const value = (name: string) => String(data.get(name) || '');
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const tariff = await billingApi.write<Tariff>('put', '/tariffs', {
+        service_code: value('code'), service_name: value('name'), category: value('category'),
+        unit_price: value('amount'), gst_percentage: value('gst'), hsn_sac_code: value('hsn') || null,
+        is_active: data.has('active'),
+      });
+      setTariffs(await billingApi.read<Tariff[]>('/tariffs'));
+      setSelected(tariff);
+      setNotice('Tariff saved for future charges.');
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <section className="clinical-panel space-y-4 p-4">
+    <h2 className="text-lg font-semibold">Service tariffs</h2>
+    {error && <p role="alert" className="text-sm text-rose-800">{error}</p>}
+    {notice && <p role="status" className="text-sm text-emerald-800">{notice}</p>}
+    {!tariffs && !error && <Skeleton label="Loading tariffs" />}
+    {tariffs?.length === 0 && <EmptyState title="No tariffs configured">Add a tariff for the services your hospital bills.</EmptyState>}
+    {tariffs && tariffs.length > 0 && <div className="overflow-auto"><table className="w-full min-w-[33rem] text-left text-sm">
+      <thead><tr className="bg-slate-100">{['Service', 'Code', 'Unit price', 'GST', 'Status', ...(canUpdate ? ['Action'] : [])].map(label =>
+        <th scope="col" className="p-2" key={label}>{label}</th>)}</tr></thead>
+      <tbody className="divide-y divide-slate-200">{tariffs.map(tariff => <tr key={tariff.id}>
+        <td className="p-2">{tariff.service_name}</td><td className="p-2">{tariff.service_code}</td>
+        <td className="p-2 tabular-nums">{money(tariff.unit_price)}</td><td className="p-2">{tariff.gst_percentage}%</td>
+        <td className="p-2">{tariff.is_active ? 'Active' : 'Inactive'}</td>
+        {canUpdate && <td className="p-2"><button type="button" className="clinical-button" disabled={busy} onClick={() => setSelected(tariff)}>Edit</button></td>}
+      </tr>)}</tbody>
+    </table></div>}
+    {canUpdate && <form onSubmit={save} key={selected?.id || 'new-tariff'}
+      className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2 lg:grid-cols-3">
+      <h3 className="font-semibold sm:col-span-2 lg:col-span-3">{selected ? 'Edit tariff' : 'Add tariff'}</h3>
+      <Field label="Service code"><input className={inputClass} name="code" required maxLength={100}
+        defaultValue={selected?.service_code} readOnly={Boolean(selected)} /></Field>
+      <Field label="Service name"><input className={inputClass} name="name" required maxLength={200} defaultValue={selected?.service_name} /></Field>
+      <Field label="Category"><select className={inputClass} name="category" defaultValue={selected?.category}><Options values={categories} /></select></Field>
+      <Field label="Unit price"><input className={inputClass} name="amount" type="number" min="0" step="0.01" required defaultValue={selected?.unit_price} /></Field>
+      <Field label="GST (%)"><input className={inputClass} name="gst" type="number" min="0" max="100" step="0.01" required defaultValue={selected?.gst_percentage ?? 0} /></Field>
+      <Field label="HSN / SAC (optional)"><input className={inputClass} name="hsn" pattern="[0-9]+" maxLength={20} defaultValue={selected?.hsn_sac_code ?? ''} /></Field>
+      <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="active" defaultChecked={selected?.is_active ?? true} /> Active</label>
+      <button type="submit" className={primary} disabled={busy}>Save tariff</button>
+      {selected && <button type="button" className="clinical-button" disabled={busy} onClick={() => setSelected(null)}>Add another tariff</button>}
+    </form>}
+  </section>;
+}

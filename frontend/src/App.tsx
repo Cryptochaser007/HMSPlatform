@@ -3,9 +3,11 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ABHA_UNAVAILABLE, AbdmAvailabilityProvider, useAbdmEnabled } from './context/AbdmAvailability';
 import { Layout } from './components/layout/Layout';
+import { IPDCenter } from './pages/IPDCenter';
 import { Login } from './pages/Login';
 import { Dashboard } from './pages/Dashboard';
-import { Patients } from './pages/Patients';
+import { Billing } from './pages/Billing';
+import { Skeleton } from './components/ui/ClinicalUI';
 import { StaffDirectory } from './pages/StaffDirectory';
 import { Queue } from './pages/Queue';
 import { DoctorEMR } from './pages/DoctorEMR';
@@ -14,6 +16,11 @@ import { RBACMatrix } from './pages/RBACMatrix';
 import { WardOccupancy } from './pages/WardOccupancy';
 import { WardSetup, WardSetupOnboarding } from './pages/WardSetup';
 import { ModulePortal } from './pages/ModulePortal';
+import { AppointmentRequest } from './pages/AppointmentRequest';
+
+const Patients = React.lazy(async () => ({ default: (await import('./pages/Patients')).Patients }));
+const Appointments = React.lazy(async () => ({ default: (await import('./pages/Appointments')).Appointments }));
+const Pharmacy = React.lazy(async () => ({ default: (await import('./pages/Pharmacy')).Pharmacy }));
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { isAuthenticated, loading } = useAuth();
@@ -51,6 +58,7 @@ export const App: React.FC = () => {
           <Route path="/login/doctor" element={<Login key="doctor" portal="doctor" />} />
           <Route path="/login/staff" element={<Login key="staff" portal="staff" />} />
           <Route path="/login/register" element={<Login key="register" signup />} />
+          <Route path="/appointment-request" element={<AppointmentRequest />} />
           <Route
             path="/"
             element={
@@ -61,17 +69,19 @@ export const App: React.FC = () => {
           >
             <Route index element={<WardSetupOnboarding><Dashboard /></WardSetupOnboarding>} />
             <Route path="abha" element={<AbhaRoute />} />
-            <Route path="patients" element={<Patients />} />
+            <Route path="patients" element={<React.Suspense fallback={<Skeleton label="Loading patient registry" />}><Patients /></React.Suspense>} />
             <Route path="staff" element={<StaffDirectory />} />
             <Route path="queue" element={<Queue />} />
+            <Route path="appointments" element={<React.Suspense fallback={<Skeleton label="Loading appointment workspace" />}><Appointments /></React.Suspense>} />
             <Route path="emr" element={<DoctorEMR />} />
+            <Route path="ipd" element={<IPDCenter />} />
             <Route path="wards" element={<WardOccupancy />} />
             <Route path="wards/setup" element={<WardSetup />} />
             <Route path="rbac" element={<RBACMatrix />} />
             <Route path="patient-portal" element={<ModulePortal title="Patient Portal" description="Patient appointments, records, consent and care updates." />} />
             <Route path="admin" element={<ModulePortal title="Administration" description="Hospital configuration, staff access and registry management." />} />
-            <Route path="billing" element={<ModulePortal title="Billing & Insurance" description="Billing, pre-authorization and claim lifecycle." endpoint="/insurance/claims" />} />
-            <Route path="pharmacy" element={<ModulePortal title="Pharmacy" description="Medication dispensing and pharmacy operations." endpoint="/pharmacy/drugs" />} />
+            <Route path="billing" element={<Billing />} />
+            <Route path="pharmacy" element={<React.Suspense fallback={<Skeleton label="Loading pharmacy" />}><Pharmacy /></React.Suspense>} />
             <Route path="laboratory" element={<ModulePortal title="Laboratory" description="Laboratory orders, results and verification." endpoint="/lab/tests" />} />
             <Route path="radiology" element={<ModulePortal title="Radiology" description="Imaging orders, reports and review." endpoint="/radiology/orders" />} />
           </Route>

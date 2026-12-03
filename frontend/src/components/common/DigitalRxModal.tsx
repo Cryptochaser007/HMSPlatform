@@ -1,3 +1,4 @@
+import { Skeleton } from '../ui/ClinicalUI';
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Printer, X } from 'lucide-react';
@@ -11,6 +12,7 @@ interface DigitalRxModalProps {
   department: string;
   diagnosis: string;
   prescriptions: PrescriptionItem[];
+  signed?: boolean;
 }
 
 type PatientLookup =
@@ -18,7 +20,7 @@ type PatientLookup =
   | { status: 'verified'; name: string; uhid: string };
 
 export const DigitalRxModal = ({
-  onClose, patientId, doctorName, department, diagnosis, prescriptions,
+  onClose, patientId, doctorName, department, diagnosis, prescriptions, signed,
 }: DigitalRxModalProps) => {
   const [lookup, setLookup] = useState<PatientLookup>({ status: 'loading' });
 
@@ -58,16 +60,16 @@ export const DigitalRxModal = ({
       className="rx-preview fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/60 p-4 print:static print:block print:overflow-visible print:bg-white print:p-0"
     >
       <style media="print">{'body > :not(.rx-preview) { display: none !important; }'}</style>
-      <div className="w-full max-w-3xl overflow-hidden rounded-2xl bg-white shadow-xl print:max-w-none print:overflow-visible print:rounded-none print:shadow-none">
-        <div className="flex items-center justify-between bg-slate-900 p-4 text-white print:hidden">
+      <div className="clinical-surface w-full max-w-3xl overflow-hidden shadow-xl print:max-w-none print:overflow-visible print:rounded-none print:shadow-none">
+        <div className="flex items-center justify-between bg-slate-950 px-5 py-3 text-white print:hidden">
           <h2 id="rx-preview-title" className="text-sm font-bold">Prescription Preview</h2>
-          <button type="button" onClick={onClose} aria-label="Close prescription preview">
+          <button type="button" onClick={onClose} className="grid h-11 w-11 place-items-center rounded-xl hover:bg-white/10" aria-label="Close prescription preview">
             <X className="h-4 w-4" />
           </button>
         </div>
 
         {lookup.status === 'loading' && (
-          <p role="status" className="p-6 text-sm text-slate-600 print:hidden">Verifying the selected patient…</p>
+          <div className="p-5 print:hidden"><Skeleton label="Verifying the selected patient" rows={2} /></div>
         )}
         {lookup.status === 'unavailable' && (
           <p role="alert" className="p-6 text-sm text-rose-700 print:hidden">
@@ -77,7 +79,7 @@ export const DigitalRxModal = ({
         {lookup.status === 'verified' && (
           <article id="printable-rx" className="max-h-[65vh] space-y-6 overflow-y-auto p-6 print:max-h-none print:overflow-visible">
             <header className="border-b border-slate-800 pb-4">
-              <h3 className="text-xl font-bold text-slate-900">Draft Prescription</h3>
+              <h3 className="text-xl font-bold text-slate-900">{signed ? 'Signed Prescription' : 'Draft Prescription'}</h3>
               <p className="text-sm text-slate-600">{department}</p>
               {doctorName && <p className="text-sm text-slate-600">Prepared by {doctorName}</p>}
             </header>
@@ -115,9 +117,11 @@ export const DigitalRxModal = ({
                 <tbody className="divide-y divide-slate-100">
                   {prescriptions.map((item, index) => (
                     <tr key={index} className="print:break-inside-avoid">
-                      <td className="p-2 font-bold">{item.drug_name}</td>
+                      <td className="p-2 font-bold">{item.drug_name}
+                        {item.snomed_ct_code && <span className="block font-normal">SNOMED CT {item.snomed_ct_code}</span>}
+                      </td>
                       <td className="p-2">{item.dosage}</td>
-                      <td className="p-2">{item.frequency}</td>
+                      <td className="p-2">{[item.frequency, ...(item.meal_timing ?? [])].join(' · ')}</td>
                       <td className="p-2">{item.duration_days} days</td>
                       <td className="p-2">{item.instructions}</td>
                     </tr>

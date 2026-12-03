@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAbdmEnabled } from '../../context/AbdmAvailability';
 import {
@@ -33,6 +33,7 @@ export const CommandPalette: React.FC<{ isOpen: boolean; onClose: () => void }> 
   const abdmEnabled = useAbdmEnabled();
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const dialog = useRef<HTMLDialogElement>(null);
 
   const commands: CommandItem[] = [
     // Navigation
@@ -162,53 +163,47 @@ export const CommandPalette: React.FC<{ isOpen: boolean; onClose: () => void }> 
     setSelectedIndex(0);
   }, [query]);
 
-  // Handle keyboard events when modal is open
   useEffect(() => {
-    if (!isOpen) return;
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setSelectedIndex((prev) => (prev < filtered.length - 1 ? prev + 1 : 0));
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setSelectedIndex((prev) => (prev > 0 ? prev - 1 : filtered.length - 1));
-      } else if (e.key === 'Enter') {
-        e.preventDefault();
-        if (filtered[selectedIndex]) {
-          filtered[selectedIndex].action();
-        }
-      } else if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, filtered, selectedIndex, onClose]);
+    if (!isOpen || !dialog.current) return;
+    const popup = dialog.current;
+    if (!popup.open) popup.showModal();
+    return () => { if (popup.open) popup.close(); };
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center pt-20 px-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-150">
-      <div
-        className="w-full max-w-xl bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col"
-        onClick={(e) => e.stopPropagation()}
-      >
+    <dialog ref={dialog} aria-label="Search commands"
+      onCancel={e=>{e.preventDefault();onClose();}}
+      onClick={e=>{if(e.target===e.currentTarget)onClose();}}
+      className="clinical-surface fixed inset-x-4 top-20 m-0 mx-auto max-h-[calc(100vh-7rem)] w-[calc(100%-2rem)] max-w-xl overflow-y-auto p-0 shadow-xl backdrop:bg-slate-950/55">
+      <div className="flex flex-col">
         {/* Search Header */}
         <div className="p-4 border-b border-slate-200 flex items-center gap-3 bg-slate-50">
           <Search className="w-5 h-5 text-slate-400 shrink-0" />
           <input
             type="text"
             autoFocus
+            aria-label="Find a command"
+            onKeyDown={event=>{
+              if (event.key==='ArrowDown' || event.key==='ArrowUp') {
+                event.preventDefault();
+                const direction=event.key==='ArrowDown' ? 1 : -1;
+                if (filtered.length) setSelectedIndex(index=>(index+direction+filtered.length)%filtered.length);
+              }
+              if (event.key==='Enter' && filtered[selectedIndex]) {
+                event.preventDefault();
+                filtered[selectedIndex].action();
+              }
+            }}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Type a clinical command, page, or action... (e.g. 'emr', 'abha', 'doctor')"
+            placeholder="Search pages and actions"
             className="w-full bg-transparent text-sm text-slate-900 placeholder-slate-400 focus:outline-none font-medium"
           />
           <button
-            onClick={onClose}
-            className="p-1 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-200 transition-colors"
+            type="button" onClick={onClose} aria-label="Close command search"
+            className="clinical-button aspect-square !px-2.5"
           >
             <X className="w-4 h-4" />
           </button>
@@ -226,11 +221,12 @@ export const CommandPalette: React.FC<{ isOpen: boolean; onClose: () => void }> 
               const Icon = item.icon;
 
               return (
-                <div
-                  key={item.id}
+                <button
+                  type="button" key={item.id}
                   onClick={() => item.action()}
+                  onFocus={() => setSelectedIndex(idx)}
                   onMouseEnter={() => setSelectedIndex(idx)}
-                  className={`p-3 rounded-xl flex items-center justify-between cursor-pointer transition-colors ${
+                  className={`flex min-h-12 w-full items-center justify-between rounded-xl p-3 text-left transition-colors ${
                     isSelected ? 'bg-brand-50 border border-brand-200/60' : 'hover:bg-slate-50'
                   }`}
                 >
@@ -261,7 +257,7 @@ export const CommandPalette: React.FC<{ isOpen: boolean; onClose: () => void }> 
                     )}
                     {isSelected && <CornerDownLeft className="w-4 h-4 text-brand-600" />}
                   </div>
-                </div>
+                </button>
               );
             })
           )}
@@ -284,10 +280,10 @@ export const CommandPalette: React.FC<{ isOpen: boolean; onClose: () => void }> 
               Close
             </span>
           </div>
-          <span className="font-semibold text-brand-700">HMS Quick Navigation</span>
+
         </div>
       </div>
-    </div>
+    </dialog>
   );
 };
 

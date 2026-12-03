@@ -2,8 +2,9 @@
 
 from datetime import date, datetime
 from decimal import Decimal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class DrugCreate(BaseModel):
@@ -62,6 +63,22 @@ class DrugInventoryUpdate(BaseModel):
     location: str | None = None
 
 
+class QuickStockBatch(DrugInventoryCreate):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    batch_number: str = Field(min_length=1, max_length=100)
+    quantity_in_stock: int = Field(gt=0, le=1_000_000)
+    unit_price: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
+    mrp: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
+    gst_percentage: Decimal = Field(default=Decimal("12.00"), ge=0, le=100, decimal_places=2)
+    reorder_level: int = Field(default=10, ge=0, le=1_000_000)
+    location: str | None = Field(None, max_length=100)
+
+    @field_validator("drug_id")
+    @classmethod
+    def valid_drug_id(cls, value: str) -> str:
+        return str(UUID(value))
+
+
 class DrugInventoryResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: str
@@ -78,6 +95,7 @@ class DrugInventoryResponse(BaseModel):
 
 
 class DispensingCreate(BaseModel):
+    dispensing_id: UUID | None = None
     prescription_item_id: str
     drug_inventory_id: str
     quantity: int = Field(..., ge=1)

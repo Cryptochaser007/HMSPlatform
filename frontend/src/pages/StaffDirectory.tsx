@@ -1,3 +1,5 @@
+import { EmptyState, Skeleton, StatusPill } from '../components/ui/ClinicalUI';
+import { AppointmentSettings } from '../components/appointments/AppointmentSettings';
 import { useEffect, useState, type FormEvent } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
@@ -70,14 +72,15 @@ function Roster() {
 
   const visible = rows.filter(member => !filter || member.category === filter);
   const options = Object.entries(categories).map(([key, label]) => <option key={key} value={key}>{label}</option>);
-  const input = 'block w-full rounded border border-slate-300 p-2';
+  const input = 'clinical-field';
   return <section className="space-y-4">
-    <header className="flex items-center justify-between">
+    <header className="clinical-pagebar">
       <h2 className="text-2xl font-bold">Doctors &amp; Staff</h2>
-      <button className="rounded bg-brand-700 px-4 py-2 text-white" disabled={busy} onClick={() => open('new')}>Add staff member</button>
+      <button className="clinical-primary" disabled={busy} onClick={() => open('new')}>Add staff member</button>
     </header>
+    <AppointmentSettings />
     {message && <p role="status">{message}</p>}
-    {editor && <form key={editing?.id || 'new'} onSubmit={save} className="grid gap-3 rounded-lg border bg-white p-4 sm:grid-cols-2">
+    {editor && <form key={editing?.id || 'new'} onSubmit={save} className="clinical-surface grid gap-3 p-4 sm:grid-cols-2">
       <label>Category<select className={input} disabled={!!editing} value={category} onChange={e => setCategory(e.target.value as Category)}>{options}</select></label>
       <label>Hospital staff ID<input className={input} name="staff_code" required maxLength={64} defaultValue={editing?.staff_code ?? ''} /></label>
       <label>Full name<input className={input} name="full_name" required minLength={2} maxLength={255} defaultValue={editing?.full_name} /></label>
@@ -89,19 +92,19 @@ function Roster() {
         <label>Doctor sign-in email<input className={input} type="email" name="email" required /></label>
         <label>Initial password<input className={input} type="password" name="password" minLength={8} maxLength={72} autoComplete="new-password" required /></label>
       </>}
-      <div className="flex gap-4"><button className="rounded bg-brand-700 px-4 py-2 text-white" disabled={busy}>Save</button>
+      <div className="flex gap-4"><button className="clinical-primary" disabled={busy}>Save</button>
         <button type="button" disabled={busy} onClick={() => setEditor(null)}>Cancel</button></div>
     </form>}
     <label className="block max-w-xs">View category<select className={input} value={filter} onChange={e => setFilter(e.target.value)}>
       <option value="">All staff</option>{options}</select></label>
-    <div className="overflow-x-auto rounded-lg border bg-white"><table className="w-full text-left text-sm">
+    <div className="clinical-surface overflow-x-auto"><table className="clinical-table min-w-[38rem]">
       <thead className="bg-slate-50"><tr>{['Name','Category','Hospital staff ID','Department','Account',''].map(h => <th className="p-3" key={h}>{h}</th>)}</tr></thead>
       <tbody>{visible.map(m => <tr key={m.id} className="border-t">
         <td className="p-3">{m.full_name}</td><td>{categories[m.category]}</td><td>{m.staff_code ?? 'Awaiting ID'}</td>
-        <td>{m.department ?? '—'}</td><td>{m.has_account ? (m.is_active ? 'Active' : 'Inactive') : 'Directory only'}</td>
-        <td><button disabled={busy} className="p-2 text-brand-700" onClick={() => open(m)}>Edit</button></td>
+        <td>{m.department ?? '—'}</td><td><StatusPill tone={m.has_account && m.is_active ? 'positive' : 'neutral'}>{m.has_account ? (m.is_active ? 'Active' : 'Inactive') : 'Directory only'}</StatusPill></td>
+        <td><button disabled={busy} className="min-h-11 rounded-lg px-2 text-sky-800 hover:bg-sky-50" onClick={() => open(m)}>Edit</button></td>
       </tr>)}</tbody>
     </table></div>
-    {loading ? <p>Loading staff…</p> : !visible.length && <p>No staff listed for this view.</p>}
+    {loading ? <Skeleton label="Loading staff" /> : !visible.length && <EmptyState title="No staff listed in this view" />}
   </section>;
 }

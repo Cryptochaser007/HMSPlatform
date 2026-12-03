@@ -7,6 +7,7 @@ interface AuthContextType {
   loading: boolean;
   login: (email: string, password: string, portal?: LoginPortal) => Promise<User>;
   logout: () => Promise<void>;
+  refreshProfile: () => Promise<void>;
   isAuthenticated: boolean;
 }
 
@@ -17,7 +18,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [loading, setLoading] = useState<boolean>(true);
 
   useEffect(() => {
-    if (window.location.pathname.startsWith('/login')) {
+    if (window.location.pathname.startsWith('/login') || window.location.pathname === '/appointment-request') {
       setLoading(false);
       return;
     }
@@ -46,6 +47,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const refreshProfile = async () => setUser(await authApi.getMe());
+
   return (
     <AuthContext.Provider
       value={{
@@ -53,6 +56,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         loading,
         login,
         logout,
+        refreshProfile,
         isAuthenticated: !!user,
       }}
     >

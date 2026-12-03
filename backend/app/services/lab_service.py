@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.laboratory import LabOrder, LabOrderStatus, LabResult, LabTest, ResultFlag
 from app.schemas.laboratory import LabOrderCreate, LabResultCreate
+from app.services.billing_service import TENANT, billing_service
 from app.utils.helpers import generate_sample_id
 
 
@@ -17,8 +18,21 @@ class LabService:
     async def create_order(
         self, db: AsyncSession, data: LabOrderCreate, ordered_by: str
     ) -> LabOrder:
+        await billing_service.lock_patient_encounter(db, data.encounter_id, data.patient_id)
+        if data.order_id:
+            previous = await db.scalar(select(LabOrder).where(
+                LabOrder.id == str(data.order_id), LabOrder.hospital_id == TENANT
+            ))
+            if previous:
+                if (previous.encounter_id, previous.patient_id, previous.test_id, previous.priority) != (
+                    data.encounter_id, data.patient_id, data.test_id, data.priority
+                ) or previous.is_deleted:
+                    raise HTTPException(409, "Lab order ID already used")
+                return previous
         # Verify test exists
-        test_result = await db.execute(select(LabTest).where(LabTest.id == data.test_id))
+        test_result = await db.execute(select(LabTest).where(
+            LabTest.id == data.test_id, LabTest.hospital_id == TENANT, LabTest.is_deleted.is_(False)
+        ))
         test = test_result.scalar_one_or_none()
         if test is None or not test.is_active:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lab test not found or inactive")
@@ -32,6 +46,8 @@ class LabService:
             priority=data.priority,
             clinical_notes=data.clinical_notes,
         )
+        if data.order_id:
+            order.id = str(data.order_id)
         db.add(order)
         await db.flush()
         await db.refresh(order)

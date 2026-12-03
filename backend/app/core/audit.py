@@ -12,7 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import Depends, Request
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -66,7 +66,8 @@ class AuditLogger:
 
         result = await db.execute(
             select(AuditLog.hash_chain)
-            .order_by(AuditLog.created_at.desc())
+            .where(AuditLog.hospital_id == text("public.hms_current_hospital_id()"))
+            .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
             .limit(1)
         )
         last_hash = result.scalar_one_or_none()
@@ -89,6 +90,11 @@ class AuditLogger:
         """Persist a new audit log entry. Returns the new entry ID."""
         from app.models.audit import AuditLog
 
+        # Serialize the chain per hospital even when several bedside actions arrive at once.
+        await db.execute(text("""
+            SELECT pg_advisory_xact_lock(hashtextextended('audit:' ||
+                COALESCE(public.hms_current_hospital_id()::text, 'unassigned'), 0))
+        """))
         entry_id = str(uuid4())
         now = datetime.now(UTC)
 

@@ -6,6 +6,7 @@ import secrets
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import AuditAction, get_audit_logger
@@ -214,11 +215,17 @@ async def register_staff_user(
 @router.get("/me", response_model=UserResponse)
 async def get_my_profile(
     current_user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> UserResponse:
     """Return profile and permissions of authenticated user."""
     db_user = current_user.get("db_user")
     if db_user:
-        return UserResponse.model_validate(db_user)
+        profile = UserResponse.model_validate(db_user)
+        profile.has_inhouse_pharmacy = bool(await db.scalar(
+            text("SELECT has_inhouse_pharmacy FROM public.hospitals WHERE id=:hospital"),
+            {"hospital": current_user["hospital_id"]},
+        ))
+        return profile
     raise HTTPException(status_code=401, detail="Authenticated user profile is unavailable")
 
 

@@ -3,13 +3,13 @@
 import enum
 from typing import Any
 
-from sqlalchemy import Date, DateTime, String
+from sqlalchemy import Boolean, Date, DateTime, Numeric, String, Text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base, TenantOwned
-from app.core.encryption import EncryptedType
+from app.core.encryption import EncryptedJSON, EncryptedType
 
 
 class Gender(str, enum.Enum):
@@ -40,6 +40,28 @@ class Patient(TenantOwned, Base):
     city: Mapped[Any] = mapped_column(String(100), nullable=True)
     state: Mapped[Any] = mapped_column(String(100), nullable=True)
     pincode: Mapped[Any] = mapped_column(String(10), nullable=True)
+    salutation: Mapped[str | None] = mapped_column(String(8))
+    middle_name: Mapped[str | None] = mapped_column(EncryptedType)
+    landline_number: Mapped[str | None] = mapped_column(EncryptedType)
+    secondary_number: Mapped[str | None] = mapped_column(EncryptedType)
+    country: Mapped[str] = mapped_column(String(80), server_default="India")
+    district: Mapped[str | None] = mapped_column(String(100))
+    membership_scheme: Mapped[str] = mapped_column(String(48), server_default="General (0%)")
+    membership_discount_percent: Mapped[Any] = mapped_column(Numeric(5, 2), server_default="0")
+    marital_status: Mapped[str | None] = mapped_column(String(20))
+    notifications_enabled: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    notification_channels: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
+    employer_info: Mapped[str | None] = mapped_column(EncryptedType)
+    previous_last_name: Mapped[str | None] = mapped_column(EncryptedType)
+    occupation: Mapped[str | None] = mapped_column(EncryptedType)
+    pan_number: Mapped[str | None] = mapped_column(EncryptedType)
+    is_dialysis_patient: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    date_of_birth_estimated: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    permanent_address: Mapped[dict | None] = mapped_column(EncryptedJSON)
+    guarantor_info: Mapped[dict | None] = mapped_column(EncryptedJSON)
+    insurance_info: Mapped[dict | None] = mapped_column(EncryptedJSON)
+    emergency_details: Mapped[dict | None] = mapped_column(EncryptedJSON)
+    additional_demographics: Mapped[dict | None] = mapped_column(EncryptedJSON)
 
     # Aadhaar — never store raw, only HMAC hash
     aadhaar_hash: Mapped[Any] = mapped_column(String(64), nullable=True)
@@ -54,12 +76,15 @@ class Patient(TenantOwned, Base):
 
     # Photo
     photo_url: Mapped[Any] = mapped_column(String(500), nullable=True)
+    photo_object_key: Mapped[str | None] = mapped_column(Text)
 
     # Unique Hospital ID — auto-generated
     registration_number: Mapped[Any] = mapped_column(String(50), unique=True, nullable=False, index=True)
 
     # HMAC hash for searching encrypted name
     name_search_hash: Mapped[Any] = mapped_column(String(64), nullable=True, index=True)
+    phone_search_hash: Mapped[str | None] = mapped_column(String(64))
+    name_search_tokens: Mapped[list[str] | None] = mapped_column(JSONB)
 
     # Relationships
     encounters = relationship("Encounter", back_populates="patient", lazy="dynamic")

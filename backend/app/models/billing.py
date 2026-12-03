@@ -4,7 +4,7 @@ import enum
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -54,6 +54,9 @@ class Bill(TenantOwned, Base):
 
     bill_number: Mapped[Any] = mapped_column(String(50), unique=True, nullable=False, index=True)
     encounter_id: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("encounters.id"), nullable=True)
+    reference_id: Mapped[str | None] = mapped_column(UUID(as_uuid=False), nullable=True)
+    rcm_adjustment: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal(0))
+    rcm_legacy_total: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     patient_id: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("patients.id"), nullable=False, index=True)
     bill_type: Mapped[Any] = mapped_column(SAEnum(BillType, name="bill_type_enum"), nullable=False)
     subtotal: Mapped[Any] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal("0.00"))
@@ -87,10 +90,15 @@ class BillItem(TenantOwned, Base):
     description: Mapped[Any] = mapped_column(String(500), nullable=False)
     quantity: Mapped[Any] = mapped_column(Integer, nullable=False, default=1)
     unit_price: Mapped[Any] = mapped_column(Numeric(10, 2), nullable=False)
-    discount_percent: Mapped[Any] = mapped_column(Numeric(5, 2), nullable=False, default=Decimal("0.00"))
+    discount_percent: Mapped[Any] = mapped_column(Numeric(15, 12), nullable=False, default=Decimal("0.00"))
     tax_percent: Mapped[Any] = mapped_column(Numeric(5, 2), nullable=False, default=Decimal("0.00"))
     total: Mapped[Any] = mapped_column(Numeric(10, 2), nullable=False)
     reference_id: Mapped[Any] = mapped_column(UUID(as_uuid=False), nullable=True)  # FK to related entity
+    rcm_department: Mapped[str | None] = mapped_column(String)
+    hsn_sac_code: Mapped[str | None] = mapped_column(String(20))
+    tax_inclusive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_package_included: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    ipd_unpriced: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     # Relationships
     bill = relationship("Bill", back_populates="items")
@@ -105,10 +113,11 @@ class Payment(TenantOwned, Base):
     bill_id: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("bills.id"), nullable=False, index=True)
     amount: Mapped[Any] = mapped_column(Numeric(12, 2), nullable=False)
     payment_method: Mapped[Any] = mapped_column(SAEnum(PaymentMethod, name="payment_method_enum"), nullable=False)
-    transaction_reference: Mapped[Any] = mapped_column(String(255), nullable=True)
+    transaction_reference: Mapped[Any] = mapped_column(Text, nullable=True)
     payment_date: Mapped[Any] = mapped_column(DateTime(timezone=True), nullable=False)
     received_by: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("users.id"), nullable=False)
     receipt_number: Mapped[Any] = mapped_column(String(50), unique=True, nullable=False, index=True)
+    ipd_payer: Mapped[str | None] = mapped_column(String)
     notes: Mapped[Any] = mapped_column(Text, nullable=True)
 
     # Relationships

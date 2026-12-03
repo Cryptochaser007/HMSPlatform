@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from decimal import Decimal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -41,6 +42,7 @@ class LabTestResponse(BaseModel):
 
 
 class LabOrderCreate(BaseModel):
+    order_id: UUID | None = None
     encounter_id: str
     patient_id: str
     test_id: str

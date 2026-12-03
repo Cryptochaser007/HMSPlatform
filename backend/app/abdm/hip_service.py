@@ -359,6 +359,7 @@ class HIPService:
         care_contexts: list[dict[str, str]],
         link_access_token: str | None = None,
         user_id: str | None = None,
+        hi_type: str = "OPConsultation",
     ) -> dict[str, Any]:
         """Push newly created OPD/IPD care contexts from HIP to patient's ABHA locker."""
         req_id = str(uuid.uuid4())
@@ -367,7 +368,7 @@ class HIPService:
         payload = {
             "requestId": req_id,
             "timestamp": utc_timestamp_iso(),
-            "hiType": "OPConsultation",
+            "hiType": hi_type,
             "count": len(care_contexts),
             "link": {
                 "accessToken": link_access_token or await self._client.get_access_token(),
@@ -584,6 +585,18 @@ class HIPService:
                 http_status=403,
             )
 
+        from app.services.ipd_abdm import discharge_bundle, ipd_references
+
+        inpatient = {}
+        recorded_contexts = (artefact or {}).get("care_contexts") or []
+        references = ipd_references(recorded_contexts)
+        if references and len(recorded_contexts) != 1:
+            raise ABDMError("Request one inpatient discharge document per transfer", "ABDM-IPD-422", 422)
+        for reference in references:
+            if not key_material.get("dhPublicKey", {}).get("keyValue") or not key_material.get("nonce"):
+                raise ABDMError("Discharge export requires recipient key material", "ABDM-IPD-422", 422)
+            inpatient[reference] = await discharge_bundle(db, reference, consent_id)
+
         # Step A: Acknowledge receipt to NHA Gateway (`/v0.5/health-information/hip/on-request`)
         on_req_body = {
             "requestId": str(uuid.uuid4()),
@@ -614,7 +627,10 @@ class HIPService:
 
         for ctx in care_contexts:
             ref = ctx.get("careContextReference") or ctx.get("referenceNumber") or "ENC-DEFAULT"
-            bundles = await self._build_fhir_bundles_for_context(db, ref, hi_types)
+            if ref.startswith("IPD-"):
+                bundles = [inpatient[ref]]
+            else:
+                bundles = await self._build_fhir_bundles_for_context(db, ref, hi_types)
 
             for bundle in bundles:
                 bundle_json = json.dumps(bundle, default=str)
@@ -824,7 +840,9 @@ class HIPService:
 
         # Attempt to enrich with live SQLAlchemy records if care_context_ref is an Encounter UUID
         try:
-            from app.models.clinical import ClinicalNote, Prescription
+            from sqlalchemy.orm import selectinload
+
+            from app.models.clinical import ClinicalNote, Prescription, PrescriptionStatus
             from app.models.encounter import Encounter
             from app.models.patient import Patient
 
@@ -869,21 +887,28 @@ class HIPService:
                         )
                 rxs = (
                     await db.execute(
-                        select(Prescription).where(Prescription.encounter_id == enc.id)
+                        select(Prescription).options(selectinload(Prescription.items)).where(
+                            Prescription.encounter_id == enc.id, Prescription.is_deleted.is_(False),
+                            Prescription.status.in_([PrescriptionStatus.SIGNED, PrescriptionStatus.DISPENSED]),
+                        )
                     )
                 ).scalars().all()
                 for rx in rxs:
                     for item in getattr(rx, "items", []) or []:
+                        if item.is_deleted:
+                            continue
                         medications.append(
                             build_medication_request(
                                 med_id=str(item.id),
                                 patient_id=patient_res["id"],
-                                doctor_id=str(enc.doctor_id),
+                                doctor_id=str(rx.doctor_id),
                                 encounter_id=str(enc.id),
                                 medication_name=item.drug_name,
                                 dosage=item.dosage,
                                 frequency=item.frequency,
                                 duration_days=item.duration_days,
+                                snomed_ct_code=item.snomed_ct_code,
+                                additional_instructions=[*item.meal_timing, *([item.instructions] if item.instructions else [])],
                             )
                         )
         except Exception as exc:
@@ -913,7 +938,7 @@ class HIPService:
                     unit="beats/minute",
                 )
             )
-        if not medications:
+        if not medications and self._client.mode == ABDMMode.MOCK:
             medications.append(
                 build_medication_request(
                     med_id=str(uuid.uuid4()),
@@ -940,7 +965,7 @@ class HIPService:
                     medications=medications,
                 )
             )
-        if "Prescription" in hi_types:
+        if "Prescription" in hi_types and medications:
             bundles.append(
                 build_prescription_bundle(
                     patient=patient_res,

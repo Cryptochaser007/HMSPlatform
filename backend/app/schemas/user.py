@@ -28,6 +28,7 @@ class UserUpdate(BaseModel):
 
 
 class UserResponse(UserBase):
+    has_inhouse_pharmacy: bool = False
     model_config = ConfigDict(from_attributes=True)
     id: str
     is_active: bool

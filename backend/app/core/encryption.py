@@ -11,6 +11,7 @@ import os
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import String, TypeDecorator
+from sqlalchemy.dialects.postgresql import JSONB
 
 from app.core.config import get_settings
 
@@ -114,3 +115,16 @@ class EncryptedType(TypeDecorator):
 
     def process_result_value(self, value: str | None, dialect) -> str | None:
         return None if value is None else decrypt_field(value)
+
+
+class EncryptedJSON(TypeDecorator):
+    """A private structured value stored as a ciphertext string in JSONB."""
+
+    impl = JSONB(none_as_null=True)
+    cache_ok = True
+
+    def process_bind_param(self, value: dict | None, dialect) -> str | None:
+        return None if value is None else encrypt_field(json.dumps(value, ensure_ascii=False))
+
+    def process_result_value(self, value: str | None, dialect) -> dict | None:
+        return None if value is None else json.loads(decrypt_field(value))

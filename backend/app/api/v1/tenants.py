@@ -2,7 +2,7 @@
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, StrictBool
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +31,39 @@ class HospitalSignup(BaseModel):
     admin_name: str = Field(min_length=2, max_length=255)
     admin_email: EmailStr
     admin_password: str = Field(min_length=8, max_length=72)
+    has_inhouse_pharmacy: StrictBool = False
+
+
+class PharmacySettings(BaseModel):
+    has_inhouse_pharmacy: StrictBool
+
+
+@router.get("/settings", response_model=PharmacySettings)
+async def get_settings(user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> PharmacySettings:
+    enabled = await db.scalar(text("SELECT has_inhouse_pharmacy FROM public.hospitals WHERE id=:hospital"),
+                              {"hospital": user["hospital_id"]})
+    if enabled is None:
+        raise HTTPException(404, "Hospital not found")
+    return PharmacySettings(has_inhouse_pharmacy=enabled)
+
+
+@router.patch("/settings", response_model=PharmacySettings)
+async def set_settings(
+    data: PharmacySettings, user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> PharmacySettings:
+    if user["role"] != "HOSPITAL_ADMIN":
+        raise HTTPException(403, "Only hospital administrators can change pharmacy mode")
+    enabled = await db.scalar(text("""
+        UPDATE public.hospitals SET has_inhouse_pharmacy=:enabled WHERE id=:hospital AND NOT is_deleted
+        RETURNING has_inhouse_pharmacy
+    """), {"enabled": data.has_inhouse_pharmacy, "hospital": user["hospital_id"]})
+    if enabled is None:
+        raise HTTPException(404, "Hospital not found")
+    await (await get_audit_logger()).log(
+        db, user_id=user["user_id"], action=AuditAction.UPDATE, entity_type="HospitalPharmacySettings",
+        entity_id=user["hospital_id"], new_value={"has_inhouse_pharmacy": enabled},
+    )
+    return PharmacySettings(has_inhouse_pharmacy=enabled)
 
 
 @router.get("/department-catalog")
@@ -59,7 +92,8 @@ async def register_hospital(data: HospitalSignup, db: AsyncSession = Depends(get
             "set_config('app.is_superadmin', 'false', true)"
         ), {"hid": hospital_id})
         hospital = Hospital(id=hospital_id, name=data.hospital_name, slug=data.slug,
-                            code=data.slug, abdm_env="MOCK", subscription_tier="TRIAL")
+                            code=data.slug, abdm_env="MOCK", subscription_tier="TRIAL",
+                            has_inhouse_pharmacy=data.has_inhouse_pharmacy)
         db.add(hospital)
         await db.flush()
         admin = User(id=admin_id, email=str(data.admin_email).lower(),

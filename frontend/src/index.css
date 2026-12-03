@@ -3,24 +3,230 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    --clinical-canvas: #f2f6fa;
+    --clinical-line: #d9e3ec;
+    --clinical-ink: #14263a;
+    --clinical-muted: #465b72;
+    --clinical-accent: #036e93;
+    --clinical-accent-tint: #e9f5fb;
+    --clinical-ease: cubic-bezier(.2,.75,.25,1);
+    --clinical-speed: 180ms;
+  }
+
   body {
-    @apply bg-slate-50 text-slate-900;
+    background: var(--clinical-canvas);
+    color: var(--clinical-ink);
+    font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+  }
+
+  :where(button, a, input, select, textarea, summary):focus-visible {
+    outline: 3px solid #0284c7;
+    outline-offset: 3px;
+  }
+
+  :where(button, a, input, select, textarea, summary) {
+    scroll-margin-top: 5rem;
+  }
+
+  :where(h1, h2, h3) { text-wrap: balance; }
+}
+
+@layer components {
+  .clinical-canvas {
+    background: radial-gradient(ellipse at 90% 0, #e7f3fc 0, transparent 40rem), var(--clinical-canvas);
+  }
+
+  .clinical-surface {
+    @apply rounded-2xl border bg-white;
+    border-color: var(--clinical-line);
+    box-shadow: 0 1px 2px #14263a0b, 0 8px 20px #14263a05;
+  }
+
+  .clinical-pagebar {
+    @apply flex flex-wrap items-center justify-between gap-4 rounded-2xl border bg-white p-4 sm:p-6;
+    border-color: var(--clinical-line);
+    background: linear-gradient(100deg, #fff 30%, #edf6fb 100%);
+  }
+
+  .clinical-pagebar h1, .clinical-pagebar h2 {
+    @apply text-2xl font-semibold tracking-tight;
+    color: var(--clinical-ink);
+  }
+
+  .clinical-button {
+    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border bg-white px-3.5 py-2 text-sm font-semibold text-slate-800;
+    border-color: #bacbd9;
+    transition: background var(--clinical-speed) var(--clinical-ease), border-color var(--clinical-speed) var(--clinical-ease);
+  }
+  .clinical-button:hover:not(:disabled) { background: #eef5fa; border-color: #819eb6; }
+  .clinical-button:disabled { opacity: .65; }
+
+  .clinical-primary {
+    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold text-white;
+    background: #075985;
+    transition: background var(--clinical-speed) var(--clinical-ease), box-shadow var(--clinical-speed) var(--clinical-ease);
+  }
+  .clinical-primary:hover:not(:disabled) { background: #0c4869; box-shadow: 0 3px 9px #08354c28; }
+  .clinical-primary:disabled { opacity: .65; }
+
+  .clinical-field {
+    @apply mt-1 min-h-11 w-full rounded-xl border bg-white px-3 py-2 text-sm text-slate-900;
+    border-color: #bacbd9;
+  }
+
+  .clinical-empty {
+    @apply grid gap-1 rounded-2xl border border-dashed px-5 py-8 text-center;
+    background: #f7fafc;
+    border-color: #b9cbda;
+  }
+
+  .clinical-skeleton {
+    @apply grid gap-4 rounded-2xl border border-slate-200 bg-white p-5;
+  }
+  .skeleton-line {
+    @apply block h-8 rounded-lg;
+    background: linear-gradient(95deg, #eaf1f7 20%, #f7fafd 50%, #eaf1f7 80%);
+    background-size: 250% 100%;
+    animation: clinical-loading 1.5s ease-in-out infinite;
+  }
+  .skeleton-line:nth-child(even) { width: 88%; }
+
+  .focus-card, .focus-surface {
+    position: relative;
+    transform: translateZ(0);
+    transition: transform var(--clinical-speed) var(--clinical-ease),
+      background var(--clinical-speed) var(--clinical-ease), color var(--clinical-speed) var(--clinical-ease),
+      border-color var(--clinical-speed) var(--clinical-ease), box-shadow var(--clinical-speed) var(--clinical-ease),
+      opacity var(--clinical-speed) var(--clinical-ease), filter var(--clinical-speed) var(--clinical-ease);
+  }
+
+  .focus-card { @apply min-h-11 text-left; }
+  .focus-card:enabled { cursor: pointer; }
+
+  /* Keep adjacent clinical values legible while pushing them behind the selected item. */
+  :is(.focus-card, .focus-surface)[data-dimmed="true"] {
+    opacity: .74;
+    transform: scale(.986);
+    filter: saturate(.45);
+  }
+
+  :is(.focus-card, .focus-surface)[data-focused="true"] {
+    z-index: 1;
+    opacity: 1;
+    filter: none;
+    transform: scale(1.012);
+    background-color: #fff;
+    border-color: #259ac3;
+    box-shadow: 0 0 0 2px #38a1cf88, 0 12px 24px #07598519;
+    animation: clinical-activate 210ms var(--clinical-ease);
+  }
+
+  :is(.focus-card, .focus-surface)[data-dimmed="true"]:is(:focus-visible, :focus-within) {
+    opacity: 1;
+    filter: none;
+  }
+
+  .focus-row > td {
+    transition: background-color var(--clinical-speed) var(--clinical-ease), color var(--clinical-speed) var(--clinical-ease);
+  }
+  .focus-row[data-dimmed="true"] > td { background: #f7f9fb; color: #52647a; }
+  .focus-row[data-focused="true"] > td, .focus-row:focus-within > td { background: #e9f5fb; color: #14263a; }
+  .focus-row[data-focused="true"] > td:first-child { box-shadow: inset 3px 0 #0284c7; }
+  .focus-row[data-current="true"] > td:first-child { box-shadow: inset 3px 0 #028779; }
+  .focus-row[data-focused="true"][data-current="true"] > td:first-child { box-shadow: inset 3px 0 #0284c7; }
+
+  .status-pill {
+    @apply inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold leading-none;
+    background: #f1f4f8; color: #3d5067; border-color: #d5dfeb;
+  }
+  .status-pill::before { content: ''; width: .38rem; height: .38rem; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+  .status-pill[data-tone="positive"] { background: #e9f8f1; color: #126047; border-color: #b7e3d2; }
+  .status-pill[data-tone="info"] { background: #eaf5fc; color: #075985; border-color: #b8dcf0; }
+  .status-pill[data-tone="warning"] { background: #fff4df; color: #874100; border-color: #efd19d; }
+  .status-pill[data-tone="danger"] { background: #fff0ee; color: #9f2431; border-color: #f5c0bd; }
+  .status-pill[data-tone="purple"] { background: #f2eefb; color: #593d97; border-color: #d9cbed; }
+
+  .clinical-table { @apply w-full text-left text-sm tabular-nums; }
+  .clinical-table thead th {
+    @apply bg-slate-100 text-xs font-semibold text-slate-700;
+  }
+  .clinical-table tbody tr + tr > td { border-top: 1px solid #e7edf3; }
+
+  .clinical-tabs {
+    @apply flex min-w-0 gap-1 overflow-x-auto rounded-xl border bg-white p-1.5;
+    border-color: var(--clinical-line);
+  }
+  .clinical-tabs button {
+    @apply min-h-11 shrink-0 rounded-lg px-3 py-2 text-sm font-semibold text-slate-700;
+    transition: background-color var(--clinical-speed) var(--clinical-ease), color var(--clinical-speed) var(--clinical-ease);
+  }
+  .clinical-tabs button[aria-pressed="true"] { background: #095b80; color: white; }
+  .clinical-tabs button:hover:not(:disabled):not([aria-pressed="true"]) { background: #edf5fb; }
+
+  .clinical-drawer {
+    @apply fixed inset-y-0 left-0 m-0 h-full max-h-none w-72 max-w-[90vw] border-none bg-transparent p-0;
+  }
+  .clinical-drawer[open] { animation: drawer-in 200ms var(--clinical-ease); }
+  .clinical-drawer::backdrop { background: #14263a80; }
+}
+
+@keyframes clinical-activate {
+  from { box-shadow: 0 0 0 1px #38a1cf55, 0 3px 9px #07598510; }
+  to { box-shadow: 0 0 0 2px #38a1cf88, 0 12px 24px #07598519; }
+}
+@keyframes clinical-loading { to { background-position: -200% 0; } }
+@keyframes drawer-in { from { transform: translateX(-100%); } to { transform: translateX(0); } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+  :is(.focus-card, .focus-surface)[data-focused], :is(.focus-card, .focus-surface)[data-dimmed] {
+    transform: none;
   }
 }
 
-/* Custom scrollbars for patient queues */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-::-webkit-scrollbar-track {
-  background: #f1f5f9;
-}
-::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
-  border-radius: 3px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: #edf3f8; }
+::-webkit-scrollbar-thumb { background: #adbfce; border-radius: 4px; }
+
+@media (max-width: 639px) {
+  .clinical-table-stack { display: block; }
+  .clinical-table-stack thead {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .clinical-table-stack tbody { display: grid; gap: .75rem; padding: .75rem; }
+  .clinical-table-stack tbody > tr {
+    display: grid; grid-template-columns: repeat(2,minmax(0,1fr));
+    overflow: hidden; border: 1px solid #d9e3ec; border-radius: .85rem;
+  }
+  .clinical-table-stack tr > td {
+    display: block; border-top: 0 !important; padding: .6rem .75rem; overflow-wrap: anywhere; text-align: left;
+  }
+  .clinical-table-stack tr > td::before {
+    display: block; content: attr(data-label); content: attr(data-label) / "";
+    margin-bottom: .2rem; color: #455c74; font-size: .72rem; font-weight: 600;
+  }
+  .clinical-table-stack tr > td[data-label="Actions"] { grid-column: 1 / -1; }
+  .clinical-table-stack tr[data-focused="true"] { outline: 2px solid #2497c6; outline-offset: -1px; }
 }
 
+:is(.clinical-workspace,.clinical-auth) :is(button,a,input,select,textarea,summary):focus-visible {
+  outline: 3px solid #0284c7;
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .clinical-workspace :is(.transition-all,.transition-colors,.transition-transform,.transition-shadow) {
+    transition-duration: var(--clinical-speed);
+    transition-timing-function: var(--clinical-ease);
+  }
+}
+.focus-trigger { min-height: 2.75rem; text-align: left; }
+.focus-trigger:not(:disabled) { cursor: pointer; }
+.focus-trigger:hover:not(:disabled) { background: #eff6fa; }
