@@ -7,6 +7,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.password_policy import validate_new_password
 from app.core.rbac import ROLE_PERMISSIONS, Role
 from app.core.security import (
     blacklist_token,
@@ -151,6 +152,7 @@ class AuthService:
         return tokens
 
     async def register_user(self, db: AsyncSession, data: UserCreate) -> User:
+        validate_new_password(data.password)
         if is_demo_identity(data.email):
             raise HTTPException(422, "Use an individual work email address")
         result = await db.execute(select(User).where(User.email == data.email.strip().lower()))
@@ -191,6 +193,7 @@ class AuthService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Current password is incorrect",
             )
+        validate_new_password(new_password)
         user.hashed_password = hash_password(new_password)
         has_revocation_column = await db.execute(text("SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='users' AND column_name='tokens_valid_after')"))
         if has_revocation_column.scalar_one():

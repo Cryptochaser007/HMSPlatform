@@ -1,3 +1,4 @@
+import { PasswordRules, passwordPolicy } from '../components/PasswordRules';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { isAxiosError } from 'axios';
 import { Link, useNavigate } from 'react-router-dom';
@@ -77,7 +78,7 @@ function PasswordField({label,value,change}: {label:string;value:string;change:(
   const [shown, show] = useState(false);
   return <div>
     <label className="block text-sm font-medium">{label}
-      <input className="clinical-field pr-12" type={shown?'text':'password'} required minLength={8} maxLength={72}
+      <input className="clinical-field pr-12" type={shown?'text':'password'} required aria-describedby="password-rules"
         autoComplete="new-password" value={value} onChange={e=>change(e.target.value)}/>
     </label>
     <button type="button" className="relative -mt-11 ml-auto flex h-11 w-11 items-center justify-center text-slate-600"
@@ -104,8 +105,6 @@ export function HospitalRegistration() {
   const [error, setError] = useState('');
   const [progress, setProgress] = useState('');
   const busy = useRef(false);
-  const varied = new Set(password.toLowerCase()).size >= 8;
-  const strength = password.trim().length < 8 ? 0 : !varied || password.length < 12 ? 1 : password.length < 16 ? 2 : 3;
   useEffect(() => { heading.current?.focus({preventScroll:true}); window.scrollTo(0,0); }, [step]);
   function go(next: number) { setError(''); setStep(next); }
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -117,8 +116,7 @@ export function HospitalRegistration() {
     if (!departments.some(n => n !== opd)) return setError('Choose at least one department other than OPD, such as General Medicine.');
     if (step === 1) return go(2);
     if (admin.trim().length < 2) return setError('Enter the administrator’s full name.');
-    if (new TextEncoder().encode(password).length > 72 || password.trim().length < 8)
-      return setError('Use at least 8 characters and no more than 72 bytes for your password.');
+    if (!passwordPolicy(password).valid) return setError('Check the password requirements below.');
     if (password !== confirmation) return setError('The passwords do not match. Please confirm your password.');
     busy.current = true;
     setProgress('Creating your workspace…');
@@ -207,8 +205,7 @@ export function HospitalRegistration() {
               <PasswordField label="Password" value={password} change={setPassword}/>
               <PasswordField label="Confirm password" value={confirmation} change={setConfirmation}/>
             </div>
-            <div className="flex gap-1" aria-hidden>{[1,2,3].map(i=><div key={i} className={'h-1 flex-1 rounded '+(strength<i?'bg-slate-200':strength===1?'bg-amber-500':'bg-emerald-600')}/>)}</div>
-            <p className="text-xs text-slate-600" aria-live="polite">{['Use at least 8 characters.', 'Try a longer, more varied password.', 'Good password length and variety.', 'Strong length and variety.'][strength]} Choose a unique password.</p>
+            <PasswordRules password={password}/>
           </fieldset>}
         </div>
         <footer className="sticky bottom-0 border-t border-slate-200 bg-white px-5 py-4 sm:px-9">

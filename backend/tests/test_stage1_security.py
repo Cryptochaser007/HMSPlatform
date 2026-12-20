@@ -129,7 +129,7 @@ async def signup(client, prefix, departments=None):
     slug = f"{prefix}-{uuid4().hex[:12]}"
     payload = {"hospital_name": f"{prefix} Hospital", "slug": slug,
                "admin_name": "Hospital Administrator", "admin_email": f"{slug}@example.com",
-               "admin_password": "Stage1StrongPassword!"}
+               "admin_password": "Stage1StrongPassword1!"}
     if departments is not None:
         payload["departments"] = departments
     response = await client.post("/api/v1/tenants/register", json=payload)
@@ -209,7 +209,7 @@ async def test_ward_setup_skip_and_inventory_are_tenant_scoped():
         assert (await fresh_session.get(occupancy)).json()["total_beds"] == 2
 
         email = f"ward-doctor-{uuid4().hex}@example.com"
-        credentials = {"email": email, "password": "Stage1StrongPassword!"}
+        credentials = {"email": email, "password": "Stage1StrongPassword1!"}
         created = await hospital.post("/api/v1/auth/signup", json={
             **credentials, "full_name": "Ward Test Doctor", "role": "DOCTOR", "department": GENERAL_MEDICINE,
         })
@@ -405,7 +405,7 @@ async def test_opd_assigns_only_active_doctors_from_the_hospital():
         async def create_doctor(client, name):
             response = await client.post("/api/v1/auth/signup", json={
                 "email": f"doctor-{uuid4().hex}@example.com",
-                "password": "Stage1StrongPassword!",
+                "password": "Stage1StrongPassword1!",
                 "full_name": name,
                 "role": "DOCTOR", "department": GENERAL_MEDICINE,
             })
@@ -560,7 +560,7 @@ async def test_staff_directory_permissions_identifiers_and_opd():
         assert sum(map(len, catalog.values())) == 29
         assert (await clinician.get("/api/v1/tenants/departments")).status_code == 401
         details = {"full_name": "Synthetic Doctor", "department": "Cardiology", "staff_code": "A-001"}
-        credentials = {"email": f"{uuid4().hex}@example.org", "password": "TestStrongPassword!"}
+        credentials = {"email": f"{uuid4().hex}@example.org", "password": "TestStrongPassword1!"}
         for department in (None, "All", "OPD", "Dermatology"):
             denied = await first.post(path, json={**details, **credentials, "category": "DOCTOR", "department": department})
             assert denied.status_code == 422
@@ -610,7 +610,7 @@ async def test_staff_directory_permissions_identifiers_and_opd():
         assert any(m["id"] == existing_id for m in (await first.get(assignable)).json())
 
         # A conflicting staff ID rolls back the doctor login created in the same request.
-        unused = {"email": f"{uuid4().hex}@example.org", "password": "UnusedStrongPassword!"}
+        unused = {"email": f"{uuid4().hex}@example.org", "password": "UnusedStrongPassword1!"}
         assert (await first.post(path, json={**details, **unused, "category": "DOCTOR"})).status_code == 409
         assert (await clinician.post("/api/v1/auth/login", json=unused)).status_code == 401
 
@@ -647,10 +647,13 @@ async def test_individual_portals_refresh_and_demo_cutoff():
         assert profile["role"] == "HOSPITAL_ADMIN"
         owner = await asyncpg.connect(OWNER_URL)
         try:
+            rejected = await client.put("/api/v1/auth/change-password", json={
+                "old_password": credentials["password"], "new_password": "MissingDigit!"})
+            assert rejected.status_code == 422 and "MissingDigit!" not in rejected.text
             assert (await client.put("/api/v1/auth/change-password", json={
-                "old_password": credentials["password"], "new_password": "AnotherStrongPassword!"})).status_code == 200
+                "old_password": credentials["password"], "new_password": "AnotherStrongPassword1!"})).status_code == 200
             assert (await client.post("/api/v1/auth/refresh")).status_code == 401
-            credentials["password"] = "AnotherStrongPassword!"
+            credentials["password"] = "AnotherStrongPassword1!"
             assert (await client.post("/api/v1/auth/login", json=credentials)).status_code == 200
             client.headers["X-CSRF-Token"] = client.cookies["csrf_token"]
             # Model an already-issued session for a seeded identity on an older deployment.

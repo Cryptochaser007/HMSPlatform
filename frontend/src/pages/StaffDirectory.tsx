@@ -1,3 +1,4 @@
+import { PasswordRules, passwordPolicy } from '../components/PasswordRules';
 import { EmptyState, Skeleton, StatusPill } from '../components/ui/ClinicalUI';
 import { AppointmentSettings } from '../components/appointments/AppointmentSettings';
 import { useEffect, useState, type FormEvent } from 'react';
@@ -51,6 +52,10 @@ function Roster() {
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
+    if (!editing && category === 'DOCTOR' && !passwordPolicy(String(fields.get('password') || '')).valid) {
+      setMessage('Check the initial password requirements.');
+      return;
+    }
     const details = {
       full_name: String(fields.get('full_name')).trim(), staff_code: String(fields.get('staff_code')).trim(),
       department: String(fields.get('department') || '').trim() || null,
@@ -90,7 +95,7 @@ function Roster() {
       </select></label> : <label>Department (optional)<input className={input} name="department" maxLength={100} defaultValue={editing?.department ?? ''} /></label>}
       {category === 'DOCTOR' && !editing && <>
         <label>Doctor sign-in email<input className={input} type="email" name="email" required /></label>
-        <label>Initial password<input className={input} type="password" name="password" minLength={8} maxLength={72} autoComplete="new-password" required /></label>
+        <InitialPassword />
       </>}
       <div className="flex gap-4"><button className="clinical-primary" disabled={busy}>Save</button>
         <button type="button" disabled={busy} onClick={() => setEditor(null)}>Cancel</button></div>
@@ -107,4 +112,14 @@ function Roster() {
     </table></div>
     {loading ? <Skeleton label="Loading staff" /> : !visible.length && <EmptyState title="No staff listed in this view" />}
   </section>;
+}
+
+function InitialPassword() {
+  const [password, setPassword] = useState('');
+  return <div className="space-y-2 sm:col-span-2">
+    <label>Initial password<input className="clinical-field" type="password" name="password"
+      value={password} onChange={e=>setPassword(e.target.value)} aria-describedby="password-rules"
+      autoComplete="new-password" required /></label>
+    <PasswordRules password={password}/>
+  </div>;
 }

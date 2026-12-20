@@ -54,15 +54,13 @@ class StaffDetails(BaseModel):
 class StaffCreate(StaffDetails):
     category: Category
     email: EmailStr | None = None
-    password: SecretStr | None = Field(default=None, min_length=8, max_length=72)
+    password: SecretStr | None = Field(default=None, repr=False)
 
     @model_validator(mode="after")
     def check_credentials(self):
         if self.category == "DOCTOR":
             if not self.email or not self.password:
                 raise ValueError("Doctor account credentials are required")
-            if len(self.password.get_secret_value().encode()) > 72:
-                raise ValueError("Password exceeds the supported length")
         elif self.email is not None or self.password is not None:
             raise ValueError("Directory-only entries do not accept credentials")
         return self

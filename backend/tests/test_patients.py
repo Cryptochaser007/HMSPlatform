@@ -258,7 +258,7 @@ async def test_staff_approval(auth_client):
     email = f"{uuid4().hex}@example.org"
     staff = await auth_client.post("/api/v1/staff", json={
         "full_name": "Synthetic Registry", "department": "General Medicine (Internal Medicine)",
-        "category": "DOCTOR", "staff_code": "D-01", "password": "TestStrongPassword!", "email": email,
+        "category": "DOCTOR", "staff_code": "D-01", "password": "TestStrongPassword1!", "email": email,
     })
     assert staff.status_code == 201, staff.text
     payload = patient_data(email=email, membership_scheme="Staff (25%)", staff_discount_code="D-01")

@@ -54,7 +54,7 @@ async def auth_client(async_client: AsyncClient) -> AsyncClient:
     from secrets import token_urlsafe
     from uuid import uuid4
     slug = f"test-{uuid4().hex}"
-    email, password = f"{slug}@example.org", token_urlsafe(24)
+    email, password = f"{slug}@example.org", token_urlsafe(24) + "Aa1!"
     created = await async_client.post("/api/v1/tenants/register", json={
         "hospital_name": "Test Hospital", "slug": slug, "admin_name": "Test Administrator",
         "admin_email": email, "admin_password": password,

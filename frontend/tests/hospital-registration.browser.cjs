@@ -70,7 +70,14 @@ async function run(browser, width) {
   await next();
   await page.getByLabel('Administrator name').fill('Synthetic Admin');
   await page.getByLabel('Work email').fill('test@example.org');
-  const password=randomUUID();
+  for (const weak of ['Abcdefg1!', 'abcdefghi1!', 'ABCDEFGHI1!', 'Abcdefghi!', 'Abcdefgh 1', 'Aa1!'+'a'.repeat(69)]) {
+    await page.getByLabel('Password',{exact:true}).fill(weak);
+    await page.getByLabel('Confirm password',{exact:true}).fill(weak);
+    await button('Create workspace').click();
+    await page.getByText(/Check the password requirements/).waitFor();
+    assert.equal(requests.length,0);
+  }
+  const password=randomUUID().slice(0,6)+'Aa1!';
   await page.getByLabel('Password',{exact:true}).fill(password);
   await page.getByLabel('Confirm password',{exact:true}).fill(randomUUID());
   await button('Show password').click();
