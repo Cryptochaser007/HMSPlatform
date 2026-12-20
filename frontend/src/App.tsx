@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { ABHA_UNAVAILABLE, AbdmAvailabilityProvider, useAbdmEnabled } from './context/AbdmAvailability';
 import { Layout } from './components/layout/Layout';
 import { IPDCenter } from './pages/IPDCenter';
+import { HospitalRegistration } from './pages/HospitalRegistration';
 import { Login } from './pages/Login';
 import { DoctorConsole } from './pages/DoctorConsole';
 import { Dashboard } from './pages/Dashboard';
@@ -98,7 +99,7 @@ export const App: React.FC = () => {
           <Route path="/login/hospital-admin" element={<Login key="hospital-admin" portal="hospital-admin" />} />
           <Route path="/login/doctor" element={<Login key="doctor" portal="doctor" />} />
           <Route path="/login/staff" element={<Login key="staff" portal="staff" />} />
-          <Route path="/login/register" element={<Login key="register" signup />} />
+          <Route path="/login/register" element={<HospitalRegistration />} />
           <Route path="/appointment-request" element={<AppointmentRequest />} />
           <Route
             path="/"

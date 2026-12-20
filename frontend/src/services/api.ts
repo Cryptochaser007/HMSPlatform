@@ -80,7 +80,7 @@ export type LoginPortal = 'doctor' | 'staff' | 'hospital-admin';
 export const authApi = {
   registerHospital: async (data: {
     hospital_name: string; slug: string; admin_name: string;
-    admin_email: string; admin_password: string; departments: string[];
+    admin_email: string; admin_password: string; departments: string[]; has_inhouse_pharmacy: boolean;
   }): Promise<void> => { await api.post('/tenants/register', data); },
   login: async (email: string, password: string, portal?: LoginPortal): Promise<void> => {
     await api.post('/auth/login', { email, password, portal });
