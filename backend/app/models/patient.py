@@ -1,11 +1,12 @@
 """Patient model with encrypted PII fields and ABDM linkage."""
 
 import enum
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import Boolean, Date, DateTime, Numeric, String, Text
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base, TenantOwned
@@ -21,6 +22,9 @@ class Gender(str, enum.Enum):
 
 class Patient(TenantOwned, Base):
     __tablename__ = "patients"
+
+    # Transient, fail-closed projection. Never persist an eligibility read.
+    effective_discount = Decimal(0)
 
     # ABDM fields
     abha_id: Mapped[Any] = mapped_column(String(50), nullable=True, index=True)
@@ -46,6 +50,8 @@ class Patient(TenantOwned, Base):
     secondary_number: Mapped[str | None] = mapped_column(EncryptedType)
     country: Mapped[str] = mapped_column(String(80), server_default="India")
     district: Mapped[str | None] = mapped_column(String(100))
+    staff_employee_id: Mapped[str | None] = mapped_column(UUID(as_uuid=False))
+    staff_approved_by: Mapped[str | None] = mapped_column(UUID(as_uuid=False))
     membership_scheme: Mapped[str] = mapped_column(String(48), server_default="General (0%)")
     membership_discount_percent: Mapped[Any] = mapped_column(Numeric(5, 2), server_default="0")
     marital_status: Mapped[str | None] = mapped_column(String(20))

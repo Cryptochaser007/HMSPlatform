@@ -125,8 +125,8 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
   </div>;
 }
 
-export function SuggestedRegimen({ code, diagnosis, setCode, setDiagnosis, onAdd, disabled, inhouse, onUseDiagnosis }: {
-  code: string; diagnosis: string; setCode: (value: string) => void; setDiagnosis: (value: string) => void;
+export function SuggestedRegimen({ shared, code, diagnosis, setCode, setDiagnosis, onAdd, disabled, inhouse, onUseDiagnosis }: {
+  shared?: boolean; code: string; diagnosis: string; setCode: (value: string) => void; setDiagnosis: (value: string) => void;
   onAdd: (items: DiagnosisSuggestion[]) => void; disabled: boolean; inhouse: boolean;
   onUseDiagnosis?: (name: string) => void;
 }) {
@@ -163,7 +163,9 @@ export function SuggestedRegimen({ code, diagnosis, setCode, setDiagnosis, onAdd
       {visible.length > 0 && <button type="button" className="clinical-button" disabled={disabled}
         onClick={() => { setCode(choice); setDiagnosis(visible[0].diagnosis_name); onAdd(visible); }}>Add all to Rx</button>}
     </div>
-    <div className="grid gap-2 sm:grid-cols-[10rem_1fr]">
+    {shared ? <p className="text-sm text-slate-700">
+      {[code, diagnosis].filter(Boolean).join(' · ') || 'Select an ICD-10 code or enter a diagnosis above to find saved regimens.'}
+    </p> : <div className="grid gap-2 sm:grid-cols-[10rem_1fr]">
       <label className="text-sm font-medium">ICD-10 code
         <input className="clinical-field mt-1 w-full" maxLength={20} value={code}
           onChange={event => setCode(event.target.value.toUpperCase())} />
@@ -172,7 +174,7 @@ export function SuggestedRegimen({ code, diagnosis, setCode, setDiagnosis, onAdd
         <input className="clinical-field mt-1 w-full" maxLength={100} value={diagnosis}
           onChange={event => setDiagnosis(event.target.value)} placeholder="Search saved diagnoses" />
       </label>
-    </div>
+    </div>}
     {status && <p role="status" className="text-sm text-slate-700">{status}</p>}
     {diagnoses.length > 1 && <label className="block text-sm font-medium">Matching diagnoses
       <select className="clinical-field mt-1 w-full" value={choice} onChange={event => setChoice(event.target.value)}>

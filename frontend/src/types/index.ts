@@ -55,6 +55,7 @@ export interface PatientSummary extends Patient {
   allergies?: string[] | null;
   is_dialysis_patient: boolean;
   membership_scheme: string;
+  membership_review_required?: boolean;
 }
 
 export type EncounterStatus =

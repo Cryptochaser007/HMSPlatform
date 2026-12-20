@@ -28,6 +28,32 @@ pytestmark = pytest.mark.skipif(not OWNER, reason="Requires the isolated Postgre
 ROOT = "/api/v1"
 
 
+@pytest.mark.parametrize("partial", [False, True])
+async def test_optional_soap_and_icd_signing(partial):
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="http://test") as admin,
+        AsyncClient(transport=transport, base_url="http://test") as doctor,
+    ):
+        await tenant(admin)
+        assigned = await invite(admin, doctor, "DOCTOR")
+        _, visit = await setup_visit(admin, assigned)
+        eid = visit["id"]
+        await call(doctor, "POST", f"{ROOT}/encounters/{eid}/start")
+        url = f"{ROOT}/clinical/encounters/{eid}/complete"
+        payload = {"request_id": str(uuid4()), "subjective": "  ", "objective": None}
+        await call(doctor, "POST", url, {**payload, "icd_codes": ["invalid"]}, 422)
+        if partial:
+            payload.update(assessment="  Synthetic diagnosis  ", icd_codes=["E11.9"])
+        result = await call(doctor, "POST", url, payload)
+        note = result["note"]
+        assert note["finalized_at"] and result["encounter"]["status"] == "COMPLETED"
+        assert note["subjective"] is note["objective"] is note["plan"] is None
+        assert note["assessment"] == ("Synthetic diagnosis" if partial else None)
+        assert note["icd_codes"] == (["E11.9"] if partial else [])
+        assert await call(doctor, "POST", url, payload) == result
+
+
 async def test_complete_consultation_is_atomic_signed_and_replay_safe():
     transport = ASGITransport(app=app)
     async with (

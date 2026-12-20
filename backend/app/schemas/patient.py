@@ -121,6 +121,8 @@ class PatientBase(BaseModel):
     secondary_number: Mobile | None = None
     country: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] | None = None
     membership_scheme: Membership | None = None
+    staff_discount_code: str | None = Field(None, min_length=1, max_length=64)
+    approve_staff_discount: StrictBool = False
     marital_status: Literal["Married", "Unmarried"] | None = None
     notifications_enabled: StrictBool | None = None
     notification_channels: list[Channel] | None = Field(None, max_length=3)
@@ -191,6 +193,10 @@ class PatientCreate(PatientBase):
             raise ValueError("Confirm the registration privacy notice before saving")
         if self.date_of_birth is None:
             raise ValueError("Enter a date of birth or age")
+        if self.membership_scheme == "Senior Citizen (10%)" and (
+            self.date_of_birth_estimated or age_at(self.date_of_birth, registration_date(), "YEARS") < 60
+        ):
+            raise ValueError("Senior discount requires an exact date of birth and age 60 or older")
         if self.notifications_enabled and not self.notification_channels:
             raise ValueError("Choose a notification channel before opting in")
         if self.notifications_enabled and "EMAIL" in (self.notification_channels or []) and not self.email:
@@ -230,6 +236,7 @@ class PatientSummary(BaseModel):
     created_at: datetime
     membership_scheme: str = "General (0%)"
     membership_discount_percent: Decimal = Decimal(0)
+    membership_review_required: bool = False
     is_dialysis_patient: bool = False
 
     @computed_field  # type: ignore[prop-decorator]

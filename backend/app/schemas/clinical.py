@@ -161,7 +161,7 @@ class PrescriptionResponse(AllergyReview):
     signed_at: datetime | None = None
 
 
-SOAPText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+SOAPText = Annotated[str, StringConstraints(strip_whitespace=True, max_length=4000)]
 ICDCode = Annotated[str, StringConstraints(to_upper=True, strip_whitespace=True, pattern=r"^[A-Z][0-9]{2}(\.[A-Z0-9]{1,4})?$")]
 
 
@@ -178,17 +178,22 @@ class ConsultationRadiologyOrder(BaseModel):
 
 class ConsultationComplete(BaseModel):
     request_id: UUID
-    subjective: SOAPText
-    objective: SOAPText
-    assessment: SOAPText
-    plan: SOAPText
-    icd_codes: list[ICDCode] = Field(min_length=1, max_length=20)
+    subjective: SOAPText | None = None
+    objective: SOAPText | None = None
+    assessment: SOAPText | None = None
+    plan: SOAPText | None = None
+    icd_codes: list[ICDCode] = Field(default_factory=list, max_length=20)
     vitals: VitalsSchema | None = None
     follow_up_date: date | None = None
     prescription: list[PrescriptionItemCreate] = Field(default_factory=list, max_length=50)
     allergy_review: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
     labs: list[ConsultationLabOrder] = Field(default_factory=list, max_length=25)
     radiology: list[ConsultationRadiologyOrder] = Field(default_factory=list, max_length=25)
+
+    @field_validator("subjective", "objective", "assessment", "plan")
+    @classmethod
+    def blank_to_none(cls, value: str | None) -> str | None:
+        return value or None
 
 
 class ConsultationPatient(BaseModel):

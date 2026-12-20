@@ -8,6 +8,7 @@ import { encountersApi } from '../services/api';
 import { ClinicalStatus, EmptyState, Skeleton, StatusPill } from '../components/ui/ClinicalUI';
 import { FocusCard, useFocusGroup } from '../components/ui/FocusCard';
 import { ConsultationOrders, ConsultationResults } from '../components/emr/ConsultationDiagnostics';
+import { IcdPicker } from '../components/emr/IcdPicker';
 import { PrescriptionEditor, type ConsultationRxDraft } from '../components/emr/PrescriptionEditor';
 import { HIULongitudinalPanel } from '../components/emr/HIULongitudinalPanel';
 import { useAbdmEnabled } from '../context/AbdmAvailability';
@@ -73,6 +74,9 @@ function ConsultationWorkspace({ id }: { id: string }) {
   const [soap, setSoap] = useState(emptySoap);
   const [vitals, setVitals] = useState<RecordedVitals>({});
   const [icdCode, setIcdCode] = useState('');
+  const [diagnosis, setDiagnosis] = useState('');
+  const assessment = [diagnosis.trim(), soap.assessment.trim()]
+    .filter((value, index, all) => value && all.indexOf(value) === index).join('\n');
   const [followUp, setFollowUp] = useState('');
   const [rxDraft, setRxDraft] = useState<ConsultationRxDraft>(emptyDraft);
   const [labs, setLabs] = useState<ConsultationLabOrder[]>([]);
@@ -124,8 +128,12 @@ function ConsultationWorkspace({ id }: { id: string }) {
   async function complete() {
     setError('');
     const code = icdCode.trim().toUpperCase();
-    if (Object.values(soap).some(value => !value.trim()) || !/^[A-Z][0-9]{2}(\.[A-Z0-9]{1,4})?$/.test(code)) {
-      setError('Complete all SOAP fields and enter a valid ICD-10 code.');
+    if (assessment.length > 4000) {
+      setError('Keep diagnosis and assessment together within 4,000 characters.');
+      return;
+    }
+    if (code && !/^[A-Z][0-9]{2}(\.[A-Z0-9]{1,4})?$/.test(code)) {
+      setError('Choose a valid ICD-10 code or clear it.');
       return;
     }
     if (!rxDraft.ready) {
@@ -137,10 +145,12 @@ function ConsultationWorkspace({ id }: { id: string }) {
     try {
       if (!await verifySession()) return;
       const signed = await clinicalApi.completeConsultation(id, {
-        ...soap, request_id: requestId, icd_codes: [code], vitals: { ...vitals, bmi }, follow_up_date: followUp || null,
+        ...soap, assessment, request_id: requestId, icd_codes: code ? [code] : [], vitals: { ...vitals, bmi }, follow_up_date: followUp || null,
         prescription: rxDraft.items, allergy_review: rxDraft.acknowledged, labs, radiology: scans,
       });
       setContext(current => current ? { ...current, ...signed.encounter, patient: current.patient, latest_note: signed.note } : current);
+      setSoap(current => ({ ...current, assessment: signed.note.assessment ?? '' }));
+      setDiagnosis('');
       setSignedRx(signed.prescriptions[0]); setLabs([]); setScans([]); setTab('Prescription');
     } catch (failure) {
       if (isAxiosError(failure) && [401, 403].includes(failure.response?.status ?? 0) && !await verifySession()) return;
@@ -206,20 +216,19 @@ function ConsultationWorkspace({ id }: { id: string }) {
     </section>
 
     <section className="clinical-surface p-4">
-      <h3 className="font-semibold">SOAP and diagnosis</h3>
+      <h3 className="font-semibold">SOAP and diagnosis <span className="text-sm font-normal text-slate-600">(optional)</span></h3>
       <fieldset disabled={!canEdit || busy} className="mt-2 grid gap-3 md:grid-cols-2">
-        {(Object.keys(soapLabels) as (keyof typeof soapLabels)[]).map(field => <label key={field} className="text-sm font-medium">{soapLabels[field]} *
+        {(Object.keys(soapLabels) as (keyof typeof soapLabels)[]).map(field => <label key={field} className="text-sm font-medium">{soapLabels[field]}
           <textarea className="clinical-field block w-full" rows={3} maxLength={4000} value={soap[field]}
             onChange={event => setSoap(current => ({ ...current, [field]: event.target.value }))} />
         </label>)}
-        <label className="text-sm font-medium">ICD-10 code *
-          <input className="clinical-field block w-full uppercase" value={icdCode} maxLength={8}
-            onChange={event => setIcdCode(event.target.value.toUpperCase())} placeholder="Enter ICD-10 code" />
-        </label>
-        {canEdit && <button type="button" className="clinical-button self-end justify-self-start" onClick={() => {
-          setTab('Prescription');
-          window.setTimeout(() => document.getElementById('digital-prescription')?.scrollIntoView({ block: 'start' }), 0);
-        }}>Search saved ICD-10 diagnoses</button>}
+        <IcdPicker code={icdCode} disabled={!canEdit || busy}
+          select={(code, name) => { setIcdCode(code); setDiagnosis(name); }} />
+        {canEdit && <label className="text-sm font-medium">Diagnosis name
+          <input className="clinical-field block w-full" value={diagnosis} maxLength={255}
+            placeholder="Select a code or enter a diagnosis" onChange={event => setDiagnosis(event.target.value)} />
+          <small className="font-normal text-slate-600">Saved with the assessment. Review before signing.</small>
+        </label>}
       </fieldset>
     </section>
 
@@ -230,7 +239,7 @@ function ConsultationWorkspace({ id }: { id: string }) {
     </nav>
     <div hidden={tab !== 'Prescription'}>
       <PrescriptionEditor encounterId={id} patientId={patient.id}
-        assessment={soap.assessment} doctorName={user?.full_name}
+        assessment={assessment} consultationDiagnosis={diagnosis} onDiagnosisChange={setDiagnosis} doctorName={user?.full_name}
         department={context.department} canPrescribe={canEdit && !busy} allowFavorites={assignedDoctor}
         inhouse={!!user?.has_inhouse_pharmacy} vitals={{ ...vitals, bmi }} focused={focus.selected}
         onFocus={focus.toggle} onConsultationDraft={setRxDraft} signedPrescription={signedRx} updatedReview={updatedReview}
@@ -250,6 +259,8 @@ function ConsultationWorkspace({ id }: { id: string }) {
           onChange={event => setFollowUp(event.target.value)} />
       </label>
       <div className="flex flex-wrap items-center gap-2">
+        {canEdit && !icdCode && !diagnosis.trim() && Object.values(soap).every(value => !value.trim()) &&
+          <p role="status" className="text-sm text-amber-900">No SOAP notes or diagnosis entered. Signing will finalise this visit without them.</p>}
         {canEdit && <span className="text-xs text-slate-600">{rxDraft.items.length} Rx · {labs.length} lab · {scans.length} radiology</span>}
         {canEdit && <button type="button" className="clinical-primary" disabled={busy} onClick={() => void complete()}>
           {busy ? 'Signing…' : 'Complete & sign consultation'}

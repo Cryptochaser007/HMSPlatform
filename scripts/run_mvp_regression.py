@@ -36,7 +36,7 @@ CANDIDATE = (
     "014_m1_patient_identity",
     "015_m2_link_sessions",
     "016_m3_hiu_exchange",
-    "017_m4_registry_evidence",
+    "017_m4_registry_evidence", "018_membership_eligibility",
 )
 # Applies in pytest and Python subprocesses (including the sample importer).
 NETWORK_GUARD = """

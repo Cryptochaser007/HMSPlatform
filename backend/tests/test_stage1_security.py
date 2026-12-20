@@ -586,6 +586,14 @@ async def test_staff_directory_permissions_identifiers_and_opd():
         clinician.headers["X-CSRF-Token"] = clinician.cookies.get("csrf_token") or ""
         assert (await clinician.get(path)).status_code == 403
         assert (await clinician.post(path, json=ward)).status_code == 403
+        discount = {
+            "first_name": "Synthetic", "last_name": "Doctor", "email": credentials["email"],
+            "gender": "OTHER", "phone": "9876543210", "date_of_birth": "1998-05-20",
+            "state": "Karnataka", "district": "Bengaluru", "privacy_consent": True,
+            "membership_scheme": "Staff (25%)", "staff_discount_code": "D-55", "approve_staff_discount": True,
+        }
+        assert (await clinician.post("/api/v1/patients/", json=discount)).status_code == 403
+        assert (await second.post("/api/v1/patients/", json=discount)).status_code == 422
         assert (await clinician.put(f"{path}/{doctor_id}", json=details)).status_code == 403
 
         legacy = await first.post("/api/v1/auth/signup", json={

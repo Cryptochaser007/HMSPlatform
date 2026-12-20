@@ -39,14 +39,14 @@ async def register_with_consent(db: AsyncSession, data: PatientCreate, user: dic
             raise HTTPException(409, "Shared name, date of birth and gender must match. Rescan or register without ABHA.")
         if await m1_identity.matched_patient(db, user["hospital_id"], data.abha_id, data.abha_address or ""):
             raise HTTPException(409, "ABHA already registered. Search for the existing hospital patient.")
-    patient = await patient_service.register_patient(db, data, user["hospital_id"])
+    patient = await patient_service.register_patient(db, data, user)
     await patient_service.record_privacy_consent(db, patient, data)
     if source:
         source.patient_id = patient.id
         source.status = "REGISTERED"
     await (await get_audit_logger()).log(
         db, user_id=user["user_id"], action=AuditAction.CREATE, entity_type="Patient", entity_id=patient.id,
-        new_value={"uhid": patient.registration_number, "privacy_notice_version": PRIVACY_NOTICE_VERSION},
+        new_value={"uhid": patient.registration_number, "staff_discount_approved": bool(patient.staff_approved_by), "privacy_notice_version": PRIVACY_NOTICE_VERSION},
     )
     return patient
 

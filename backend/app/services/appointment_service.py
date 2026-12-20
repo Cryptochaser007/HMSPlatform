@@ -362,7 +362,7 @@ class AppointmentService:
             price = ZERO if free else profile["unit_price"]
             discount = ZERO
             if not free:
-                discount = data.discount_percent if data.discount_percent is not None else patient.membership_discount_percent
+                discount = data.discount_percent if data.discount_percent is not None else patient.effective_discount
                 if data.discount_amount is not None:
                     if data.discount_amount > price:
                         raise HTTPException(422, "Discount exceeds the consultation fee")

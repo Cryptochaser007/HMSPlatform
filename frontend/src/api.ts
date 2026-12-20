@@ -9,6 +9,7 @@ export type RegisteredPatient = Patient & RegistrationValues & {
   middle_name?: string | null;
   membership_scheme: string;
   membership_discount_percent: string;
+  membership_review_required?: boolean;
   is_dialysis_patient: boolean;
   date_of_birth_estimated: boolean;
 };

@@ -82,6 +82,17 @@ async function run(browser, editor) {
     await button('Edit').click();
     const name=page.locator('#registration-first_name');
     await name.fill('Discarded');
+    const scheme = page.locator('#registration-membership_scheme');
+    const senior = scheme.getByRole('option',{name:'Senior Citizen (10%)'});
+    assert.ok(await senior.isDisabled());
+    await page.locator('#patient-dob').fill('1950-01-01');
+    assert.ok(await senior.isEnabled());
+    await scheme.selectOption({label:'Staff (25%)'});
+    await page.getByLabel('Staff code').fill('D-01');
+    const approval = page.getByRole('checkbox',{name:/verified this employee/});
+    await approval.check();
+    await name.fill('Changed');
+    assert.equal(await approval.isChecked(),false);
     await button('Cancel').click();
     await visible(page.getByText('Sample allergen'));
     assert.equal(writes,0);

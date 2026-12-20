@@ -63,7 +63,7 @@ async def test_complete_registration_encryption_and_search(auth_client: AsyncCli
     monkeypatch.setattr(get_settings(), "ABDM_ENABLED", True)
     payload = patient_data(
         salutation="Dr", middle_name="Case", landline_number="08022222222", pan_number="ABCDE1234F",
-        membership_scheme="Senior Citizen (10%)", marital_status="Married", is_dialysis_patient=True,
+        date_of_birth="1950-04-20", membership_scheme="Senior Citizen (10%)", marital_status="Married", is_dialysis_patient=True,
         email="registry@example.org", notifications_enabled=True, notification_channels=["EMAIL"],
         emergency_contact_name="Synthetic relative", emergency_contact_phone="9123456781",
         emergency_details={"relationship": "Sibling", "alternate_phone": "9123456782"},
@@ -194,7 +194,7 @@ async def test_share_autofill_is_consumed_by_registration(auth_client, monkeypat
 
 @pytest.mark.skipif(not OWNER, reason="Requires disposable PostgreSQL and Redis")
 async def test_membership_rate_is_snapshotted_on_consultation(auth_client):
-    patient = await auth_client.post(BASE + "/", json=patient_data(membership_scheme="Senior Citizen (10%)"))
+    patient = await auth_client.post(BASE + "/", json=patient_data(date_of_birth="1950-04-20", membership_scheme="Senior Citizen (10%)"))
     assert patient.status_code == 201, patient.text
     doctor = await auth_client.post("/api/v1/auth/register", json={
         "email": f"{uuid4().hex}@example.org", "password": "SyntheticOnly-Secure-2026",
@@ -221,3 +221,61 @@ async def test_membership_rate_is_snapshotted_on_consultation(auth_client):
     updated = await auth_client.put(BASE + "/" + patient.json()["id"], json={"membership_scheme": "General (0%)"})
     assert updated.status_code == 200
     assert Decimal((await auth_client.get("/api/v1/billing/bills/" + bills[0]["id"])).json()["total_amount"]) == 90
+
+
+def test_senior_boundary_and_estimates():
+    cutoff = months_before(registration_date(), 720)
+    senior = {"membership_scheme": "Senior Citizen (10%)"}
+    assert PatientCreate.model_validate(patient_data(date_of_birth=cutoff, **senior))
+    for details in ({"date_of_birth": date.fromordinal(cutoff.toordinal()+1)},
+                    {"date_of_birth": None, "age": 70}, {"date_of_birth": "1998-05-20"}):
+        with pytest.raises(ValidationError, match="Senior discount"):
+            PatientCreate.model_validate(patient_data(**details, **senior))
+
+
+@pytest.mark.skipif(not OWNER, reason="Requires disposable PostgreSQL and Redis")
+async def test_scheme_edit_and_dob_correction(auth_client):
+    senior = {"membership_scheme": "Senior Citizen (10%)"}
+    assert (await auth_client.post(BASE+"/", json=patient_data(**senior))).status_code == 422
+    created = await auth_client.post(BASE+"/", json=patient_data())
+    url = BASE+"/"+created.json()["id"]
+    assert (await auth_client.put(url, json=senior)).status_code == 422
+    approved = await auth_client.put(url, json={**senior, "date_of_birth": "1950-02-01"})
+    assert Decimal(approved.json()["membership_discount_percent"]) == 10
+    assert (await auth_client.put(url, json={"date_of_birth": "1998-05-20"})).status_code == 422
+    owner = await asyncpg.connect(OWNER)
+    try:
+        await owner.execute("UPDATE patients SET date_of_birth='1998-05-20' WHERE id=$1", created.json()["id"])
+        legacy = (await auth_client.get(url)).json()
+        assert legacy["membership_review_required"] and legacy["membership_scheme"] == "General (0%)"
+        assert Decimal(legacy["membership_discount_percent"]) == 0
+    finally:
+        await owner.close()
+
+
+@pytest.mark.skipif(not OWNER, reason="Requires disposable PostgreSQL and Redis")
+async def test_staff_approval(auth_client):
+    email = f"{uuid4().hex}@example.org"
+    staff = await auth_client.post("/api/v1/staff", json={
+        "full_name": "Synthetic Registry", "department": "General Medicine (Internal Medicine)",
+        "category": "DOCTOR", "staff_code": "D-01", "password": "TestStrongPassword!", "email": email,
+    })
+    assert staff.status_code == 201, staff.text
+    payload = patient_data(email=email, membership_scheme="Staff (25%)", staff_discount_code="D-01")
+    assert (await auth_client.post(BASE+"/", json=payload)).status_code == 422
+    payload["approve_staff_discount"] = True
+    for mismatch in ({"staff_discount_code": "wrong"}, {"last_name": "Different"}, {"email": "no@example.org"}):
+        assert (await auth_client.post(BASE+"/", json={**payload, **mismatch})).status_code == 422
+    result = await auth_client.post(BASE+"/", json=payload)
+    assert result.status_code == 201, result.text
+    assert Decimal(result.json()["membership_discount_percent"]) == 25
+    assert (await auth_client.post(BASE+"/", json=payload)).status_code == 409
+    owner = await asyncpg.connect(OWNER)
+    try:
+        await owner.execute("UPDATE users SET is_active=false WHERE id=$1", staff.json()["id"])
+        url = BASE+"/"+result.json()["id"]
+        inactive = (await auth_client.get(url)).json()
+        assert inactive["membership_review_required"] and Decimal(inactive["membership_discount_percent"]) == 0
+        assert (await auth_client.post(BASE+"/", json=payload)).status_code == 422
+    finally:
+        await owner.close()

@@ -43,7 +43,7 @@ export type ConsultationRxDraft = { items: PrescriptionItem[]; acknowledged: str
 
 export function PrescriptionEditor({ encounterId, patientId, assessment, doctorName, department, canPrescribe, focused, onFocus,
   inhouse, allowFavorites, vitals, defaultFollowUp, onConsultationDraft, signedPrescription, updatedReview,
-  consultationCode, onConsultationCode, onConsultationDiagnosis }: {
+  consultationCode, consultationDiagnosis, onDiagnosisChange, onConsultationCode, onConsultationDiagnosis }: {
   encounterId: string; patientId: string; assessment: string; doctorName?: string; department: string;
   canPrescribe: boolean; focused: string | null; onFocus: (panel: string) => void;
   inhouse: boolean; allowFavorites: boolean; vitals: RecordedVitals; defaultFollowUp?: string;
@@ -51,6 +51,8 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
   signedPrescription?: Prescription;
   updatedReview?: AllergyReview;
   consultationCode?: string;
+  consultationDiagnosis?: string;
+  onDiagnosisChange?: (value: string) => void;
   onConsultationCode?: (code: string) => void;
   onConsultationDiagnosis?: (name: string) => void;
 }) {
@@ -58,7 +60,9 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
   const [items, setItems] = useState<PrescriptionItem[]>([]);
   const [draft, setDraft] = useState(emptyDraft);
   const [manualCode, setManualCode] = useState<string | null>(null);
-  const [diagnosis, setDiagnosis] = useState('');
+  const [manualDiagnosis, setManualDiagnosis] = useState('');
+  const diagnosis = consultationDiagnosis ?? manualDiagnosis;
+  const setDiagnosis = onDiagnosisChange ?? setManualDiagnosis;
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -246,7 +250,7 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
       className="flex w-full items-center gap-2 rounded-lg border-b border-slate-200 px-2 font-semibold">
       <Pill className="h-4 w-4 text-sky-800" aria-hidden /> Digital prescription
     </FocusCard></h3>
-    {canPrescribe && <SuggestedRegimen code={code} diagnosis={diagnosis} setCode={onConsultationCode ?? setManualCode} setDiagnosis={setDiagnosis}
+    {canPrescribe && <SuggestedRegimen shared={consultationCode !== undefined} code={code} diagnosis={diagnosis} setCode={onConsultationCode ?? setManualCode} setDiagnosis={setDiagnosis}
       inhouse={inhouse} disabled={blocked} onAdd={addSuggestions} onUseDiagnosis={onConsultationDiagnosis} />}
     {canPrescribe && <button type="button" className="clinical-button" disabled={blocked || items.length >= 50}
       onClick={() => void repeatPrescription()}>Repeat Last Rx</button>}

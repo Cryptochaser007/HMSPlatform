@@ -33,7 +33,7 @@ function Summary({ patient, abdmEnabled }: { patient: PatientSummary; abdmEnable
       <dl className="mt-4 grid gap-5 sm:grid-cols-2">
         <Field label="Date of birth" value={date.format(new Date(patient.date_of_birth+'T00:00:00Z'))+(patient.date_of_birth_estimated?' (estimated)':'')} />
         <Field label="Gender" value={patient.gender.charAt(0)+patient.gender.slice(1).toLowerCase()} />
-        <Field label="Membership / scheme" value={patient.membership_scheme} />
+        <Field label="Membership / scheme" value={patient.membership_review_required ? 'General (0%) — previous discount needs review' : patient.membership_scheme} />
         <Field label="Registered on" value={date.format(new Date(patient.created_at))} />
         {abdmEnabled && patient.abha_id && <Field label="ABHA number" value={'•••• '+patient.abha_id.slice(-4)} />}
       </dl>

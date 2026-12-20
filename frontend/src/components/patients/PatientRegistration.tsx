@@ -111,26 +111,37 @@ export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDon
   const [photo,setPhoto]=useState<File|null>(null);
   const [shareId,setShareId]=useState<string|null>(null);
   const [saved,setSaved]=useState<{patient:RegisteredPatient; opd:boolean}|null>(null);
+  const [staffCode,setStaffCode]=useState('');
+  const [approved,setApproved]=useState(false);
+  const admin=auth?.user?.role==='HOSPITAL_ADMIN';
+  const seniorEligible=!estimated && Number(fromDob(draft.date_of_birth,'YEARS',today))>=60;
+  const staffSelected=draft.membership_scheme===schemes[2];
+  const existingStaff=patient?.membership_scheme===schemes[2];
   const form=useRef<HTMLFormElement>(null);
   const tabNodes=useRef<(HTMLButtonElement|null)[]>([]);
   const inputClass='clinical-field w-full tabular-nums';
   const update=(key:string,value:string)=>{
+    if(['membership_scheme','first_name','middle_name','last_name','phone','email'].includes(key))setApproved(false);
     setDraft(current=>({...current,[key]:value})); setErrors(current=>({...current,[key]:''}));
   };
   function birthChanged(value:string){
     setDraft(current=>({...current,date_of_birth:value,age:fromDob(value,current.age_unit,today)}));
-    setEstimated(false);setErrors(current=>({...current,date_of_birth:'',age:''}));
+    setApproved(false);setEstimated(false);setErrors(current=>({...current,date_of_birth:'',age:''}));
   }
   function ageChanged(value:string){
     const valid=/^\d+$/.test(value)&&Number(value)<=ageLimit[draft.age_unit];
     setDraft(current=>({...current,age:value,date_of_birth:valid?fromAge(Number(value),draft.age_unit,today):''}));
-    setEstimated(valid);setErrors(current=>({...current,date_of_birth:'',age:''}));
+    setApproved(false);setEstimated(valid);setErrors(current=>({...current,date_of_birth:'',age:''}));
   }
   function collect(){
     const trim=(key:string)=>draft[key]?.trim()||null;
     const data:RegistrationValues=Object.fromEntries(fields.map(key=>[key,trim(key)]));
     Object.assign(data,{age_unit:draft.age_unit,date_of_birth_estimated:estimated,is_dialysis_patient:dialysis,
       notifications_enabled:notify,notification_channels:notify?chosen:[]});
+    if(staffSelected && admin && approved){
+      data.staff_discount_code=staffCode.trim();
+      data.approve_staff_discount=true;
+    }
     if(draft.age) data.age=Number(draft.age);
     if(!patient) data.privacy_consent=consent;
     if(abdmEnabled&&shareId&&!patient){
@@ -153,6 +164,11 @@ export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDon
       if(draft[key]&&!/^[6-9]\d{9}$/.test(draft[key]))invalid[key]='Enter a 10-digit Indian mobile number.';
     if(draft.pan_number&&!/^[A-Z]{5}\d{4}[A-Z]$/i.test(draft.pan_number))invalid.pan_number='Use the format AAAAA9999A.';
     if(draft.email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(draft.email))invalid.email='Enter a valid email.';
+    if(!draft.membership_scheme)invalid.membership_scheme='Choose a membership scheme.';
+    if(draft.membership_scheme===schemes[1]&&!seniorEligible)
+      invalid.membership_scheme='Select General or enter an exact date of birth showing age 60 or older.';
+    if(staffSelected && (!existingStaff || staffCode || approved) && (!admin || !approved || !staffCode.trim() || !draft.email))
+      invalid.membership_scheme='Enter the employee email and staff code, then confirm administrator approval.';
     if(!patient&&!consent)invalid.privacy_consent='Confirm the privacy notice before registering.';
     if(notify&&!chosen.length)invalid.notifications='Choose at least one channel.';
     if(notify&&chosen.includes('EMAIL')&&!draft.email)invalid.email='Enter an email address for email notifications.';
@@ -198,10 +214,26 @@ export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDon
     return <div key={key} className="min-w-0">
       <label htmlFor={id} className="text-sm font-medium text-slate-800">{label}</label>
       {Array.isArray(type)?<select {...common} onChange={e=>update(key,e.target.value)}>
-        <option value="">Select {label.replace(' *','').toLowerCase()}</option>
-        {type.map(option=><option key={option}>{option}</option>)}
+        <option value="" disabled={key==='membership_scheme'}>Select {label.replace(' *','').toLowerCase()}</option>
+        {type.map(option=><option key={option} disabled={key==='membership_scheme' && (
+          (option===schemes[1]&&!seniorEligible)||(option===schemes[2]&&!admin)
+        )}>{option}</option>)}
       </select>:<input {...common} type={type||'text'} maxLength={max??255} onChange={e=>update(key,e.target.value)}
         inputMode={type==='tel'?'numeric':undefined} min={type==='number'?0:undefined} step={type==='number'?'0.01':undefined}/>}
+      {key==='membership_scheme'&&<div className="mt-2 space-y-2 text-sm text-slate-600">
+        {!seniorEligible&&<p>Senior discount requires an exact date of birth and age 60 or older.</p>}
+        {!admin&&<p>Only a hospital administrator can approve the staff discount.</p>}
+        {patient?.membership_review_required&&<p className="text-amber-800">Previous discount needs review. General pricing applies until eligible.</p>}
+        {staffSelected&&admin&&<>
+          <p>Match the patient's full name and email to an active staff account at this hospital.</p>
+          <label className="block">Staff code
+            <input className="clinical-field mt-1 w-full" value={staffCode} maxLength={64}
+              onChange={e=>{setStaffCode(e.target.value);setApproved(false);}}/>
+          </label>
+          <label className="flex items-center gap-2"><input type="checkbox" checked={approved}
+            onChange={e=>setApproved(e.target.checked)}/>I verified this employee and approve the 25% staff discount.</label>
+        </>}
+      </div>}
       {error&&<small id={id+'-error'} className="mt-1 block text-rose-700">{error}</small>}
     </div>;
   }
@@ -239,7 +271,7 @@ export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDon
           && !window.confirm('Replace this draft with the shared profile? This clears unsaved details, the photo and consent.')) return;
       const values=Object.fromEntries(Object.entries(match.fields).filter((entry):entry is [string,string]=>Boolean(entry[1])));
       setDraft({...initial(undefined,today),...values,...(values.date_of_birth?{age:fromDob(values.date_of_birth,'YEARS',today)}:{})});
-      setConsent(false); setEstimated(false); setPhoto(null); setNotify(false); setChosen([]);
+      setConsent(false); setEstimated(false); setPhoto(null); setApproved(false); setStaffCode(""); setNotify(false); setChosen([]);
       setDialysis(false); setSameAddress(false); setErrors({});
       setShareId(match.share_profile_id);setActive(0);setNotice('Shared fields added. Review them with the patient.');
     }}/>}

@@ -86,7 +86,7 @@ async def follow_up(patient_id: UUID, doctor_id: UUID, visit_date: date, user: A
             WHERE hospital_id=:hospital AND id=:id AND is_active AND category='OPD_CONSULT'
         """, hospital=hospital, id=profile["followup_tariff_id"])
     return {"eligible": eligible, "free": free, "tariff": fee,
-            "membership_discount_percent": patient.membership_discount_percent}
+            "membership_discount_percent": patient.effective_discount}
 
 
 @router.get("/", dependencies=[Read])

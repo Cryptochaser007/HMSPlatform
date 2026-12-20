@@ -22,11 +22,13 @@ from app.schemas.patient import (
     PatientCreate,
     PatientSearchParams,
     PatientUpdate,
+    age_at,
+    registration_date,
 )
 from app.utils.helpers import generate_uhid
 
 TENANT = text("public.hms_current_hospital_id()")
-NON_STORAGE_FIELDS = {"privacy_consent", "aadhaar_number", "share_profile_id", "age", "age_unit"}
+NON_STORAGE_FIELDS = {"staff_discount_code", "approve_staff_discount", "privacy_consent", "aadhaar_number", "share_profile_id", "age", "age_unit"}
 SUMMARY_COLUMNS = (
     Patient.id, Patient.registration_number, Patient.first_name, Patient.middle_name,
     Patient.last_name, Patient.date_of_birth, Patient.date_of_birth_estimated, Patient.gender,
@@ -59,8 +61,56 @@ def name_tokens(hospital: str, value: str) -> list[str]:
     })
 
 
+async def apply_membership(
+    db: AsyncSession, patient: Patient, data: PatientCreate | PatientUpdate, actor: dict,
+    *, changed_identity: bool = False,
+) -> None:
+    scheme = patient.membership_scheme
+    if scheme == "Senior Citizen (10%)" and (
+        patient.date_of_birth_estimated or age_at(patient.date_of_birth, registration_date(), "YEARS") < 60
+    ):
+        raise HTTPException(422, "Senior discount requires an exact date of birth and age 60 or older")
+    if scheme == "Staff (25%)":
+        if (changed_identity or not patient.staff_employee_id or not patient.staff_approved_by
+                or data.approve_staff_discount or data.staff_discount_code):
+            if actor["role"] != "HOSPITAL_ADMIN":
+                raise HTTPException(403, "Hospital administrator approval required for the staff discount")
+            if not data.approve_staff_discount or not data.staff_discount_code or not patient.email:
+                raise HTTPException(422, "Confirm staff approval and enter staff code and employee email")
+            with db.no_autoflush:
+                employee = (await db.execute(text("""
+                    SELECT u.id, u.full_name FROM public.staff_directory s
+                    JOIN public.users u ON (u.hospital_id,u.id)=(s.hospital_id,s.user_id)
+                    WHERE s.hospital_id=public.hms_current_hospital_id() AND s.hospital_id=:hospital
+                      AND lower(s.staff_code)=lower(:code) AND lower(u.email)=lower(:email)
+                      AND u.is_active AND NOT u.is_deleted
+                    FOR SHARE OF u,s
+                """), {"hospital": patient.hospital_id, "code": data.staff_discount_code,
+                       "email": patient.email})).first()
+            name = " ".join(filter(None, [patient.first_name, patient.middle_name, patient.last_name]))
+            if not employee or employee.full_name.casefold().split() != name.casefold().split():
+                raise HTTPException(422, "No matching active employee in this hospital")
+            patient.staff_employee_id = str(employee.id)
+            patient.staff_approved_by = actor["user_id"]
+    else:
+        patient.staff_employee_id = patient.staff_approved_by = None
+    patient.membership_discount_percent = MEMBERSHIP_DISCOUNTS[scheme]
+
+
+async def effective_rates(db: AsyncSession, patients: list[Patient]) -> None:
+    patients = [p for p in patients if p.membership_scheme in {"Senior Citizen (10%)", "Staff (25%)"}]
+    if not patients:
+        return
+    rates = await db.execute(select(Patient.id, func.hms_membership_rate(text("patients")))
+                             .where(Patient.hospital_id == TENANT, Patient.id.in_([p.id for p in patients])))
+    by_id = {pid: rate for pid, rate in rates}
+    for patient in patients:
+        patient.effective_discount = by_id[patient.id]
+
+
 class PatientService:
-    async def register_patient(self, db: AsyncSession, data: PatientCreate, hospital: str) -> Patient:
+    async def register_patient(self, db: AsyncSession, data: PatientCreate, actor: dict) -> Patient:
+        hospital = actor["hospital_id"]
         fields = data.model_dump(mode="json", exclude=NON_STORAGE_FIELDS, exclude_none=True)
         fields["date_of_birth"] = data.date_of_birth
         fields["notifications_enabled"] = bool(data.notifications_enabled and data.notification_channels)
@@ -70,11 +120,12 @@ class PatientService:
         patient = Patient(
             **fields, hospital_id=hospital, registration_number=generate_uhid(),
             aadhaar_hash=hash_field(data.aadhaar_number) if data.aadhaar_number else None,
-            membership_discount_percent=MEMBERSHIP_DISCOUNTS[data.membership_scheme],
         )
+        await apply_membership(db, patient, data, actor)
         self.update_indexes(patient)
         db.add(patient)
         await self.flush_identifiers(db)
+        await effective_rates(db, [patient])
         return patient
 
     async def record_privacy_consent(self, db: AsyncSession, patient: Patient, data: PatientCreate) -> None:
@@ -121,6 +172,7 @@ class PatientService:
         patient = await db.scalar(query)
         if patient is None:
             raise HTTPException(404, "Patient not found")
+        await effective_rates(db, [patient])
         return patient
 
     async def search_patients(
@@ -175,11 +227,15 @@ class PatientService:
         items = await db.scalars(query.options(load_only(*SUMMARY_COLUMNS)).order_by(
             Patient.created_at.desc(), Patient.id.desc()
         ).offset((page - 1) * page_size).limit(page_size))
-        return {"items": items.all(), "total": total, "page": page, "page_size": page_size}
+        rows = list(items.all())
+        await effective_rates(db, rows)
+        return {"items": rows, "total": total, "page": page, "page_size": page_size}
 
-    async def update_patient(self, db: AsyncSession, patient_id: str, data: PatientUpdate) -> Patient:
+    async def update_patient(self, db: AsyncSession, patient_id: str, data: PatientUpdate, actor: dict) -> Patient:
         patient = await self.get_patient(db, patient_id, lock=True)
         fields = data.model_dump(mode="json", exclude_unset=True, exclude=NON_STORAGE_FIELDS)
+        if "date_of_birth_estimated" in fields and "date_of_birth" not in fields:
+            raise HTTPException(422, "Enter the date of birth to change its accuracy")
         if "date_of_birth" in fields:
             fields["date_of_birth"] = data.date_of_birth
             fields["date_of_birth_estimated"] = bool(data.date_of_birth_estimated)
@@ -194,14 +250,17 @@ class PatientService:
                 raise HTTPException(422, "Select notification channels with valid contact details")
             fields["notifications_enabled"] = bool(enabled and channels)
             fields["notification_channels"] = channels if fields["notifications_enabled"] else []
+        changed = any(k in fields and fields[k] != getattr(patient, k)
+                      for k in ("first_name", "middle_name", "last_name", "email", "date_of_birth", "phone"))
         for field, value in fields.items():
             setattr(patient, field, value)
-        if data.membership_scheme is not None:
-            patient.membership_discount_percent = MEMBERSHIP_DISCOUNTS[data.membership_scheme]
+        patient.effective_discount = MEMBERSHIP_DISCOUNTS["General (0%)"]
+        await apply_membership(db, patient, data, actor, changed_identity=changed)
         if patient.phone_search_hash is None or fields.keys() & {"first_name", "middle_name", "last_name", "phone"}:
             self.update_indexes(patient)
         patient.updated_at = datetime.now(UTC)
         await self.flush_identifiers(db)
+        await effective_rates(db, [patient])
         return patient
 
     async def soft_delete_patient(self, db: AsyncSession, patient: Patient) -> None:
