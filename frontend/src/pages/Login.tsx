@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { version } from '../../package.json';
 import { useAuth } from '../context/AuthContext';
 import { authApi, departmentApi, type LoginPortal } from '../services/api';
 import {
@@ -101,16 +102,18 @@ export const Login = ({ portal, signup = false }: { portal?: LoginPortal; signup
   };
 
   return (
-    <main className="clinical-canvas clinical-auth grid min-h-screen items-center px-4 py-10 sm:py-16">
+    <main className="clinical-canvas clinical-auth grid min-h-screen items-center px-4 py-4 sm:py-10">
       <div className="clinical-surface mx-auto w-full max-w-[36rem] overflow-hidden">
         <header className="relative isolate overflow-hidden bg-slate-950 p-6 text-white sm:p-8">
           <div aria-hidden="true" className="absolute -right-14 -top-24 -z-10 h-64 w-64 rounded-full border-[32px] border-sky-400/15 bg-sky-400/5" />
-          <div className="mb-6 flex items-center gap-3 text-sm font-semibold text-sky-200"><span className="rounded-lg bg-white/10 p-2"><Stethoscope size={19} aria-hidden="true" /></span>HMS Platform</div>
+          <div className="mb-6 flex items-center gap-3 text-sm font-semibold text-sky-200"><span className="rounded-lg bg-white/10 p-2"><Stethoscope size={19} aria-hidden="true" /></span>HMS Platform
+            <span className="ml-auto rounded-full border border-sky-200/30 bg-white/10 px-2.5 py-1 text-xs font-medium tabular-nums text-sky-100">v{version}</span>
+          </div>
           <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">{signup ? 'Register your hospital' : portal === 'doctor' ? 'Doctor sign-in' : portal === 'staff' ? 'Staff sign-in' : portal === 'hospital-admin' ? 'Hospital administrator sign-in' : 'Choose your sign-in'}</h1>
           {portal && <p className="mt-2 text-sm text-slate-300">Use your individual hospital account.</p>}
         </header>
         {/* Alerts */}
-        <div className="px-6 pt-4" aria-live="polite">
+        <div className="px-6 empty:hidden pt-4" aria-live="polite">
           {error && (
             <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-700 text-xs flex items-center gap-2 mb-3">
               <ShieldAlert className="w-4 h-4 shrink-0" />
@@ -248,8 +251,13 @@ export const Login = ({ portal, signup = false }: { portal?: LoginPortal; signup
               <ChevronRight size={17} className="shrink-0 text-slate-600" aria-hidden="true" />
             </Link>
           )}
-          {!signup && <Link className="mt-2 text-sm font-medium text-brand-700" to="/login/register">Register hospital</Link>}
         </nav>
+        {!signup && <section className="border-t border-sky-200 bg-sky-50 px-6 py-5">
+          <p className="mb-3 text-center text-sm font-medium text-slate-700">New hospital or clinic?</p>
+          <Link to="/login/register" className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-sky-700 px-4 py-3 font-semibold text-white shadow-sm transition-colors hover:bg-sky-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-700">
+            <Building2 size={20} aria-hidden="true" /> Register Hospital <ArrowRight size={18} aria-hidden="true" />
+          </Link>
+        </section>}
       </div>
     </main>
   );
