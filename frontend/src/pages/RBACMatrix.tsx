@@ -402,9 +402,9 @@ export const RBACMatrix: React.FC = () => {
         </div>
       </header>
 
-      <section className="clinical-surface space-y-3 p-4" aria-label="Role preview">
+      <section className="clinical-surface space-y-3 p-4" aria-label="Role details">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-semibold">Preview a role</h2>
+          <h2 className="font-semibold">Compare role permissions</h2>
           {preview.selected && <ClearSelection onClick={preview.clear} />}
         </div>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-5">

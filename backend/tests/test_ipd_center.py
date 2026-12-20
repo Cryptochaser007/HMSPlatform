@@ -498,17 +498,22 @@ async def test_ipd_admission_billing_emar_and_discharge():
                 row["status"] == "HOUSEKEEPING" for row in await call(admin, "GET", base + "/beds")
             )
             reference = "IPD-" + finish["id"]
-            handle = f"synthetic-{token}@example.org"
+            from app.core.tenant_context import current_hospital
+
+            from tests.nrces_offline import check_document
+            await owner.execute("UPDATE hospitals SET hfr_facility_id=$1 WHERE id=$2", token, hid)
+            await owner.execute("UPDATE users SET registration_number=$1 WHERE id=$2", token, doctor_id)
+            handle = f"synthetic-{token}@sbx"
             await owner.execute(
-                "UPDATE patients SET abha_address=$1,abha_kyc_status='VERIFIED' WHERE id=$2",
+                "UPDATE patients SET abha_address=$1,abha_kyc_status='VERIFIED',abha_verified_at=now() WHERE id=$2",
                 handle,
                 pid,
             )
             await owner.execute(
                 """
                 INSERT INTO abdm_care_context_links(hospital_id,patient_id,abha_address,patient_reference,
-                                                    care_context_ref,care_context_display,status)
-                VALUES ($1,$2,$3,$4,$5,'Synthetic discharge','LINKED')
+                                                    care_context_ref,care_context_display,status,link_request_hip_id,link_request_mode)
+                VALUES ($1,$2,$3,$4,$5,'Synthetic discharge','LINKED','LOCAL-HIP','SANDBOX')
             """,
                 hid,
                 pid,
@@ -536,7 +541,14 @@ async def test_ipd_admission_billing_emar_and_discharge():
                 )
                 with pytest.raises(ABDMError):
                     await discharge_bundle(db, reference, "missing-consent")
-                bundle = await discharge_bundle(db, reference, consent_id)
+                scope = current_hospital.set({"hospital_id": hid, "hip_id": "LOCAL-HIP", "abdm_env": "SANDBOX"})
+                try:
+                    with pytest.raises(ABDMError):
+                        await discharge_bundle(db, reference, "missing-consent")
+                    bundle = await discharge_bundle(db, reference, consent_id)
+                    check_document(bundle)
+                finally:
+                    current_hospital.reset(scope)
             receiver = generate_ephemeral_keypair()
             encrypted, sender = encrypt_fhir_bundle(json.dumps(bundle), receiver.to_key_material())
             decoded = json.loads(decrypt_fhir_bundle(encrypted, sender.to_key_material(), receiver))

@@ -2,15 +2,17 @@
 
 from datetime import date
 from typing import Any
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import AuditAction, get_audit_logger
 from app.core.database import get_db
 from app.core.dependencies import PaginationParams, get_pagination
-from app.core.rbac import Permission
+from app.core.rbac import Permission, Role
 from app.core.security import get_current_user, require_permissions
+from app.schemas.clinical import ConsultationContext
 from app.schemas.encounter import (
     AppointmentSlot,
     AssignableDoctor,
@@ -20,6 +22,7 @@ from app.schemas.encounter import (
     EncounterUpdate,
     QueueResponse,
 )
+from app.services.clinical_service import clinical_service
 from app.services.encounter_service import encounter_service
 
 router = APIRouter(prefix="/encounters", tags=["OPD & IPD Encounters"])
@@ -122,6 +125,10 @@ async def update_encounter(
     db: AsyncSession = Depends(get_db),
 ) -> EncounterResponse:
     """Update encounter notes, room assignment, or follow-up date."""
+    if data.status in {"IN_PROGRESS", "COMPLETED"} and current_user["role"] not in {
+        Role.HOSPITAL_ADMIN, Role.SUPER_ADMIN,
+    }:
+        raise HTTPException(409, "Use the consultation start or sign-off action")
     encounter = await encounter_service.update_encounter(db, encounter_id, data)
     if data.status:
         await log_status(db, current_user, encounter)
@@ -153,20 +160,23 @@ async def check_in_patient(
 
 @router.post(
     "/{encounter_id}/start",
-    response_model=EncounterResponse,
-    dependencies=[Depends(require_permissions(Permission.ENCOUNTER_UPDATE.value))],
+    response_model=ConsultationContext,
+    dependencies=[Depends(require_permissions(Permission.ENCOUNTER_UPDATE.value, Permission.EMR_READ.value))],
 )
 async def start_consultation(
-    encounter_id: str,
+    encounter_id: UUID,
     current_user: dict[str, Any] = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> EncounterResponse:
+) -> ConsultationContext:
     """Doctor marks encounter as IN_PROGRESS when starting patient examination."""
-    encounter = await encounter_service.start_consultation(
-        db, encounter_id, current_user["user_id"]
-    )
-    await log_status(db, current_user, encounter)
-    return EncounterResponse.model_validate(encounter)
+    encounter = await encounter_service.get_encounter(db, str(encounter_id), lock=True)
+    clinical_service.check_consultation_access(encounter, current_user)
+    if current_user["role"] not in {Role.DOCTOR, Role.HOSPITAL_ADMIN, Role.SUPER_ADMIN}:
+        raise HTTPException(403, "Only the assigned doctor or an administrator can start the consultation")
+    if encounter.status != "IN_PROGRESS":
+        encounter = await encounter_service.start_consultation(db, str(encounter_id), current_user["user_id"])
+        await log_status(db, current_user, encounter)
+    return await clinical_service.consultation_context(db, encounter, current_user)
 
 
 @router.post(
@@ -180,6 +190,8 @@ async def complete_consultation(
     db: AsyncSession = Depends(get_db),
 ) -> EncounterResponse:
     """Conclude encounter and mark status COMPLETED."""
+    if current_user["role"] not in {Role.HOSPITAL_ADMIN, Role.SUPER_ADMIN}:
+        raise HTTPException(409, "Use the clinical consultation sign-off action")
     encounter = await encounter_service.complete_encounter(db, encounter_id)
     await log_status(db, current_user, encounter)
     return EncounterResponse.model_validate(encounter)

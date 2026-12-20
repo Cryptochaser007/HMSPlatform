@@ -83,7 +83,7 @@ ABDM_ENDPOINTS: dict[str, str] = {
     "abha_login_request_otp": "/profile/login/request/otp",
     "abha_login_verify_otp": "/profile/login/verify",
     # M1: Scan & Share (HIP Counter Check-in)
-    "patient_share_on_share": "/gateway/v3/hip/patient-share/on-share",
+    "patient_share_on_share": "/api/hiecm/patient-share/v3/on-share",
     # HPR / HFR
     "hpr_verify": "/gateway/v1/doctors/verify",
     "hpr_search": "/gateway/v1/doctors/search",
@@ -100,6 +100,7 @@ ABDM_ENDPOINTS: dict[str, str] = {
     "hip_hi_on_request": "/api/hiecm/data-flow/v3/health-information/hip/on-request",
     "hi_notify": "/api/hiecm/data-flow/v3/health-information/notify",
     # M3: HIU Consent Manager & Health Information Exchange
+    "consent_request_status": "/api/hiecm/consent/v3/request/status",
     "consent_request_init": "/api/hiecm/consent/v3/request/init",
     "consent_request_hiu_notify": "/api/hiecm/consent/v3/request/hiu/on-notify",
     "consent_fetch": "/api/hiecm/consent/v3/fetch",
@@ -263,7 +264,7 @@ class ABDMSettings(BaseSettings):
     def callback_urls(self) -> dict[str, str]:
         base = self.callback_base_url
         return {
-            "patient_share": f"{base}/api/v3/hip/patient-share",
+            "patient_share": f"{base}/api/v3/hip/patient/share",
             "discover": f"{base}/api/v3/hip/patient/care-context/discover",
             "link_init": f"{base}/api/v3/hip/link/care-context/init",
             "link_confirm": f"{base}/api/v3/hip/link/care-context/confirm",
@@ -271,6 +272,10 @@ class ABDMSettings(BaseSettings):
             "link_on_carecontext": f"{base}/api/v3/link/on_carecontext",
             "hip_consent_notify": f"{base}/api/v3/consent/request/hip/notify",
             "hip_hi_request": f"{base}/api/v3/hip/health-information/request",
+            "hiu_on_init": f"{base}/api/v3/hiu/consent/request/on-init",
+            "hiu_on_status": f"{base}/api/v3/hiu/consent/request/on-status",
+            "hiu_on_fetch": f"{base}/api/v3/hiu/consent/on-fetch",
+            "hiu_on_request": f"{base}/api/v3/hiu/health-information/on-request",
             "hiu_consent_notify": f"{base}/api/v3/hiu/consent/request/notify",
             "hi_transfer": f"{base}/api/v3/health-information/transfer",
         }

@@ -125,6 +125,7 @@ async def patient_registration_details(patient_id: UUID, db=Depends(get_db)) -> 
 async def update_patient(patient_id: UUID, data: PatientUpdate, user=Depends(get_current_user), db=Depends(get_db)):
     if data.model_fields_set & {"abha_id", "abha_address"}:
         require_abdm_enabled()
+        raise HTTPException(409, "Use the authenticated ABHA verification workflow to link an identity")
     patient = await patient_service.update_patient(db, str(patient_id), data)
     await (await get_audit_logger()).log(
         db, user_id=user["user_id"], action=AuditAction.UPDATE, entity_type="Patient", entity_id=patient.id,

@@ -5,14 +5,12 @@ import { ABHA_UNAVAILABLE, AbdmAvailabilityProvider, useAbdmEnabled } from './co
 import { Layout } from './components/layout/Layout';
 import { IPDCenter } from './pages/IPDCenter';
 import { Login } from './pages/Login';
+import { DoctorConsole } from './pages/DoctorConsole';
 import { Dashboard } from './pages/Dashboard';
-import { Billing } from './pages/Billing';
 import { Skeleton } from './components/ui/ClinicalUI';
 import { StaffDirectory } from './pages/StaffDirectory';
 import { Queue } from './pages/Queue';
-import { DoctorEMR } from './pages/DoctorEMR';
 import { AbhaPortal } from './pages/AbhaPortal';
-import { RBACMatrix } from './pages/RBACMatrix';
 import { WardOccupancy } from './pages/WardOccupancy';
 import { WardSetup, WardSetupOnboarding } from './pages/WardSetup';
 import { ModulePortal } from './pages/ModulePortal';
@@ -21,9 +19,17 @@ import { AppointmentRequest } from './pages/AppointmentRequest';
 const Patients = React.lazy(async () => ({ default: (await import('./pages/Patients')).Patients }));
 const Appointments = React.lazy(async () => ({ default: (await import('./pages/Appointments')).Appointments }));
 const Pharmacy = React.lazy(async () => ({ default: (await import('./pages/Pharmacy')).Pharmacy }));
+const DoctorEMR = React.lazy(async () => ({ default: (await import('./pages/DoctorEMR')).DoctorEMR }));
+const Billing = React.lazy(async () => ({ default: (await import('./pages/Billing')).Billing }));
+const RBACMatrix = React.lazy(async () => ({ default: (await import('./pages/RBACMatrix')).RBACMatrix }));
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { isAuthenticated, loading } = useAuth();
+  const { isAuthenticated, loading, user, sessionIssue, verifySession } = useAuth();
+  const workspace = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    if (sessionIssue) workspace.current?.querySelectorAll<HTMLDialogElement>('dialog[open]').forEach(dialog => dialog.close());
+  }, [sessionIssue]);
 
   if (loading) {
     return (
@@ -38,8 +44,43 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) =
     return <Navigate to="/login" replace />;
   }
 
-  return <AbdmAvailabilityProvider>{children}</AbdmAvailabilityProvider>;
+  const recoveryPath = user?.role === 'DOCTOR' ? '/login/doctor'
+    : user?.role === 'HOSPITAL_ADMIN' ? '/login/hospital-admin'
+      : user?.role === 'SUPER_ADMIN' ? '/login' : '/login/staff';
+
+  return <AbdmAvailabilityProvider>
+    {sessionIssue && <main className="mx-auto max-w-xl px-4 pt-16">
+      <section role="alert" className="clinical-surface space-y-4 p-6">
+        <h1 className="text-xl font-semibold">Confirm your session</h1>
+        {sessionIssue.kind === 'checking' && <p>Checking which account is active in this browser.</p>}
+        {sessionIssue.kind === 'changed' && <p>
+          This browser is now signed in as <strong>{sessionIssue.role.replace(/_/g, ' ').toLowerCase()}</strong>.
+        </p>}
+        {sessionIssue.kind === 'expired' && <p>Your session expired.</p>}
+        {sessionIssue.kind === 'unavailable' && <p>The session check is temporarily unavailable.</p>}
+        <p className="text-sm text-slate-700">Keep this tab open. Sign in as {user?.full_name} to resume your workspace and keep any open draft.</p>
+        <div className="flex flex-wrap gap-2">
+          <a className="clinical-button clinical-button-primary" href={recoveryPath} target="_blank" rel="noreferrer">Sign in again</a>
+          <button className="clinical-button" type="button" onClick={() => void verifySession()}>Check session again</button>
+        </div>
+      </section>
+    </main>}
+    <div ref={workspace} hidden={Boolean(sessionIssue)}>{children}</div>
+  </AbdmAvailabilityProvider>;
 };
+
+function WorkspaceHome() {
+  const { user } = useAuth();
+  if (user?.role === 'DOCTOR') return <DoctorConsole key={user.id} />;
+  if (user?.role === 'NURSE') return <IPDCenter key={user.id} />;
+  return <WardSetupOnboarding><Dashboard /></WardSetupOnboarding>;
+}
+
+function AccessMatrixRoute() {
+  const { user } = useAuth();
+  if (user?.role !== 'SUPER_ADMIN') return <Navigate to="/" replace />;
+  return <React.Suspense fallback={<Skeleton label="Loading the permission matrix" />}><RBACMatrix /></React.Suspense>;
+}
 
 const AbhaRoute = () => useAbdmEnabled() ? <AbhaPortal /> : (
   <section className="rounded-lg border border-slate-200 bg-white p-5">
@@ -67,20 +108,20 @@ export const App: React.FC = () => {
               </ProtectedRoute>
             }
           >
-            <Route index element={<WardSetupOnboarding><Dashboard /></WardSetupOnboarding>} />
+            <Route index element={<WorkspaceHome />} />
             <Route path="abha" element={<AbhaRoute />} />
-            <Route path="patients" element={<React.Suspense fallback={<Skeleton label="Loading patient registry" />}><Patients /></React.Suspense>} />
+            <Route path="patients/:patientId?" element={<React.Suspense fallback={<Skeleton label="Loading patient registry" />}><Patients /></React.Suspense>} />
             <Route path="staff" element={<StaffDirectory />} />
             <Route path="queue" element={<Queue />} />
             <Route path="appointments" element={<React.Suspense fallback={<Skeleton label="Loading appointment workspace" />}><Appointments /></React.Suspense>} />
-            <Route path="emr" element={<DoctorEMR />} />
+            <Route path="emr" element={<React.Suspense fallback={<Skeleton label="Loading consultation" />}><DoctorEMR /></React.Suspense>} />
             <Route path="ipd" element={<IPDCenter />} />
             <Route path="wards" element={<WardOccupancy />} />
             <Route path="wards/setup" element={<WardSetup />} />
-            <Route path="rbac" element={<RBACMatrix />} />
+            <Route path="rbac" element={<AccessMatrixRoute />} />
             <Route path="patient-portal" element={<ModulePortal title="Patient Portal" description="Patient appointments, records, consent and care updates." />} />
             <Route path="admin" element={<ModulePortal title="Administration" description="Hospital configuration, staff access and registry management." />} />
-            <Route path="billing" element={<Billing />} />
+            <Route path="billing" element={<React.Suspense fallback={<Skeleton label="Loading billing" />}><Billing /></React.Suspense>} />
             <Route path="pharmacy" element={<React.Suspense fallback={<Skeleton label="Loading pharmacy" />}><Pharmacy /></React.Suspense>} />
             <Route path="laboratory" element={<ModulePortal title="Laboratory" description="Laboratory orders, results and verification." endpoint="/lab/tests" />} />
             <Route path="radiology" element={<ModulePortal title="Radiology" description="Imaging orders, reports and review." endpoint="/radiology/orders" />} />

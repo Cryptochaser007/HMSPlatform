@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from typing import Any, Literal
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import Request as FastAPIRequest
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.abdm import m1_identity as identity
 from app.abdm.abha_service import abha_service
 from app.abdm.client import ABDMError
-from app.abdm.config import get_abdm_settings
+from app.abdm.config import ABDMMode, get_abdm_settings
 from app.abdm.hiu_service import ConsentRequest, hiu_service
-from app.abdm.hpr_service import hpr_service
+from app.abdm.m4_evidence import sync_doctor
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.dependencies import RateLimiter
@@ -29,7 +32,12 @@ router = APIRouter(prefix="/abdm", tags=["ABDM v3 Integration (M1 / M2 / M3)"],
 _RE_DANGEROUS = re.compile(r"[<>\"';`]")
 
 
-class AadhaarOTPRequest(BaseModel):
+class IdentityRequest(BaseModel):
+    patient_id: UUID | None = None
+    consent_given: Literal[True]
+
+
+class AadhaarOTPRequest(IdentityRequest):
     aadhaar_number: str = Field(..., min_length=12, max_length=16)
 
     @field_validator("aadhaar_number")
@@ -54,7 +62,7 @@ class VerifyOTPRequest(BaseModel):
         return v
 
 
-class MobileOTPRequest(BaseModel):
+class MobileOTPRequest(IdentityRequest):
     mobile_number: str = Field(..., min_length=10, max_length=15)
 
     @field_validator("mobile_number")
@@ -78,13 +86,15 @@ class AbhaSearchRequest(BaseModel):
 
 
 class LinkPatientAbhaRequest(BaseModel):
-    patient_id: str = Field(..., min_length=8, max_length=64)
+    model_config = {"extra": "forbid"}
+    patient_id: UUID
     abha_number: str = Field(..., min_length=14, max_length=20)
     abha_address: str = Field(..., min_length=4, max_length=255)
-    kyc_status: str = Field(default="VERIFIED", max_length=30)
+    verification_id: str = Field(min_length=32, max_length=64)
 
 
 class HIUFetchRequest(BaseModel):
+    encounter_id: UUID
     consent_artefact_id: str = Field(..., min_length=4, max_length=120)
 
 
@@ -111,77 +121,99 @@ async def get_abdm_status() -> dict[str, Any]:
 
 @router.post(
     "/abha/aadhaar/otp",
-    dependencies=[Depends(RateLimiter(times=5, seconds=60))],
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=5, seconds=60))],
 )
 async def generate_aadhaar_otp(
     data: AadhaarOTPRequest,
+    current_user: dict = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Request OTP from UIDAI via ABDM v3 for Aadhaar-based ABHA creation."""
+    actor = current_user["user_id"]
     try:
-        return await abha_service.generate_aadhaar_otp(data.aadhaar_number)
+        return await identity.start(
+            abha_service.mode, current_user, "enrol", data.patient_id,
+            lambda: abha_service.generate_aadhaar_otp(data.aadhaar_number, user_id=actor),
+        )
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 400, detail=exc.message)
 
 
 @router.post(
     "/abha/aadhaar/verify",
-    dependencies=[Depends(RateLimiter(times=10, seconds=60))],
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=10, seconds=60))],
 )
 async def verify_aadhaar_otp(
     data: VerifyOTPRequest,
+    current_user: dict = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Verify Aadhaar OTP to create / fetch ABHA v3 e-KYC profile."""
+    actor = current_user["user_id"]
     try:
-        return await abha_service.verify_aadhaar_otp(data.txn_id, data.otp, mobile=data.mobile)
+        return await identity.finish(
+            abha_service.mode, current_user, "enrol", data.txn_id,
+            lambda: abha_service.verify_aadhaar_otp(data.txn_id, data.otp, mobile=data.mobile, user_id=actor),
+        )
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 400, detail=exc.message)
 
 
 @router.post(
     "/abha/mobile/otp",
-    dependencies=[Depends(RateLimiter(times=5, seconds=60))],
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=5, seconds=60))],
 )
 async def generate_mobile_otp(
     data: MobileOTPRequest,
+    current_user: dict = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Request OTP for ABDM v3 mobile-based ABHA login / registration."""
+    actor = current_user["user_id"]
     try:
-        return await abha_service.generate_mobile_otp(data.mobile_number)
+        return await identity.start(
+            abha_service.mode, current_user, "mobile", data.patient_id,
+            lambda: abha_service.generate_mobile_otp(data.mobile_number, user_id=actor),
+        )
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 400, detail=exc.message)
 
 
 @router.post(
     "/abha/mobile/verify",
-    dependencies=[Depends(RateLimiter(times=10, seconds=60))],
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=10, seconds=60))],
 )
 async def verify_mobile_otp(
     data: VerifyOTPRequest,
+    current_user: dict = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Verify ABDM v3 mobile OTP."""
+    actor = current_user["user_id"]
     try:
-        return await abha_service.verify_mobile_otp(data.txn_id, data.otp)
+        return await identity.finish(
+            abha_service.mode, current_user, "mobile", data.txn_id,
+            lambda: abha_service.verify_mobile_otp(data.txn_id, data.otp, user_id=actor),
+        )
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 400, detail=exc.message)
 
 
 @router.post(
     "/abha/address/search",
-    dependencies=[Depends(RateLimiter(times=20, seconds=60))],
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=20, seconds=60))],
 )
 async def search_abha_address(
     data: AbhaSearchRequest,
 ) -> dict[str, Any]:
     """Search / verify ABHA Address (@abdm / @sbx) or 14-digit ABHA Number via ABDM v3."""
     try:
-        return await abha_service.search_by_health_id(data.abha_id)
+        result = await abha_service.search_by_health_id(data.abha_id)
+        return {"status": "ACTIVE" if result.get("status") == "ACTIVE" else "UNKNOWN",
+                "kycVerified": False, "abdm_mode": abha_service.mode.value}
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 400, detail=exc.message)
 
 
 @router.get(
     "/abha/{abha_id}/profile",
-    dependencies=[Depends(RateLimiter(times=20, seconds=60))],
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=20, seconds=60))],
 )
 async def get_abha_profile(
     abha_id: str,
@@ -202,16 +234,17 @@ async def get_abha_profile(
 )
 async def link_verified_abha_to_patient(
     data: LinkPatientAbhaRequest,
+    user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Persist verified 14-digit ABHA Number, ABHA Address, KYC status & timestamp on Patient."""
     try:
         return await abha_service.link_verified_abha_to_patient(
             db,
-            patient_id=data.patient_id,
+            patient_id=str(data.patient_id),
             abha_number=data.abha_number,
             abha_address=data.abha_address,
-            kyc_status=data.kyc_status,
+            verification_id=data.verification_id, user=user,
         )
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 400, detail=exc.message)
@@ -236,62 +269,53 @@ async def request_patient_consent_hiu(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Initiate ABDM Consent Manager request to fetch longitudinal health records."""
-    db_user = current_user.get("db_user")
     try:
-        return await hiu_service.create_consent_request(
-            db,
-            data,
-            requester_name=getattr(db_user, "full_name", "Consulting Physician"),
-            requester_reg=getattr(db_user, "registration_number", None) or "NMC-2018-94021",
-            user_id=current_user["user_id"],
-        )
+        return await hiu_service.create_consent_request(db, data, UUID(str(current_user["user_id"])))
     except ABDMError as exc:
-        raise HTTPException(status_code=exc.http_status or 400, detail=exc.message)
+        raise HTTPException(exc.http_status or 400, exc.message) from exc
 
 
-@router.get(
-    "/hiu/consents",
-    dependencies=[Depends(require_permissions(Permission.ABDM_FETCH.value))],
-)
-async def list_hiu_consents(
-    patient_abha: str | None = Query(None),
-    db: AsyncSession = Depends(get_db),
+@router.get("/hiu/consents", dependencies=[Depends(require_permissions(Permission.ABDM_FETCH.value))])
+@router.get("/hiu/records", dependencies=[Depends(require_permissions(Permission.ABDM_FETCH.value))])
+async def hiu_viewer(
+    request: FastAPIRequest, response: Response, encounter_id: UUID,
+    current_user: dict[str, Any] = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """List HIU consent artefacts and statuses for clinical review."""
-    items = await hiu_service.list_consents(db, patient_abha=patient_abha)
-    return {"items": items, "total": len(items)}
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        items = await hiu_service.viewer(db, encounter_id, UUID(str(current_user["user_id"])),
+                                         records=request.url.path.endswith("/records"))
+        return {"items": items, "total": len(items)}
+    except ABDMError as exc:
+        raise HTTPException(exc.http_status or 400, exc.message) from exc
 
 
-@router.post(
-    "/hiu/health-info/fetch",
-    dependencies=[Depends(require_permissions(Permission.ABDM_FETCH.value))],
-)
+@router.post("/hiu/consents/{request_id}/status", dependencies=[Depends(require_permissions(Permission.ABDM_FETCH.value))])
+async def hiu_refresh_status(
+    request_id: UUID, current_user: dict[str, Any] = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    try:
+        await hiu_service.refresh_status(db, request_id, UUID(str(current_user["user_id"])))
+        return {"status": "REQUESTED"}
+    except ABDMError as exc:
+        raise HTTPException(exc.http_status or 400, exc.message) from exc
+
+
+@router.post("/hiu/health-info/fetch", dependencies=[Depends(require_permissions(Permission.ABDM_FETCH.value))])
 async def fetch_hiu_health_info(
-    data: HIUFetchRequest,
-    current_user: dict[str, Any] = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    data: HIUFetchRequest, current_user: dict[str, Any] = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Request health info using Fidelius Curve25519 keypair and decrypt incoming FHIR R4 bundles."""
     try:
         return await hiu_service.fetch_health_info(
-            db, data.consent_artefact_id, user_id=current_user["user_id"]
+            db, data.consent_artefact_id, data.encounter_id, UUID(str(current_user["user_id"]))
         )
     except ABDMError as exc:
-        raise HTTPException(status_code=exc.http_status or 400, detail=exc.message)
+        raise HTTPException(exc.http_status or 400, exc.message) from exc
 
 
-@router.get(
-    "/hiu/records/{patient_abha}",
-    dependencies=[Depends(require_permissions(Permission.ABDM_FETCH.value))],
-)
-async def get_hiu_longitudinal_records(
-    patient_abha: str,
-) -> dict[str, Any]:
-    """Return decrypted FHIR R4 Longitudinal Health Record timeline for the Doctor EMR."""
-    if _RE_DANGEROUS.search(patient_abha):
-        raise HTTPException(status_code=422, detail="Invalid ABHA address")
-    items = hiu_service.get_longitudinal_records(patient_abha)
-    return {"patient_abha": patient_abha, "items": items, "total": len(items)}
+@router.get("/hiu/records/{patient_abha}", dependencies=[Depends(require_permissions(Permission.ABDM_FETCH.value))])
+async def legacy_hiu_address_lookup() -> None:
+    raise HTTPException(410, "Open the active encounter to view authorized records")
 
 
 # =============================================================================
@@ -346,12 +370,12 @@ async def list_abdm_transaction_logs(
     dependencies=[Depends(require_permissions(Permission.USER_MANAGE.value))],
 )
 async def verify_doctor_hpr(
-    registration_number: str = Query(...),
-    council: str = Query("National Medical Commission"),
+    registration_number: str = Query(..., min_length=1, max_length=100),
+    council: str = Query(..., min_length=1, max_length=100),
+    actor: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Verify doctor credentials against National Healthcare Professional Registry."""
-    profile = await hpr_service.verify_doctor(registration_number, council)
-    return profile.model_dump()
+    return await sync_doctor(db, registration_number, council, actor["user_id"], save=False)
 
 
 # ─── M1: Resend OTP (CRT_ABHA_106 / VRFY_ABHA_305 / VRFY_ABHA_405) ───────────
@@ -365,17 +389,20 @@ class ResendOTPRequest(BaseModel):
 @router.post(
     "/abha/resend-otp",
     summary="CRT_ABHA_106 / VRFY_ABHA_305 / VRFY_ABHA_405 — Resend OTP",
-    dependencies=[Depends(RateLimiter(times=3, seconds=180))],
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=3, seconds=180))],
 )
 async def resend_abha_otp(
     body: ResendOTPRequest,
     current_user: dict = Depends(get_current_user),
 ):
     try:
+        if abha_service.mode != ABDMMode.MOCK and body.otp_system != "aadhaar":
+            raise HTTPException(409, "Restart the mobile login to request a new OTP")
+        await identity.require_resend(abha_service.mode, current_user, body.txn_id)
         result = await abha_service.resend_otp(
             txn_id=body.txn_id,
             otp_system=body.otp_system,
-            user_id=str(current_user.get("id")),
+            user_id=str(current_user["user_id"]),
         )
         return result
     except ABDMError as exc:
@@ -416,7 +443,7 @@ class DemographicEnrolRequest(BaseModel):
 @router.post(
     "/abha/enrol/demographic",
     summary="CRT_ABHA_301–309 — Create ABHA via Aadhaar Demographic Authentication",
-    dependencies=[Depends(RateLimiter(times=5, seconds=300))],
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=5, seconds=300))],
 )
 async def enrol_abha_by_demographic(
     body: DemographicEnrolRequest,
@@ -424,6 +451,8 @@ async def enrol_abha_by_demographic(
 ):
     """Create ABHA via demographic data (name, DOB, gender matched against Aadhaar)."""
     try:
+        if abha_service.mode != ABDMMode.MOCK:
+            raise HTTPException(403, "Demographic enrolment is unavailable for this provider")
         result = await abha_service.enrol_by_demographic(
             aadhaar_number=body.aadhaar_number,
             name=body.name,
@@ -434,9 +463,9 @@ async def enrol_abha_by_demographic(
             district_code=body.district_code,
             address=body.address,
             pincode=body.pincode,
-            user_id=str(current_user.get("id")),
+            user_id=str(current_user["user_id"]),
         )
-        return result
+        return {**result, "kycVerified": False, "kycStatus": "UNVERIFIED", "abdm_mode": "MOCK"}
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 502, detail=exc.message) from exc
 
@@ -444,7 +473,7 @@ async def enrol_abha_by_demographic(
 # ─── M1: Communication Mobile Login (VRFY_ABHA_301–305) ──────────────────────
 
 
-class CommunicationMobileLoginRequest(BaseModel):
+class CommunicationMobileLoginRequest(IdentityRequest):
     mobile: str = Field(..., min_length=10, max_length=15)
 
     @field_validator("mobile")
@@ -459,19 +488,19 @@ class CommunicationMobileLoginRequest(BaseModel):
 @router.post(
     "/abha/login/mobile",
     summary="VRFY_ABHA_301 — Fetch ABHA using Communication Mobile OTP",
-    dependencies=[Depends(RateLimiter(times=5, seconds=300))],
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=5, seconds=300))],
 )
 async def login_abha_by_mobile(
     body: CommunicationMobileLoginRequest,
     current_user: dict = Depends(get_current_user),
 ):
     """VRFY_ABHA_301: Request OTP for ABHA retrieval using communication mobile number."""
+    actor = current_user["user_id"]
     try:
-        result = await abha_service.login_by_communication_mobile(
-            mobile=body.mobile,
-            user_id=str(current_user.get("id")),
+        return await identity.start(
+            abha_service.mode, current_user, "recovery", body.patient_id,
+            lambda: abha_service.login_by_communication_mobile(body.mobile, user_id=actor),
         )
-        return result
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 502, detail=exc.message) from exc
 
@@ -479,20 +508,19 @@ async def login_abha_by_mobile(
 @router.post(
     "/abha/login/mobile/verify",
     summary="VRFY_ABHA_302–304 — Verify Mobile OTP and retrieve ABHA list",
-    dependencies=[Depends(RateLimiter(times=5, seconds=300))],
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=5, seconds=300))],
 )
 async def verify_abha_mobile_login(
     body: VerifyOTPRequest,
     current_user: dict = Depends(get_current_user),
 ):
     """VRFY_ABHA_302–304: Verify OTP and get list of ABHA Numbers linked to mobile."""
+    actor = current_user["user_id"]
     try:
-        result = await abha_service.verify_communication_mobile_otp(
-            txn_id=body.txn_id,
-            otp=body.otp,
-            user_id=str(current_user.get("id")),
+        return await identity.finish(
+            abha_service.mode, current_user, "recovery", body.txn_id,
+            lambda: abha_service.verify_communication_mobile_otp(body.txn_id, body.otp, user_id=actor),
         )
-        return result
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 502, detail=exc.message) from exc
 
@@ -503,19 +531,19 @@ async def verify_abha_mobile_login(
 @router.post(
     "/abha/login/aadhaar",
     summary="VRFY_ABHA_101/401 — Initiate ABHA Verification via Aadhaar OTP",
-    dependencies=[Depends(RateLimiter(times=5, seconds=300))],
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=5, seconds=300))],
 )
 async def login_abha_by_aadhaar(
     body: AadhaarOTPRequest,
     current_user: dict = Depends(get_current_user),
 ):
     """VRFY_ABHA_101/401: Request Aadhaar OTP for ABHA number verification/retrieval."""
+    actor = current_user["user_id"]
     try:
-        result = await abha_service.login_by_aadhaar_otp(
-            aadhaar_number=body.aadhaar_number,
-            user_id=str(current_user.get("id")),
+        return await identity.start(
+            abha_service.mode, current_user, "aadhaar", body.patient_id,
+            lambda: abha_service.login_by_aadhaar_otp(body.aadhaar_number, user_id=actor),
         )
-        return result
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 502, detail=exc.message) from exc
 
@@ -523,20 +551,20 @@ async def login_abha_by_aadhaar(
 @router.post(
     "/abha/login/aadhaar/verify",
     summary="VRFY_ABHA_101/401 — Verify Aadhaar OTP for ABHA login",
-    dependencies=[Depends(RateLimiter(times=5, seconds=300))],
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=5, seconds=300))],
 )
 async def verify_abha_aadhaar_login(
     body: VerifyOTPRequest,
     current_user: dict = Depends(get_current_user),
 ):
     """VRFY_ABHA_101/401: Verify Aadhaar OTP and retrieve ABHA profile."""
+    actor = current_user["user_id"]
     try:
-        result = await abha_service.verify_aadhaar_login_otp(
-            txn_id=body.txn_id,
-            otp=body.otp,
-            user_id=str(current_user.get("id")),
+        return await identity.finish(
+            abha_service.mode, current_user, "aadhaar", body.txn_id,
+            lambda: abha_service.verify_aadhaar_login_otp(body.txn_id, body.otp, user_id=actor),
+            fetch_profile=abha_service.authenticated_profile,
         )
-        return result
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 502, detail=exc.message) from exc
 
@@ -553,32 +581,36 @@ class AbhaCardRequest(BaseModel):
     )
 
 
-@router.post("/abha/card", summary="CRT_ABHA_114/209/308 — Fetch ABHA Card (image + demographics)")
+@router.post("/abha/card", dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value))], summary="CRT_ABHA_114/209/308 — Fetch ABHA Card (image + demographics)")
 async def get_abha_card_data(
     body: AbhaCardRequest,
     current_user: dict = Depends(get_current_user),
 ):
     """CRT_ABHA_114: Returns ABHA card with ABHA number, name, DOB, gender, QR code."""
     try:
+        if abha_service.mode != ABDMMode.MOCK:
+            raise HTTPException(403, "Authorized user-token retrieval is required")
         result = await abha_service.get_abha_card(
             abha_token=body.abha_token,
-            user_id=str(current_user.get("id")),
+            user_id=str(current_user["user_id"]),
         )
         return result
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 502, detail=exc.message) from exc
 
 
-@router.post("/abha/qr", summary="CRT_ABHA_114 — Fetch ABHA QR Code")
+@router.post("/abha/qr", dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value))], summary="CRT_ABHA_114 — Fetch ABHA QR Code")
 async def get_abha_qr_code(
     body: AbhaCardRequest,
     current_user: dict = Depends(get_current_user),
 ):
     """CRT_ABHA_114: Returns ABHA QR code for printing on registration counter."""
     try:
+        if abha_service.mode != ABDMMode.MOCK:
+            raise HTTPException(403, "Authorized user-token retrieval is required")
         result = await abha_service.get_abha_qr(
             abha_token=body.abha_token,
-            user_id=str(current_user.get("id")),
+            user_id=str(current_user["user_id"]),
         )
         return result
     except ABDMError as exc:
@@ -590,6 +622,7 @@ async def get_abha_qr_code(
 
 @router.get(
     "/abha/suggestions",
+    dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value))],
     summary="CRT_ABHA_112 — Get ABHA Address Suggestions (3+ options)",
 )
 async def get_abha_address_suggestions(
@@ -598,22 +631,25 @@ async def get_abha_address_suggestions(
 ):
     """CRT_ABHA_112: Returns at least 3 available ABHA address suggestions for user selection."""
     try:
+        await identity.require_suggestions(abha_service.mode, current_user, txn_id)
         result = await abha_service.get_abha_address_suggestions(
             txn_id=txn_id,
-            user_id=str(current_user.get("id")),
+            user_id=str(current_user["user_id"]),
         )
         return result
     except ABDMError as exc:
         raise HTTPException(status_code=exc.http_status or 502, detail=exc.message) from exc
 
 
-@router.post("/abha/address/enrol", dependencies=[Depends(RateLimiter(times=5, seconds=300))])
+@router.post("/abha/address/enrol", dependencies=[Depends(require_permissions(Permission.ABDM_LINK.value)), Depends(RateLimiter(times=5, seconds=300))])
 async def enrol_abha_address(
     data: AbhaAddressEnrollRequest,
     current_user: dict = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Select and enrol an ABHA address suggested for the active transaction."""
     try:
+        if abha_service.mode != ABDMMode.MOCK:
+            raise HTTPException(403, "Address activation awaits issuer confirmation")
         return await abha_service.enrol_abha_address(
             data.txn_id, data.abha_address, user_id=str(current_user["user_id"])
         )

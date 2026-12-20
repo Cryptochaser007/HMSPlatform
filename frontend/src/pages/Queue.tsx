@@ -19,6 +19,23 @@ const istDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', yea
 const istTime = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit' });
 const slotLabel = (value: string | null) => value ? istTime.format(new Date(value)) : '—';
 
+function QueueAssignment({ encounter, appointment }: { encounter: Encounter; appointment?: Appointment }) {
+  const name = encounter.doctor_name?.trim();
+  return (
+    <td role="cell" data-label="Assigned doctor / Department" className="py-3 px-4 [overflow-wrap:anywhere]">
+      <div className={name ? 'font-semibold text-slate-900' : 'text-sm text-slate-500'}>
+        {name || 'Doctor name unavailable'}
+      </div>
+      <div className="mt-1 text-xs font-medium text-sky-800">{encounter.department}</div>
+      {appointment && <div className="mt-1 text-xs tabular-nums text-slate-600">
+        {slotLabel(appointment.slot_start)}–{slotLabel(appointment.slot_end)}
+        {' · ' + appointment.visit_type.replace(/_/g, ' ').toLowerCase()}
+        {' · ' + (appointment.payment_status ?? 'unbilled').toLowerCase()}
+      </div>}
+    </td>
+  );
+}
+
 export const Queue: React.FC = () => {
   const focus = useFocusGroup();
   const [loadError, setLoadError] = useState('');
@@ -253,7 +270,7 @@ export const Queue: React.FC = () => {
                 <tr role="row" className="bg-slate-50 text-[11px] font-semibold text-slate-500 uppercase tracking-wider border-b border-slate-200">
                   <th scope="col" className="py-3 px-4">Token #</th>
                   <th scope="col" className="py-3 px-4">Patient (UHID)</th>
-                  <th scope="col" className="py-3 px-4">Department</th>
+                  <th scope="col" className="py-3 px-4">Assigned doctor / Department</th>
                   <th scope="col" className="py-3 px-4">Chief Complaint</th>
                   <th scope="col" className="py-3 px-4">Priority</th>
                   <th scope="col" className="py-3 px-4">Status</th>
@@ -278,25 +295,21 @@ export const Queue: React.FC = () => {
                         {appointmentByEncounter.get(enc.id)?.uhid ?? (enc.patient?.registration_number || enc.patient_id.slice(0, 8))}
                       </div>
                     </td>
-                    <td role="cell" data-label="Department" className="py-3 px-4 text-xs font-medium text-slate-700">
-                      {enc.department}
-                      {appointmentByEncounter.get(enc.id) && <div className="mt-1 text-slate-600">
-                        {slotLabel(appointmentByEncounter.get(enc.id)!.slot_start)}–{slotLabel(appointmentByEncounter.get(enc.id)!.slot_end)}
-                        {' · ' + appointmentByEncounter.get(enc.id)!.doctor_name}
-                        {' · ' + appointmentByEncounter.get(enc.id)!.visit_type.replace(/_/g, ' ').toLowerCase()}
-                        {' · ' + (appointmentByEncounter.get(enc.id)!.payment_status ?? 'unbilled').toLowerCase()}
-                      </div>}
-                    </td>
+                    <QueueAssignment encounter={enc} appointment={appointmentByEncounter.get(enc.id)} />
                     <td role="cell" data-label="Chief complaint" className="py-3 px-4 text-xs text-slate-600 sm:max-w-xs sm:truncate">
                       {enc.chief_complaint || 'General Checkup'}
                     </td>
                     <td role="cell" data-label="Priority" className="py-3 px-4">{getPriorityBadge(enc.priority)}</td>
-                    <td role="cell" data-label="Status" className="py-3 px-4"><ClinicalStatus value={enc.status} label={enc.status==='IN_PROGRESS' ? 'In consultation' : enc.status==='CHECKED_IN' ? 'Waiting' : undefined} /></td>
+                    <td role="cell" data-label="Status" className="space-y-1 py-3 px-4">
+                      <ClinicalStatus value={enc.status} label={enc.status==='IN_PROGRESS' ? 'In consultation' : enc.status==='CHECKED_IN' ? 'Waiting' : undefined} />
+                      {enc.opd_wait_minutes != null && <p className="text-xs tabular-nums text-slate-600">{enc.opd_wait_minutes} min wait</p>}
+                      {enc.opd_tat_breached && <StatusPill tone="warning">OPD wait target exceeded</StatusPill>}
+                    </td>
                     <td role="cell" data-label="Actions" className="space-x-2 py-3 px-4 text-right">
                       {canAdmit && ['CHECKED_IN','IN_PROGRESS'].includes(enc.status) &&
                         ['OPD','EMERGENCY'].includes(enc.encounter_type) &&
                         <Link className="text-xs font-semibold text-brand-700" to={'/ipd?encounter='+enc.id}>Admit to IPD</Link>}
-                      {enc.status !== 'COMPLETED' ? (
+                      {enc.status !== 'COMPLETED' ? user?.role === 'NURSE' ? null : (
                         <button
                           onClick={() => navigate(`/emr?encounter_id=${enc.id}`)}
                           className="px-3 py-1.5 bg-brand-50 hover:bg-brand-100 text-brand-700 font-semibold rounded-lg text-xs transition-colors inline-flex items-center gap-1.5"

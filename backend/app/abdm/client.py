@@ -1,7 +1,7 @@
 """
 ABDMClient – Strategy/Adapter HTTP Client for ABDM v3 & v0.5 Gateway.
 
-Strictly controlled by ``ABDM_ENV`` (MOCK | SANDBOX | PRODUCTION):
+Selected by the hospital's ABDM mode, with ``ABDM_ENV`` providing the deployment's live configuration:
 - ``MOCK``       -> ``MockABDMAdapter`` (zero outbound calls, deterministic responses)
 - ``SANDBOX``    -> ``LiveABDMAdapter`` (official NHA Sandbox endpoints + OAuth2)
 - ``PRODUCTION`` -> ``LiveABDMAdapter`` (official NHA Production endpoints + OAuth2)
@@ -25,7 +25,9 @@ from datetime import UTC, datetime
 from typing import Any, Self
 
 import httpx
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.abdm import callback_trust
 from app.abdm.config import ABDMMode, ABDMSettings, get_abdm_settings
 from app.core.wasa_security import compute_payload_sha256, mask_pii_dict
 
@@ -400,25 +402,29 @@ class LiveABDMAdapter(BaseABDMAdapter):
         self._access_token: str | None = None
         self._token_expires_at: float = 0.0
         self._token_lock = asyncio.Lock()
+        self._refresh_after = 0.0
 
     async def close(self) -> None:
         await self._http.aclose()
 
-    async def get_gateway_jwks(self) -> dict:
+    async def get_gateway_jwks(self, *, refresh: bool = False) -> dict:
         """Load the NHA gateway JWKS, shared in Redis for its documented cache window."""
         from app.core.redis_state import get_json, put_json
-        cached = await get_json("abdm:gateway:jwks:v3")
-        if cached:
-            return cached
+        gateway = self.settings.gateway_url
+        gateway_hash = hashlib.sha256(gateway.encode()).hexdigest()
+        cache_key = f"abdm:gateway:jwks:v3:{self.settings.abdm_env.value}:{gateway_hash}"
         try:
+            cached = None if refresh else await get_json(cache_key)
+            if cached:
+                return cached
             response = await self._http.get(
-                f"{self.settings.gateway_url}{self.settings.get_endpoint('gateway_certs')}"
+                f"{gateway}{self.settings.get_endpoint('gateway_certs')}"
             )
             response.raise_for_status()
             jwks = response.json()
             if not isinstance(jwks, dict) or not isinstance(jwks.get("keys"), list):
                 raise TypeError("Gateway certificate response is not a JWKS")
-            await put_json("abdm:gateway:jwks:v3", jwks, 43200)
+            await put_json(cache_key, jwks, 43200)
             return jwks
         except Exception as exc:
             raise ABDMError("Unable to load ABDM gateway signing keys", "ABDM-JWKS", 503) from exc
@@ -426,17 +432,47 @@ class LiveABDMAdapter(BaseABDMAdapter):
     async def verify_gateway_jwt(self, token: str) -> dict:
         """Verify a callback bearer JWT against the NHA v3 gateway JWKS."""
         from jose import jwt
+        from jose.exceptions import JOSEError
         try:
             header = jwt.get_unverified_header(token)
             algorithm = header.get("alg")
-            if algorithm not in {"RS256", "ES256"}:
-                raise ValueError("Unsupported callback signing algorithm")
-            jwks = await self.get_gateway_jwks()
-            key = next((item for item in jwks["keys"] if item.get("kid") == header.get("kid")), None)
-            if key is None:
-                raise ValueError("Unknown signing key")
-            return jwt.decode(token, key, algorithms=[algorithm], options={"verify_aud": False})
-        except Exception as exc:
+            kid = header.get("kid")
+            if algorithm not in ("RS256", "ES256") or not isinstance(kid, str) or not kid:
+                raise ValueError("Invalid callback signing parameters")
+            if not kid.strip() or header.get("crit"):
+                raise ValueError("Unsupported callback token header")
+            profile = callback_trust.trusted_profile(self.settings.abdm_env)
+            if not profile or not profile.issuer or not profile.audience:
+                raise ABDMError("Gateway trust profile unavailable", "ABDM-TRUST", 503)
+
+            def matching(document: dict) -> list[dict]:
+                return [item for item in document.get("keys", [])
+                        if isinstance(item, dict) and item.get("kid") == kid]
+
+            keys = matching(await self.get_gateway_jwks())
+            # At most one forced refresh per adapter per minute on rotation.
+            if not keys and time.monotonic() >= self._refresh_after:
+                self._refresh_after = time.monotonic() + 60
+                keys = matching(await self.get_gateway_jwks(refresh=True))
+            if len(keys) != 1:
+                raise ValueError("Missing or ambiguous signing key")
+            key = keys[0]
+            if (key.get("alg", algorithm) != algorithm or key.get("use", "sig") != "sig"
+                    or key.get("kty") != ("RSA" if algorithm == "RS256" else "EC")
+                    or (algorithm == "ES256" and key.get("crv") != "P-256")
+                    or "verify" not in key.get("key_ops", ["verify"])):
+                raise ValueError("Incompatible signing key")
+            claims = jwt.decode(token, key, algorithms=[algorithm], audience=profile.audience,
+                                issuer=profile.issuer, options={"require_exp": True, "require_iss": True,
+                                                             "require_aud": True})
+            now = int(time.time())
+            for field in ("exp", "nbf", "iat"):
+                if field in claims and type(claims[field]) is not int:
+                    raise ValueError("Invalid callback time")
+            if claims["exp"] <= now or claims.get("iat", now) > now:
+                raise ValueError("Invalid callback validity window")
+            return claims
+        except (JOSEError, ValueError, TypeError, AttributeError, OverflowError, KeyError) as exc:
             raise ABDMError("Invalid ABDM gateway callback JWT", "ABDM-JWT", 401) from exc
 
     def _sign_request(self, body: str) -> str:
@@ -512,7 +548,7 @@ class LiveABDMAdapter(BaseABDMAdapter):
 
     def _resolve_url(self, endpoint: str, target: str) -> str:
         if endpoint.startswith(("http://", "https://")):
-            return endpoint
+            raise ABDMError("Absolute gateway endpoint refused", "ABDM-DESTINATION", 403)
         base = self.settings.abha_url if target == "abha" else self.settings.gateway_url
         return f"{base.rstrip('/')}/{endpoint.lstrip('/')}"
 
@@ -530,6 +566,22 @@ class LiveABDMAdapter(BaseABDMAdapter):
     ) -> tuple[int, dict]:
         req_id = request_id or str(uuid.uuid4())
         ts = utc_timestamp_iso()
+        if target == "recipient":
+            if (require_auth or sign or headers or method.upper() != "POST"
+                    or not endpoint.startswith("https://")):
+                raise ABDMError("Invalid recipient request", "ABDM-DESTINATION", 403)
+            profile = callback_trust.trusted_profile(self.settings.abdm_env)
+            recipient_headers = {}
+            if profile and profile.phr_push_url and profile.phr_push_url == endpoint:
+                recipient_headers["Authorization"] = "Bearer " + await self.get_access_token()
+            try:
+                response = await self._http.post(endpoint, json=data, headers=recipient_headers, follow_redirects=False)
+                response.raise_for_status()
+                if response.status_code != 202:
+                    raise ABDMError("Recipient did not acknowledge the page", "ABDM-DELIVERY", 502)
+                return response.status_code, {"status": "ACCEPTED"}
+            except httpx.HTTPError as exc:
+                raise ABDMError("Recipient delivery failed", "ABDM-DELIVERY", 503) from exc
         url = self._resolve_url(endpoint, target)
 
         req_headers: dict[str, str] = {
@@ -537,10 +589,14 @@ class LiveABDMAdapter(BaseABDMAdapter):
             "REQUEST-ID": req_id,
             "TIMESTAMP": ts,
         }
-        if self.settings.hip_id:
-            req_headers["X-HIP-ID"] = self.settings.hip_id
-        if self.settings.hiu_id:
-            req_headers["X-HIU-ID"] = self.settings.hiu_id
+        from app.core.tenant_context import current_hospital
+        hospital = current_hospital.get()
+        hip = hospital.get("hip_id") if hospital else self.settings.abdm_hip_id
+        hiu = hospital.get("hiu_id") if hospital else self.settings.abdm_hiu_id
+        if hip:
+            req_headers["X-HIP-ID"] = hip
+        if hiu:
+            req_headers["X-HIU-ID"] = hiu
         if self.settings.bridge_id:
             req_headers["X-BRIDGE-ID"] = self.settings.bridge_id
         if headers:
@@ -574,7 +630,7 @@ class LiveABDMAdapter(BaseABDMAdapter):
                 if sc == 401:
                     self._access_token = None
                     self._token_expires_at = 0.0
-                    if attempt < self.MAX_RETRIES:
+                    if attempt == 1 and require_auth:
                         continue
                 try:
                     err_body = exc.response.json()
@@ -616,7 +672,7 @@ class LiveABDMAdapter(BaseABDMAdapter):
 
 
 class ABDMClient:
-    """Facade selecting MOCK vs LIVE adapter from ``ABDM_ENV`` and auditing all calls."""
+    """Route requests in the tenant's mode using the available deployment configuration."""
 
     def __init__(self, settings: ABDMSettings | None = None) -> None:
         self.settings = settings or get_abdm_settings()
@@ -624,6 +680,10 @@ class ABDMClient:
             MockABDMAdapter(self.settings)
             if self.settings.abdm_env == ABDMMode.MOCK
             else LiveABDMAdapter(self.settings)
+        )
+        self._mock_adapter = (
+            self._adapter if self.settings.abdm_env == ABDMMode.MOCK
+            else MockABDMAdapter(self.settings.model_copy(update={"abdm_env": ABDMMode.MOCK}))
         )
 
     @property
@@ -633,6 +693,14 @@ class ABDMClient:
         if hospital:
             return ABDMMode(hospital["abdm_env"])
         return self.settings.abdm_env
+
+    def _request_adapter(self) -> BaseABDMAdapter:
+        mode = self.mode
+        if mode == ABDMMode.MOCK:
+            return self._mock_adapter
+        if mode != self.settings.abdm_env:
+            raise ABDMError(f"ABDM {mode.value} is unavailable in this deployment", "ABDM-CONFIG", 503)
+        return self._adapter
 
     async def close(self) -> None:
         await self._adapter.close()
@@ -644,9 +712,7 @@ class ABDMClient:
         await self.close()
 
     async def get_access_token(self) -> str:
-        if self.mode == ABDMMode.MOCK:
-            return await MockABDMAdapter(self.settings).get_access_token()
-        return await self._adapter.get_access_token()
+        return await self._request_adapter().get_access_token()
 
     async def record_transaction(
         self,
@@ -670,13 +736,13 @@ class ABDMClient:
                 request_id=request_id,
                 correlation_id=correlation_id,
                 direction=direction,
-                abdm_env=self.settings.abdm_env.value,
+                abdm_env=self.mode.value,
                 x_cm_id=self.settings.x_cm_id,
                 http_method=http_method.upper(),
-                endpoint=endpoint[:500],
+                endpoint=("external-transfer" if "://" in endpoint else endpoint.split("?")[0][:500]),
                 http_status=http_status,
                 payload_sha256=compute_payload_sha256(payload),
-                masked_summary=mask_pii_dict(payload) if isinstance(payload, dict) else {},
+                masked_summary={},  # Retain the digest only, never nested clinical or credential fields.
                 error_code=error_code,
                 user_id=user_id,
             )
@@ -691,10 +757,8 @@ class ABDMClient:
                     ), {"hid": hospital["hospital_id"]})
                 session.add(entry)
                 await session.commit()
-        except Exception as exc:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            # Never break clinical/ABDM flow if transaction log table isn't migrated yet
-            logger.debug("ABDM transaction log skipped: %s", exc)
+        except (SQLAlchemyError, OSError, ValueError, TypeError):
+            logger.warning("ABDM transaction log unavailable")
 
     async def _make_request(
         self,
@@ -715,7 +779,7 @@ class ABDMClient:
         err_code: str | None = None
 
         try:
-            adapter = MockABDMAdapter(self.settings) if self.mode == ABDMMode.MOCK else self._adapter
+            adapter = self._request_adapter()
             http_status, response = await adapter.request(
                 method=method,
                 endpoint=endpoint,

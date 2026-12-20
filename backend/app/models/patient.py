@@ -23,7 +23,7 @@ class Patient(TenantOwned, Base):
     __tablename__ = "patients"
 
     # ABDM fields
-    abha_id: Mapped[Any] = mapped_column(String(50), unique=True, nullable=True, index=True)
+    abha_id: Mapped[Any] = mapped_column(String(50), nullable=True, index=True)
     abha_address: Mapped[Any] = mapped_column(String(255), nullable=True, index=True)
     abha_kyc_status: Mapped[Any] = mapped_column(String(30), nullable=False, default="UNVERIFIED")
     abha_verified_at: Mapped[Any] = mapped_column(DateTime(timezone=True), nullable=True)

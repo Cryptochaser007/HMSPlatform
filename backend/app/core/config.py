@@ -6,10 +6,11 @@ Loads values from environment variables and .env file.
 import json
 import logging
 import os
+import re
 from functools import lru_cache
-from typing import Any
+from typing import Any, Self
 
-from pydantic import field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +22,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # ── Application ──────────────────────────────────────────────────────
@@ -28,6 +30,7 @@ class Settings(BaseSettings):
     VERSION: str = "1.0.0"
     DEBUG: bool = False
     ENVIRONMENT: str = "development"
+    OPD_WAIT_TARGET_MINUTES: int = Field(default=30, ge=1, le=1440)
 
     # ── Database ─────────────────────────────────────────────────────────
     DATABASE_URL: str = "postgresql+asyncpg://hms:hms_secret@localhost:5432/hms_db"
@@ -89,6 +92,23 @@ class Settings(BaseSettings):
 
     # ── Logging ──────────────────────────────────────────────────────────
     LOG_LEVEL: str = "INFO"
+
+    @model_validator(mode="after")
+    def require_production_signing_key(self) -> Self:
+        environments = (self.ENVIRONMENT, os.getenv("VERCEL_ENV", ""))
+        if all(value.strip().casefold() != "production" for value in environments):
+            return self
+
+        key = self.SECRET_KEY.strip()
+        normalized = re.sub(r"[^a-z0-9]", "", key.casefold())
+        placeholder = normalized.startswith((
+            "changeme", "replace", "placeholder", "example", "dummy", "insert",
+            "your", "setme", "testsecret", "testsigning", "devsecret", "development",
+            "localdev", "defaultsecret", "secretkey", "jwtsecret", "generate",
+        ))
+        if len(key.encode("utf-8")) < 32 or placeholder or re.fullmatch(r"(.{1,16})\1+", key):
+            raise ValueError("Production requires SECRET_KEY to be a unique signing key of at least 32 bytes")
+        return self
 
 
 @lru_cache

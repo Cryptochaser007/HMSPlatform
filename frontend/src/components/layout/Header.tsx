@@ -8,16 +8,18 @@ import {
   Menu,
   Command,
   Search,
+  ArrowLeftRight,
 } from 'lucide-react';
 
 export const Header: React.FC<{ onOpenMenu: () => void }> = ({ onOpenMenu }) => {
-  const { user, logout } = useAuth();
+  const { user, logout, sessionIssue } = useAuth();
   const navigate = useNavigate();
   const [paletteOpen, setPaletteOpen] = useState(false);
 
   // Global Keyboard Shortcuts Listener
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (sessionIssue) return;
       // Toggle Command Palette (Ctrl+K or Cmd+K)
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -40,13 +42,13 @@ export const Header: React.FC<{ onOpenMenu: () => void }> = ({ onOpenMenu }) => 
         } else if (k === '4' || k === 'q') {
           e.preventDefault();
           navigate('/queue');
-        } else if (k === '5' || k === 'e') {
+        } else if ((k === '5' || k === 'e') && user?.role !== 'NURSE') {
           e.preventDefault();
           navigate('/emr');
         } else if (k === '6' || k === 'w') {
           e.preventDefault();
           navigate('/wards');
-        } else if (k === '7' || k === 'r') {
+        } else if ((k === '7' || k === 'r') && user?.role === 'SUPER_ADMIN') {
           e.preventDefault();
           navigate('/rbac');
         }
@@ -55,7 +57,7 @@ export const Header: React.FC<{ onOpenMenu: () => void }> = ({ onOpenMenu }) => 
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [navigate]);
+  }, [navigate, sessionIssue, user?.role]);
 
   return (
     <>
@@ -93,15 +95,29 @@ export const Header: React.FC<{ onOpenMenu: () => void }> = ({ onOpenMenu }) => 
               <div className="hidden h-9 w-9 shrink-0 sm:flex bg-brand-50 border border-brand-200 rounded-full items-center justify-center text-brand-700">
                 <UserIcon className="w-5 h-5" />
               </div>
+              <span className="text-xs font-semibold text-sky-900 sm:hidden">{user.role === 'HOSPITAL_ADMIN' ? 'Admin' : user.role.toLowerCase().replace(/_/g,' ')}</span>
               <div className="text-right hidden sm:block">
                 <div className="max-w-36 truncate text-sm font-semibold text-slate-800">{user.full_name}</div>
                 <div className="text-xs text-slate-500 font-medium">
-                  <span className="inline-block px-1.5 py-0.2 bg-slate-100 rounded text-slate-700 font-mono text-[10px] mr-1 font-semibold">
+                  <span className={`inline-block rounded-md px-2 py-1 mr-1 font-semibold capitalize ${
+                    user.role === 'DOCTOR' ? 'bg-teal-100 text-teal-900' :
+                    user.role === 'NURSE' ? 'bg-sky-100 text-sky-900' : 'bg-indigo-100 text-indigo-900'
+                  }`}>
                     {user.role.toLowerCase().replace(/_/g, ' ')}
                   </span>
                   {user.department && `• ${user.department}`}
                 </div>
               </div>
+              {user.role === 'HOSPITAL_ADMIN' && <button
+                type="button"
+                onClick={logout}
+                title="Switch account"
+                aria-label="Switch account"
+                className="clinical-button !px-2.5"
+              >
+                <ArrowLeftRight className="h-4 w-4" aria-hidden="true" />
+                <span className="hidden xl:inline">Switch account</span>
+              </button>}
               <button
                 onClick={logout}
                 title="Logout"
@@ -116,7 +132,7 @@ export const Header: React.FC<{ onOpenMenu: () => void }> = ({ onOpenMenu }) => 
       </header>
 
       {/* Global Command Palette Overlay */}
-      <CommandPalette isOpen={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      <CommandPalette isOpen={paletteOpen && !sessionIssue} onClose={() => setPaletteOpen(false)} />
     </>
   );
 };

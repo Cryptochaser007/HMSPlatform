@@ -69,9 +69,12 @@ export function BookingPatient({ draft, setDraft, today, consent, setConsent, ab
   return <div className="space-y-4">
     {abdmEnabled && <ShareStrip apply={({ fields: shared, share_profile_id }) => {
       const values = Object.fromEntries(Object.entries(shared).filter((entry): entry is [string, string] => !!entry[1]));
-      if (values.date_of_birth) setHasDob(true);
-      setDraft({ ...draft, ...values, share_profile_id,
-        age: values.date_of_birth ? fromDob(values.date_of_birth, unit, today) : ageInput });
+      if ((consent || Object.keys(draft).some(key => draft[key] && draft[key] !== blankPatient[key]))
+          && !window.confirm('Replace this draft with the shared profile? This clears unsaved details and consent.')) return;
+      setHasDob(Boolean(values.date_of_birth));
+      setConsent(false);
+      setDraft({ ...blankPatient, ...values, share_profile_id,
+        age: values.date_of_birth ? fromDob(values.date_of_birth, 'YEARS', today) : '' });
       setNotice('Shared details loaded. Confirm them with the patient.');
     }} />}
     {notice && <p className="text-sm font-medium text-sky-800" role="status">{notice}</p>}

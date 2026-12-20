@@ -43,7 +43,7 @@ def override_auth():
         "username": "tester",
         "role": "SUPER_ADMIN",
         "roles": ["SUPER_ADMIN"],
-        "permissions": ["PATIENT_CREATE", "PATIENT_READ", "PATIENT_UPDATE", "EMR_CREATE", "EMR_READ"],
+        "permissions": ["ABDM_LINK", "PATIENT_CREATE", "PATIENT_READ", "PATIENT_UPDATE", "EMR_CREATE", "EMR_READ"],
     }
     yield
     app.dependency_overrides.pop(get_current_user, None)
@@ -56,7 +56,7 @@ def override_auth():
 
 def test_crt_abha_101_aadhaar_otp_request():
     """CRT_ABHA_101: System must provide an option to create ABHA through Aadhaar OTP."""
-    res = client.post("/api/v1/abdm/abha/aadhaar/otp", json={"aadhaar_number": "999988887777"})
+    res = client.post("/api/v1/abdm/abha/aadhaar/otp", json={"consent_given": True, "aadhaar_number": "999988887777"})
     assert res.status_code == 200
     data = res.json()
     assert "txnId" in data or "txn_id" in data
@@ -65,7 +65,7 @@ def test_crt_abha_101_aadhaar_otp_request():
 
 def test_crt_abha_104_aadhaar_validation_error():
     """CRT_ABHA_104: Display error message when invalid Aadhaar Number is provided."""
-    res = client.post("/api/v1/abdm/abha/aadhaar/otp", json={"aadhaar_number": "12345"})  # Invalid length
+    res = client.post("/api/v1/abdm/abha/aadhaar/otp", json={"consent_given": True, "aadhaar_number": "12345"})  # Invalid length
     assert res.status_code == 422
 
 
@@ -94,12 +94,13 @@ def test_crt_abha_107_otp_based_authentication():
     assert res.status_code == 200
     data = res.json()
     assert "ABHANumber" in data or "healthIdNumber" in data
-    assert "kycVerified" in data or "kycStatus" in data
+    assert data["kycVerified"] is False and data["kycStatus"] == "UNVERIFIED"
+    assert "verification_id" not in data and "token" not in data
 
 
 def test_crt_abha_109_communication_mobile_verification():
     """CRT_ABHA_109: System must send and verify OTP on communication mobile."""
-    res = client.post("/api/v1/abdm/abha/mobile/otp", json={"mobile_number": "9876543210"})
+    res = client.post("/api/v1/abdm/abha/mobile/otp", json={"consent_given": True, "mobile_number": "9876543210"})
     assert res.status_code == 200
     data = res.json()
     assert "txnId" in data
@@ -201,7 +202,7 @@ def test_crt_abha_302_consent_collection_mandatory():
 
 def test_vrfy_abha_101_aadhaar_otp_verification():
     """VRFY_ABHA_101 / 401: ABHA Number verification using Aadhaar OTP."""
-    req_res = client.post("/api/v1/abdm/abha/login/aadhaar", json={"aadhaar_number": "999988887777"})
+    req_res = client.post("/api/v1/abdm/abha/login/aadhaar", json={"consent_given": True, "aadhaar_number": "999988887777"})
     assert req_res.status_code == 200
     txn_id = req_res.json()["txnId"]
 
@@ -227,7 +228,7 @@ def test_vrfy_abha_102_address_search():
 
 def test_vrfy_abha_301_305_communication_mobile_login():
     """VRFY_ABHA_301-305: Fetch ABHA details using communication mobile authentication."""
-    req_res = client.post("/api/v1/abdm/abha/login/mobile", json={"mobile": "9876543210"})
+    req_res = client.post("/api/v1/abdm/abha/login/mobile", json={"consent_given": True, "mobile": "9876543210"})
     assert req_res.status_code == 200
     txn_id = req_res.json()["txnId"]
 

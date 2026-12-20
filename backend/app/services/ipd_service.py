@@ -50,12 +50,16 @@ async def bed_map(db: AsyncSession, hid: str) -> list[dict]:
         db,
         """
         SELECT b.id,b.bed_number,b.bed_type,b.daily_charge,w.id AS ward_id,w.name AS ward,
-          w.ward_type,w.floor,a.id AS admission_id,
+          w.ward_type,w.floor,a.id AS admission_id,a.admission_date,t.nursing_daily,
+          s.started_at,s.bed_daily AS stay_bed,s.nursing_daily AS stay_nursing,
           CASE WHEN a.id IS NOT NULL THEN 'OCCUPIED'
             ELSE COALESCE(h.state,b.status::text) END AS status
         FROM public.beds b JOIN public.wards w ON (w.hospital_id,w.id)=(b.hospital_id,b.ward_id)
         LEFT JOIN public.admissions a ON a.hospital_id=b.hospital_id AND a.bed_id=b.id
            AND a.status='ADMITTED' AND NOT a.is_deleted
+        LEFT JOIN public.ipd_bed_tariffs t ON (t.hospital_id,t.bed_id)=(b.hospital_id,b.id)
+        LEFT JOIN public.ipd_bed_stays s ON (s.hospital_id,s.admission_id,s.bed_id)=(a.hospital_id,a.id,b.id)
+          AND s.ended_at IS NULL
         LEFT JOIN public.ipd_housekeeping_tasks h ON h.bed_id=b.id AND h.state<>'COMPLETE'
         WHERE b.hospital_id=:hid AND w.is_active AND NOT w.is_deleted AND NOT b.is_deleted
         ORDER BY w.floor,w.name,b.bed_number,b.id

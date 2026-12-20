@@ -3,6 +3,7 @@ import { Camera, ChevronRight, ScanLine } from 'lucide-react';
 import { isAxiosError } from 'axios';
 import { patientError, registrationApi, type RegisteredPatient, type RegistrationShare, type RegistrationValues } from '../../api';
 import { PatientPhoto } from './PatientPhoto';
+import { useAuth } from '../../context/AuthContext';
 import { StatusPill } from '../ui/ClinicalUI';
 
 type Draft = Record<string, string>;
@@ -88,10 +89,12 @@ function serverErrors(error: unknown) {
   return result;
 }
 
-export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDone, onWorking }: {
+export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDone, onWorking, onCancel }: {
   patient?: RegisteredPatient; abdmEnabled:boolean; canIssueToken:boolean;
+  onCancel?: () => void;
   onDone:(patient:RegisteredPatient, createOpd:boolean)=>void; onWorking:(busy:boolean)=>void;
 }) {
+  const auth=useAuth();
   const dateFields=Object.fromEntries(dobFormat.formatToParts(new Date()).map(part=>[part.type,part.value]));
   const today=[dateFields.year,dateFields.month,dateFields.day].join('-');
   const [draft,setDraft]=useState(()=>initial(patient,today));
@@ -130,9 +133,9 @@ export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDon
       notifications_enabled:notify,notification_channels:notify?chosen:[]});
     if(draft.age) data.age=Number(draft.age);
     if(!patient) data.privacy_consent=consent;
-    if(abdmEnabled){
+    if(abdmEnabled&&shareId&&!patient){
       for(const [key] of abha)data[key]=trim(key);
-      if(shareId&&!patient)data.share_profile_id=shareId;
+      data.share_profile_id=shareId;
     }
     for(const [group,spec] of Object.entries(groups)){
       const nested=Object.fromEntries(spec.map(([key])=>[key,trim(group==='permanent_address'&&sameAddress?key:group+'.'+key)]));
@@ -169,8 +172,13 @@ export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDon
     }
     setBusy(true);onWorking(true);setNotice('');
     try{
+      if(patient && !await auth.verifySession())return;
       const record=saved??{patient:await registrationApi.save(collect(),patient?.id),
         opd:(event.nativeEvent as SubmitEvent).submitter?.getAttribute('value')==='opd'};
+      if(patient && record.patient.id!==patient.id){
+        setNotice('The saved patient could not be verified. Reopen the record before continuing.');
+        return;
+      }
       setSaved(record);
       if(photo){
         try{await registrationApi.uploadPhoto(record.patient.id,photo);}
@@ -215,6 +223,7 @@ export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDon
         </button>)}
       </div>
       <div className="flex flex-wrap gap-2">
+        {patient&&onCancel&&!saved&&<button type="button" className="clinical-button" disabled={busy} onClick={onCancel}>Cancel</button>}
         {canIssueToken&&!patient&&!saved&&<button type="submit" value="opd" className="clinical-button" disabled={busy}>Save &amp; create OPD visit</button>}
         <button type="submit" value="save" className="clinical-primary" disabled={busy}>{busy?'Saving…':saved?'Retry photo':patient?'Save changes':'Register patient'}</button>
       </div>
@@ -225,11 +234,13 @@ export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDon
       <button type="button" className="clinical-button" disabled={busy} onClick={()=>onDone(saved.patient,saved.opd)}>Continue without new photo</button>
     </div>}
     {abdmEnabled&&!patient&&!saved&&<ShareStrip apply={match=>{
-      setDraft(current=>{
-        const values=Object.fromEntries(Object.entries(match.fields).filter((entry):entry is [string,string]=>Boolean(entry[1])));
-        return {...current,...values,...(values.date_of_birth?{age:fromDob(values.date_of_birth,current.age_unit,today)}:{})};
-      });
-      if(match.fields.date_of_birth)setEstimated(false);
+      if (busy) return;
+      if ((photo || consent || Object.keys(draft).some(k=>draft[k] && draft[k]!==initial(undefined,today)[k]))
+          && !window.confirm('Replace this draft with the shared profile? This clears unsaved details, the photo and consent.')) return;
+      const values=Object.fromEntries(Object.entries(match.fields).filter((entry):entry is [string,string]=>Boolean(entry[1])));
+      setDraft({...initial(undefined,today),...values,...(values.date_of_birth?{age:fromDob(values.date_of_birth,'YEARS',today)}:{})});
+      setConsent(false); setEstimated(false); setPhoto(null); setNotify(false); setChosen([]);
+      setDialysis(false); setSameAddress(false); setErrors({});
       setShareId(match.share_profile_id);setActive(0);setNotice('Shared fields added. Review them with the patient.');
     }}/>}
     <section role="tabpanel" id={'registration-panel-'+active} aria-labelledby={'registration-tab-'+active} className="clinical-surface p-4 sm:p-6">
@@ -268,7 +279,14 @@ export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDon
             </label>)}</div>}
             {errors.notifications&&<small className="text-rose-700">{errors.notifications}</small>}
           </div>
-          {abdmEnabled&&abha.map(spec=>renderInput(spec))}
+          {abdmEnabled&&(patient||shareId)&&<div className="sm:col-span-2 rounded-lg bg-sky-50 p-3 text-sm">
+            <p className="font-semibold text-sky-950">ABHA identity</p>
+            <p>{draft.abha_address || 'No address linked'} {draft.abha_id && '· ending ' + draft.abha_id.slice(-4)}</p>
+            {shareId && !patient ? <button type="button" className="clinical-button mt-2" onClick={()=>{
+              setShareId(null);setDraft(current=>({...current,abha_id:'',abha_address:''}));
+              setNotice('Review patient details before registering without ABHA.');
+            }}>Continue without ABHA</button> : <p>Use the ABHA portal to verify and link an existing UHID.</p>}
+          </div>}
           <details className="rounded-lg border border-slate-200 p-3 sm:col-span-2" open={Object.keys(errors).some(key=>key.startsWith('additional_demographics')&&errors[key])||undefined}>
             <summary className="cursor-pointer text-sm font-medium">Additional demographics (optional)</summary>
             <div className="mt-3 grid gap-3 sm:grid-cols-2">{renderGroup('additional_demographics')}</div>

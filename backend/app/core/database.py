@@ -98,18 +98,31 @@ class TenantOwned:
     )
 
 
+async def require_rls_runtime_role(session: AsyncSession) -> None:
+    if settings.ENVIRONMENT.lower() == "production":
+        bypass = (await session.execute(text(
+            "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname=current_user"
+        ))).scalar_one()
+        if bypass:
+            raise HTTPException(status_code=503, detail="Database runtime role must enforce row-level security")
+
+
+async def set_db_scope(session: AsyncSession, hospital_id: str, is_superadmin: str = "false") -> None:
+    await session.execute(text(
+        "SELECT set_config('app.current_hospital_id', :hid, true), "
+        "set_config('app.hospital_id', :hid, true), "
+        "set_config('app.is_superadmin', :admin, true), "
+        "set_config('app.login_email', '', true)"
+    ), {"hid": hospital_id, "admin": is_superadmin})
+
+
 async def get_db(request: Request) -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency that yields an async database session."""
     async with async_session_factory() as session:
         from app.core.tenant_context import current_hospital
         context_token = current_hospital.set(None)
         try:
-            if settings.ENVIRONMENT.lower() == "production":
-                bypass = (await session.execute(text(
-                    "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname=current_user"
-                ))).scalar_one()
-                if bypass:
-                    raise HTTPException(status_code=503, detail="Database runtime role must enforce row-level security")
+            await require_rls_runtime_role(session)
             token = request.cookies.get("access_token", "")
             authorization = request.headers.get("authorization", "")
             if authorization.lower().startswith("bearer "):
@@ -129,12 +142,7 @@ async def get_db(request: Request) -> AsyncGenerator[AsyncSession, None]:
                         hospital_id = ""
                     else:
                         raise HTTPException(status_code=401, detail="Session expired") from exc
-            await session.execute(text(
-                "SELECT set_config('app.current_hospital_id', :hid, true), "
-                "set_config('app.hospital_id', :hid, true), "
-                "set_config('app.is_superadmin', :admin, true), "
-                "set_config('app.login_email', '', true)"
-            ), {"hid": hospital_id, "admin": is_superadmin})
+            await set_db_scope(session, hospital_id, is_superadmin)
             yield session
             await session.commit()
         except Exception:

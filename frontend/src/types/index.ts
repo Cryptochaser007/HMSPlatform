@@ -14,6 +14,7 @@ export interface User {
   email: string;
   full_name: string;
   role: UserRole;
+  hospital_id?: string;
   department?: string;
   registration_number?: string;
   phone?: string;
@@ -48,6 +49,14 @@ export interface Patient {
   created_at: string;
 }
 
+export interface PatientSummary extends Patient {
+  middle_name?: string | null;
+  date_of_birth_estimated: boolean;
+  allergies?: string[] | null;
+  is_dialysis_patient: boolean;
+  membership_scheme: string;
+}
+
 export type EncounterStatus =
   | 'SCHEDULED'
   | 'CHECKED_IN'
@@ -61,6 +70,7 @@ export interface Encounter {
   id: string;
   patient_id: string;
   doctor_id: string;
+  doctor_name?: string | null;
   encounter_type: 'OPD' | 'IPD' | 'EMERGENCY';
   status: EncounterStatus;
   token_number?: number;
@@ -68,6 +78,8 @@ export interface Encounter {
   room_number?: string;
   chief_complaint?: string;
   follow_up_date?: string;
+  opd_wait_minutes?: number | null;
+  opd_tat_breached?: boolean;
   priority: 'NORMAL' | 'URGENT' | 'EMERGENCY';
   created_at: string;
   patient?: Patient;
@@ -140,7 +152,7 @@ export interface AbhaProfile {
   middle_name?: string;
   last_name?: string;
   gender: string;
-  year_of_birth: number;
+  year_of_birth?: number;
   month_of_birth?: number;
   day_of_birth?: number;
   mobile?: string;
@@ -254,20 +266,22 @@ export interface AbdmShareProfile {
 }
 
 export interface AbdmConsentArtefact {
-  consent_id: string;
-  consent_request_id?: string;
-  patient_abha: string;
-  purpose_code: string;
+  request_id: string;
+  consent_id: string | null;
+  status: 'PENDING' | 'REQUESTED' | 'GRANTED' | 'DENIED' | 'REVOKED' | 'EXPIRED' | 'FAILED';
+  transfer: 'READY' | 'REQUESTED' | 'RECEIVING' | 'RECEIVED' | 'INCOMPLETE';
+  hip_id: string | null;
   purpose_text: string;
-  status: 'REQUESTED' | 'GRANTED' | 'DENIED' | 'REVOKED' | 'EXPIRED';
   hi_types: string[];
-  date_from: string;
-  date_to: string;
-  created_at?: string;
-  abdm_mode?: string;
+  date_range: {from: string; to: string};
+  erase_at: string;
 }
 
 export interface LongitudinalTimelineRecord {
+  notes: string[];
+  consent_id: string;
+  erase_at: string;
+  hip_id: string;
   bundle_id: string;
   document_type: string;
   date: string;
@@ -277,7 +291,7 @@ export interface LongitudinalTimelineRecord {
   decryption_cipher?: string;
   diagnoses: string[];
   medications: { name: string; dosage: string }[];
-  observations: { name: string; value: number | string; unit: string }[];
+  observations: { name: string; value: number | string | null; unit: string }[];
   diagnostic_reports: { title: string; conclusion: string }[];
 }
 

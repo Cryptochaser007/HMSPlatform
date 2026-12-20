@@ -53,4 +53,5 @@ class VisitType(StrEnum):
 class AppointmentActor(TypedDict):
     hospital_id: str
     user_id: str
+    role: str
     permissions: list[str]

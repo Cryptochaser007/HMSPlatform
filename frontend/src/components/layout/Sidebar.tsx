@@ -23,7 +23,7 @@ export const Sidebar: React.FC<{ onNavigate?: () => void }> = ({ onNavigate }) =
 
   const navItems = [
     {
-      name: 'Dashboard',
+      name: user?.role === 'DOCTOR' ? 'Doctor Console' : user?.role === 'NURSE' ? 'Nursing Console' : user?.role === 'HOSPITAL_ADMIN' ? 'Hospital overview' : 'Dashboard',
       path: '/',
       shortcut: 'Alt+D',
       icon: LayoutDashboard,
@@ -68,7 +68,7 @@ export const Sidebar: React.FC<{ onNavigate?: () => void }> = ({ onNavigate }) =
       allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'DOCTOR', 'FRONT_DESK', 'NURSE'],
     },
     {
-      name: 'Doctor Consultation (EMR)',
+      name: user?.role === 'HOSPITAL_ADMIN' ? 'Clinical records' : 'Doctor Consultation (EMR)',
       path: '/emr',
       shortcut: 'Alt+E',
       icon: Stethoscope,
@@ -98,17 +98,7 @@ export const Sidebar: React.FC<{ onNavigate?: () => void }> = ({ onNavigate }) =
       path: '/rbac',
       shortcut: 'Alt+R',
       icon: Sliders,
-      allowedRoles: [
-        'SUPER_ADMIN',
-        'HOSPITAL_ADMIN',
-        'DOCTOR',
-        'NURSE',
-        'PHARMACIST',
-        'LAB_TECHNICIAN',
-        'RADIOLOGIST',
-        'BILLING_CLERK',
-        'FRONT_DESK',
-      ],
+      allowedRoles: ['SUPER_ADMIN'],
     },
   ];
 
@@ -120,7 +110,7 @@ export const Sidebar: React.FC<{ onNavigate?: () => void }> = ({ onNavigate }) =
         <p className="mb-3 px-3 text-xs font-semibold uppercase tracking-wide text-slate-400">Workspace</p>
         {navItems.map((item) => {
           const isAllowed = item.allowedRoles.includes(currentRole);
-          if (['/staff', '/billing', '/appointments', '/pharmacy'].includes(item.path) && !isAllowed) return null;
+          if (!isAllowed || (currentRole === 'NURSE' && item.path === '/ipd')) return null;
 
           return (
             <NavLink
@@ -163,7 +153,7 @@ export const Sidebar: React.FC<{ onNavigate?: () => void }> = ({ onNavigate }) =
           {abdmEnabled ? 'ABHA enabled' : 'ABHA unavailable'}
         </div>
 
-        <a
+        {currentRole === 'SUPER_ADMIN' && <a
           href="/docs"
           target="_blank"
           rel="noreferrer"
@@ -174,7 +164,7 @@ export const Sidebar: React.FC<{ onNavigate?: () => void }> = ({ onNavigate }) =
             Swagger API Docs
           </span>
           <ExternalLink className="w-3.5 h-3.5 opacity-60" />
-        </a>
+        </a>}
       </div>
     </aside>
   );

@@ -125,9 +125,10 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
   </div>;
 }
 
-export function SuggestedRegimen({ code, diagnosis, setCode, setDiagnosis, onAdd, disabled, inhouse }: {
+export function SuggestedRegimen({ code, diagnosis, setCode, setDiagnosis, onAdd, disabled, inhouse, onUseDiagnosis }: {
   code: string; diagnosis: string; setCode: (value: string) => void; setDiagnosis: (value: string) => void;
   onAdd: (items: DiagnosisSuggestion[]) => void; disabled: boolean; inhouse: boolean;
+  onUseDiagnosis?: (name: string) => void;
 }) {
   const [rows, setRows] = useState<DiagnosisSuggestion[]>([]);
   const [choice, setChoice] = useState('');
@@ -179,6 +180,10 @@ export function SuggestedRegimen({ code, diagnosis, setCode, setDiagnosis, onAdd
         {diagnoses.map(([key, name]) => <option key={key} value={key}>{key} · {name}</option>)}
       </select>
     </label>}
+    {onUseDiagnosis && !!visible.length && <button type="button" className="clinical-button" disabled={disabled}
+      onClick={() => { setCode(choice); setDiagnosis(visible[0].diagnosis_name); onUseDiagnosis(visible[0].diagnosis_name); }}>
+      Use {choice} · {visible[0].diagnosis_name} in assessment
+    </button>}
     {!!visible.length && <ul className="space-y-2">
       {visible.map(item => <li key={item.template_id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white p-2">
         <div><p className="text-sm font-semibold">{item.name}</p>

@@ -123,6 +123,10 @@ async def verify_radiology_report(
     report = await radiology_service.verify_report(
         db, report_id, verifier_id=current_user["user_id"]
     )
+    await (await get_audit_logger()).log(
+        db, user_id=current_user["user_id"], action=AuditAction.UPDATE,
+        entity_type="RadiologyReport", entity_id=report.id, new_value={"status": "VERIFIED"},
+    )
     return RadiologyReportResponse.model_validate(report)
 
 

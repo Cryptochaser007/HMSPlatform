@@ -45,8 +45,8 @@ export const Login = ({ portal, signup = false }: { portal?: LoginPortal; signup
     setLoading(true);
 
     try {
-      const profile = await login(email.trim(), password, portal);
-      navigate(profile.role === 'DOCTOR' ? '/emr' : '/', { replace: true });
+      await login(email.trim(), password, portal);
+      navigate('/', { replace: true });
     } catch (err: any) {
       setPassword('');
       setError(err.response?.status === 401 ? 'Invalid username and/or password'

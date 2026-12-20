@@ -41,7 +41,8 @@ export function Layout() {
               <Link className="hover:text-sky-800 hover:underline" to="/">Dashboard</Link>
               <ChevronRight size={15} aria-hidden="true" />
               {pathname === '/wards/setup' && <><Link className="hover:underline" to="/wards">Bed inventory</Link><ChevronRight size={15} aria-hidden="true" /></>}
-              <span aria-current="page" className="font-semibold text-slate-800">{pageTitles[pathname] ?? 'Workspace'}</span>
+              {pathname.startsWith('/patients/') && <><Link className="hover:underline" to="/patients">Patient registry</Link><ChevronRight size={15} aria-hidden="true" /></>}
+              <span aria-current="page" className="font-semibold text-slate-800">{pathname.startsWith('/patients/') ? 'Patient details' : pageTitles[pathname] ?? 'Workspace'}</span>
             </>}
           </nav>
           <Outlet />

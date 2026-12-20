@@ -45,6 +45,7 @@ class ClinicalNote(TenantOwned, Base):
     is_amendment: Mapped[Any] = mapped_column(Boolean, default=False, server_default="FALSE")
     amended_from_id: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("clinical_notes.id"), nullable=True)
     digital_signature: Mapped[Any] = mapped_column(String(512), nullable=True)
+    finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     # Relationships
     encounter = relationship("Encounter", back_populates="clinical_notes")

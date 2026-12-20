@@ -11,6 +11,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.abdm.client import ABDMError
+from app.core.tenant_context import current_hospital
 from app.models.abdm import ABDMCareContextLink, ABDMConsentArtefact
 from app.models.patient import Patient
 from app.utils.fhir import (
@@ -47,7 +48,9 @@ async def discharge_reference(db: AsyncSession, hid: str, aid: UUID) -> tuple[Pa
     return record, f"IPD-{discharge_id}"
 
 
-async def discharge_bundle(db: AsyncSession, reference: str, consent_id: str) -> dict:
+async def discharge_bundle(
+    db: AsyncSession, reference: str, consent_id: str, *, requested_window: tuple[datetime, datetime] | None = None,
+) -> dict:
     from app.core.encryption import decrypt_field
 
     denial = ABDMError("Discharge record is outside the verified consent", "ABDM-IPD-403", 403)
@@ -73,7 +76,10 @@ async def discharge_bundle(db: AsyncSession, reference: str, consent_id: str) ->
         .mappings()
         .one_or_none()
     )
-    if not scope:
+    hospital = current_hospital.get()
+    if (not scope or not hospital or str(hospital["hospital_id"]) != str(scope["hospital_id"])
+            or not hospital.get("hip_id") or hospital.get("abdm_env") not in ("SANDBOX", "PRODUCTION")
+            or not scope["hfr_facility_id"] or not scope["registration_number"]):
         raise denial
     consent = await db.scalar(
         select(ABDMConsentArtefact).where(
@@ -89,9 +95,11 @@ async def discharge_bundle(db: AsyncSession, reference: str, consent_id: str) ->
         not consent
         or "DischargeSummary" not in consent.hi_types
         or not consent.date_from <= scope["discharged_at"] <= consent.date_to
+        or (requested_window is not None and not requested_window[0] <= scope["discharged_at"] <= requested_window[1])
         or consent.data_erase_at <= datetime.now(UTC)
         or not any(
             isinstance(ctx, dict)
+            and ctx.get("patientReference", str(scope["patient_id"])) == str(scope["patient_id"])
             and (ctx.get("careContextReference") or ctx.get("referenceNumber")) == reference
             for ctx in consent.care_contexts
         )
@@ -106,7 +114,7 @@ async def discharge_bundle(db: AsyncSession, reference: str, consent_id: str) ->
     )
     if (
         not patient
-        or patient.abha_kyc_status != "VERIFIED"
+        or patient.abha_kyc_status != "VERIFIED" or not patient.abha_verified_at
         or not patient.abha_address
         or patient.abha_address != consent.patient_abha
     ):
@@ -118,6 +126,8 @@ async def discharge_bundle(db: AsyncSession, reference: str, consent_id: str) ->
             ABDMCareContextLink.patient_id == patient.id,
             ABDMCareContextLink.abha_address == patient.abha_address,
             ABDMCareContextLink.care_context_ref == reference,
+            ABDMCareContextLink.link_request_mode == hospital.get("abdm_env"),
+            ABDMCareContextLink.link_request_hip_id == hospital.get("hip_id"),
             ABDMCareContextLink.status == "LINKED",
             ABDMCareContextLink.is_deleted.is_(False),
         )
@@ -136,7 +146,7 @@ async def discharge_bundle(db: AsyncSession, reference: str, consent_id: str) ->
             f"{patient.first_name} {patient.last_name}",
             patient.gender.value,
             patient.date_of_birth.isoformat(),
-            abha_id=patient.abha_id,
+            abha_id=patient.abha_id, uhid=patient.registration_number, hospital_id=str(patient.hospital_id),
         ),
         practitioner=build_practitioner_resource(
             str(scope["doctor_id"]), scope["full_name"], scope["registration_number"]

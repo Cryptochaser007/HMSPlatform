@@ -1,0 +1,69 @@
+// node tests/queue-doctor.browser.cjs <dist-directory> with Playwright and Chrome.
+// Only built static files and synthetic API responses are served.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { chromium } = require('playwright');
+const dist = path.resolve(process.argv[2] || 'dist');
+const origin = 'https://queue-test.invalid';
+
+async function run(browser, width, role) {
+  const page = await browser.newPage({viewport:{width, height:900}, serviceWorkers:'block'});
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  const visit = {
+    id:'walk-in', patient_id:'synthetic', encounter_type:'OPD', priority:'NORMAL',
+    token_number:51, doctor_id:'doctor-a', doctor_name:'Dr Synthetic One',
+    department:'General Medicine', status:'CHECKED_IN'
+  };
+  const items = [
+    visit,
+    {...visit,id:'booked',token_number:52,status:'IN_PROGRESS',doctor_id:'doctor-b',doctor_name:'Dr Synthetic Two'},
+    {...visit,id:'legacy',token_number:53,status:'COMPLETED',doctor_id:'doctor-c',doctor_name:null}
+  ];
+  await page.route('**/*', route => {
+    const req=route.request(), url=new URL(req.url());
+    if(url.origin!==origin) return route.abort();
+    if(!url.pathname.startsWith('/api/')){
+      const file = url.pathname.startsWith('/assets/') ? url.pathname.slice(1) : 'index.html';
+      return route.fulfill({path:path.join(dist,file)});
+    }
+    const key = url.pathname.replace(/^\/api\/v1/,'');
+    if(req.method()!=='GET'||key.includes('assignable-doctors')) errors.push(key);
+    const respond=json=>route.fulfill({json});
+    if(key==='/auth/me')return respond({id:'synthetic',hospital_id:'pilot',full_name:'Test Staff',role,is_active:true});
+    if(key==='/abdm/status')return respond({integration_enabled:false});
+    if(key==='/encounters/')return respond({items,total:items.length});
+    if(key==='/patients/')return respond({items:[],total:0});
+    if(key==='/appointments/')return respond({has_more:false,items:[{
+      encounter_id:'booked',doctor_id:'prior',doctor_name:'Dr Previous Assignment',patient_name:'Test Patient',
+      status:'IN_PROGRESS',visit_type:'FOLLOW_UP',payment_status:'PAID',
+      slot_start:'2026-12-16T04:30:00Z',slot_end:'2026-12-16T04:45:00Z'
+    }]});
+    return respond({});
+  });
+  const table=page.getByRole('table',{name:'OPD encounters'});
+  const cell=token=>table.getByRole('row').filter({has:page.getByRole('button',{name:'Inspect token '+token})})
+    .locator('[data-label="Assigned doctor / Department"]');
+  await page.goto(origin+'/queue');
+  for(const refresh of [false,true]){
+    if(refresh)await page.reload();
+    assert.match(await cell(51).innerText(),/Dr Synthetic One\s+General Medicine/);
+    assert.match(await cell(52).innerText(),/Dr Synthetic Two[\s\S]*follow up · paid/);
+    assert.match(await cell(53).innerText(),/Doctor name unavailable/);
+    assert.doesNotMatch(await table.innerText(),/Previous Assignment|doctor-c/);
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    if(width<500) assert.ok(await cell(51).evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  }
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log(role, width, 'walk-in, appointment, unavailable doctor and refresh passed');
+}
+
+(async()=>{
+  const browser=await chromium.launch({channel:'chrome',headless:true});
+  try {
+    await run(browser,1366,'HOSPITAL_ADMIN');
+    await run(browser,390,'NURSE');
+  } finally {await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});

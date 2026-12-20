@@ -2,6 +2,7 @@ import axios from 'axios';
 import {
   User,
   Patient,
+  PatientSummary,
   Encounter,
   ClinicalNote,
   Prescription,
@@ -30,6 +31,15 @@ const api = axios.create({
 });
 
 let refreshInFlight: Promise<unknown> | null = null;
+export const SESSION_REJECTED_EVENT = 'hms:session-rejected';
+
+function handleExpiredSession() {
+  if (window.location.pathname === '/emr') {
+    window.dispatchEvent(new Event(SESSION_REJECTED_EVENT));
+  } else if (!window.location.pathname.startsWith('/login')) {
+    window.location.href = '/login';
+  }
+}
 
 // Response Interceptor: Catch 401 and redirect to Login
 api.interceptors.response.use(
@@ -49,13 +59,11 @@ api.interceptors.response.use(
         await refreshInFlight;
         return api.request(originalRequest);
       } catch (refreshError: any) {
-        if (refreshError.response?.status === 401 && !window.location.pathname.includes('/login')) {
-          window.location.href = '/login';
-        }
+        if (refreshError.response?.status === 401) handleExpiredSession();
         return Promise.reject(refreshError);
       }
     } else if (error.response?.status === 401 && !window.location.pathname.includes('/login')) {
-      window.location.href = '/login';
+      handleExpiredSession();
     }
     return Promise.reject(error);
   }
@@ -86,11 +94,18 @@ export const authApi = {
     const res = await api.get<User>('/auth/me');
     return res.data;
   },
+  inspectSession: async (): Promise<User | null> => {
+    const res = await api.get<User>('/auth/me', {
+      validateStatus: status => status === 200 || status === 401,
+      params: { session_check: Date.now() },
+    });
+    return res.status === 200 ? res.data : null;
+  },
 };
 
 export const registryApi = {
   syncFacility: async (facilityId: string): Promise<any> => (await api.post('/registry/hfr/sync', null, { params: { facility_id: facilityId } })).data,
-  syncPractitioner: async (registrationNumber: string, council: string): Promise<any> => (await api.post('/registry/hpr/sync', null, { params: { registration_number: registrationNumber, council } })).data,
+  syncPractitioner: async (registrationNumber: string, council: string): Promise<any> => (await api.post('/registry/hpr/sync', { registration_number: registrationNumber, council })).data,
 };
 
 export const referralsApi = {
@@ -116,8 +131,8 @@ export const patientsApi = {
     const res = await api.post<Patient>('/patients/', patient);
     return res.data;
   },
-  get: async (id: string): Promise<Patient> => {
-    const res = await api.get<Patient>(`/patients/${id}`);
+  get: async (id: string, signal?: AbortSignal): Promise<PatientSummary> => {
+    const res = await api.get<PatientSummary>(`/patients/${encodeURIComponent(id)}`, { signal });
     return res.data;
   },
 };
@@ -168,16 +183,16 @@ export const abdmApi = {
     const res = await api.get<AbdmStatus>('/abdm/status');
     return res.data;
   },
-  generateAadhaarOtp: async (aadhaar_number: string): Promise<{ txnId?: string; txn_id?: string; message?: string; mobileNumber?: string }> => {
-    const res = await api.post('/abdm/abha/aadhaar/otp', { aadhaar_number });
+  generateAadhaarOtp: async (aadhaar_number: string, consent_given: boolean, patient_id?: string): Promise<{ txnId?: string; txn_id?: string; message?: string; mobileNumber?: string }> => {
+    const res = await api.post('/abdm/abha/aadhaar/otp', { aadhaar_number, consent_given, patient_id });
     return res.data;
   },
   verifyAadhaarOtp: async (txn_id: string, otp: string): Promise<any> => {
     const res = await api.post('/abdm/abha/aadhaar/verify', { txn_id, otp });
     return res.data;
   },
-  generateMobileOtp: async (mobile_number: string): Promise<{ txnId?: string; message?: string }> => {
-    const res = await api.post('/abdm/abha/mobile/otp', { mobile_number });
+  generateMobileOtp: async (mobile_number: string, consent_given: boolean, patient_id?: string): Promise<{ txnId?: string; message?: string }> => {
+    const res = await api.post('/abdm/abha/mobile/otp', { mobile_number, consent_given, patient_id });
     return res.data;
   },
   verifyMobileOtp: async (txn_id: string, otp: string): Promise<any> => {
@@ -196,43 +211,24 @@ export const abdmApi = {
     const res = await api.post('/abdm/v3/hip/patient-share', payload);
     return res.data;
   },
+  linkPatient: async (body: {patient_id: string; verification_id: string; abha_number: string; abha_address: string}) =>
+    (await api.post<{uhid: string}>('/abdm/abha/link-patient', body)).data,
   getShareQueue: async (): Promise<{ items: AbdmShareProfile[]; total: number }> => {
     const res = await api.get('/abdm/v3/hip/patient-share/queue');
     return res.data;
   },
   requestHiuConsent: async (payload: {
-    patient_abha: string;
-    purpose: string;
-    purpose_code: string;
-    date_from: string;
-    date_to: string;
-    hi_types: string[];
-  }): Promise<AbdmConsentArtefact & { message?: string }> => {
-    const res = await api.post('/abdm/hiu/consent/request', payload);
-    return res.data;
-  },
-  listHiuConsents: async (patient_abha?: string): Promise<{ items: AbdmConsentArtefact[]; total: number }> => {
-    const res = await api.get('/abdm/hiu/consents', { params: { patient_abha } });
-    return res.data;
-  },
-  fetchHiuHealthInfo: async (
-    consent_artefact_id: string
-  ): Promise<{
-    transaction_id: string;
-    status: string;
-    encryption_verified?: string;
-    records_decrypted?: number;
-    timeline?: LongitudinalTimelineRecord[];
-  }> => {
-    const res = await api.post('/abdm/hiu/health-info/fetch', { consent_artefact_id });
-    return res.data;
-  },
-  getLongitudinalRecords: async (
-    patient_abha: string
-  ): Promise<{ items: LongitudinalTimelineRecord[]; total: number }> => {
-    const res = await api.get(`/abdm/hiu/records/${encodeURIComponent(patient_abha)}`);
-    return res.data;
-  },
+    encounter_id: string; purpose_code: 'CAREMGT'; date_from: string; date_to: string;
+    data_erase_at: string; hi_types: string[];
+  }) => (await api.post('/abdm/hiu/consent/request', payload)).data,
+  listHiuConsents: async (encounter_id: string) =>
+    (await api.get<{items: AbdmConsentArtefact[]}>('/abdm/hiu/consents', { params: { encounter_id } })).data,
+  refreshHiuConsent: async (requestId: string) =>
+    (await api.post('/abdm/hiu/consents/' + encodeURIComponent(requestId) + '/status')).data,
+  fetchHiuHealthInfo: async (encounter_id: string, consent_artefact_id: string) =>
+    (await api.post('/abdm/hiu/health-info/fetch', { encounter_id, consent_artefact_id })).data,
+  getLongitudinalRecords: async (encounter_id: string) =>
+    (await api.get<{items: LongitudinalTimelineRecord[]}>('/abdm/hiu/records', { params: { encounter_id } })).data,
   resendOtp: async (
     txn_id: string,
     otp_system: string = 'aadhaar'
@@ -255,16 +251,16 @@ export const abdmApi = {
     const res = await api.post('/abdm/abha/enrol/demographic', data);
     return res.data;
   },
-  loginByMobile: async (mobile: string): Promise<{ txnId?: string; message?: string }> => {
-    const res = await api.post('/abdm/abha/login/mobile', { mobile });
+  loginByMobile: async (mobile: string, consent_given: boolean, patient_id?: string): Promise<{ txnId?: string; message?: string }> => {
+    const res = await api.post('/abdm/abha/login/mobile', { mobile, consent_given, patient_id });
     return res.data;
   },
   verifyMobileLogin: async (txn_id: string, otp: string): Promise<any> => {
     const res = await api.post('/abdm/abha/login/mobile/verify', { txn_id, otp });
     return res.data;
   },
-  loginByAadhaar: async (aadhaar_number: string): Promise<{ txnId?: string; message?: string }> => {
-    const res = await api.post('/abdm/abha/login/aadhaar', { aadhaar_number });
+  loginByAadhaar: async (aadhaar_number: string, consent_given: boolean, patient_id?: string): Promise<{ txnId?: string; message?: string }> => {
+    const res = await api.post('/abdm/abha/login/aadhaar', { aadhaar_number, consent_given, patient_id });
     return res.data;
   },
   verifyAadhaarLogin: async (txn_id: string, otp: string): Promise<any> => {

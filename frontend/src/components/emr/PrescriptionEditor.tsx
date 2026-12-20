@@ -2,8 +2,9 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { isAxiosError } from 'axios';
 import { Pill, Plus, Printer, Trash2 } from 'lucide-react';
 import { clinicalApi, patientError, type DiagnosisSuggestion, type MedicineMatch } from '../../api';
-import type { AllergyReview, MealTiming, PrescriptionItem, RecordedVitals } from '../../types';
+import type { AllergyReview, MealTiming, Prescription, PrescriptionItem, RecordedVitals } from '../../types';
 import { DigitalRxModal } from '../common/DigitalRxModal';
+import { useAuth } from '../../context/AuthContext';
 import { FocusCard, cardFocusState } from '../ui/FocusCard';
 import { ICD10_PATTERN, MedicineCatalog, SuggestedRegimen } from './MedicineCatalog';
 
@@ -38,12 +39,22 @@ function medicineItem(item: DiagnosisSuggestion): PrescriptionItem {
   };
 }
 
+export type ConsultationRxDraft = { items: PrescriptionItem[]; acknowledged: string | null; ready: boolean };
+
 export function PrescriptionEditor({ encounterId, patientId, assessment, doctorName, department, canPrescribe, focused, onFocus,
-  inhouse, allowFavorites, vitals, defaultFollowUp }: {
+  inhouse, allowFavorites, vitals, defaultFollowUp, onConsultationDraft, signedPrescription, updatedReview,
+  consultationCode, onConsultationCode, onConsultationDiagnosis }: {
   encounterId: string; patientId: string; assessment: string; doctorName?: string; department: string;
   canPrescribe: boolean; focused: string | null; onFocus: (panel: string) => void;
   inhouse: boolean; allowFavorites: boolean; vitals: RecordedVitals; defaultFollowUp?: string;
+  onConsultationDraft?: (draft: ConsultationRxDraft) => void;
+  signedPrescription?: Prescription;
+  updatedReview?: AllergyReview;
+  consultationCode?: string;
+  onConsultationCode?: (code: string) => void;
+  onConsultationDiagnosis?: (name: string) => void;
 }) {
+  const { sessionIssue } = useAuth();
   const [items, setItems] = useState<PrescriptionItem[]>([]);
   const [draft, setDraft] = useState(emptyDraft);
   const [manualCode, setManualCode] = useState<string | null>(null);
@@ -82,11 +93,30 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
   }, [medicineKey, encounterId, canPrescribe, draftId, signed]);
   const inferredCode = ICD10_PATTERN.test(assessment.trim()) ? assessment.trim()
     : assessment.match(/\bICD-10\s*:\s*([A-Z][0-9]{2}(?:\.[A-Z0-9]{1,5})?)\b/i)?.[1] ?? '';
-  const code = manualCode ?? inferredCode;
+  const code = consultationCode ?? manualCode ?? inferredCode;
   const blocked = !canPrescribe || busy || !!draftId;
   const regimenReady = items.length > 0 && items.every(hasRegimen);
   const readyToSign = regimenReady && items.every(item =>
     item.quantity && item.quantity > 0 && item.quantity <= 10000 && Number.isInteger(item.quantity));
+
+  useEffect(() => {
+    onConsultationDraft?.({ items, acknowledged, ready: !draft.drug_name.trim() && (
+      !items.length || (readyToSign && (!review.allergy_review || review.allergy_review === acknowledged))
+    ) });
+  }, [onConsultationDraft, items, acknowledged, draft.drug_name, readyToSign, review.allergy_review]);
+
+  useEffect(() => {
+    if (!updatedReview) return;
+    setReview(updatedReview);
+    setAcknowledged(null);
+  }, [updatedReview]);
+
+  useEffect(() => {
+    if (!signedPrescription?.id) return;
+    setItems(signedPrescription.items);
+    setDraftId(signedPrescription.id);
+    setSigned(true);
+  }, [signedPrescription]);
 
   function addCatalog(medicine: MedicineMatch) {
     const route = medicine.route_of_administration;
@@ -216,11 +246,11 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
       className="flex w-full items-center gap-2 rounded-lg border-b border-slate-200 px-2 font-semibold">
       <Pill className="h-4 w-4 text-sky-800" aria-hidden /> Digital prescription
     </FocusCard></h3>
-    {canPrescribe && <SuggestedRegimen code={code} diagnosis={diagnosis} setCode={setManualCode} setDiagnosis={setDiagnosis}
-      inhouse={inhouse} disabled={blocked} onAdd={addSuggestions} />}
+    {canPrescribe && <SuggestedRegimen code={code} diagnosis={diagnosis} setCode={onConsultationCode ?? setManualCode} setDiagnosis={setDiagnosis}
+      inhouse={inhouse} disabled={blocked} onAdd={addSuggestions} onUseDiagnosis={onConsultationDiagnosis} />}
     {canPrescribe && <button type="button" className="clinical-button" disabled={blocked || items.length >= 50}
       onClick={() => void repeatPrescription()}>Repeat Last Rx</button>}
-    {canPrescribe && <label className="block text-sm font-semibold">Follow-up date
+    {canPrescribe && !onConsultationDraft && <label className="block text-sm font-semibold">Follow-up date
       <input type="date" className="clinical-field ml-2" value={followUp} disabled={blocked} onChange={event => setFollowUp(event.target.value)} />
     </label>}
     {!!review.warnings.length && <aside className="space-y-2 rounded-xl border border-amber-400 bg-amber-50 p-3 text-amber-950">
@@ -293,13 +323,13 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
           onChange={event => setPdfSize(event.target.value === 'A5' ? 'A5' : 'A4')}><option>A4</option><option>A5</option></select>
         <button className="clinical-button" type="button" disabled={busy} onClick={() => void printPdf()}><Printer className="h-4 w-4" aria-hidden /> Print Rx PDF</button>
       </div>}
-      {canPrescribe && <button className="clinical-primary" type="button"
+      {canPrescribe && !onConsultationDraft && <button className="clinical-primary" type="button"
         disabled={busy || signed || !readyToSign || (!!draftId && !!review.allergy_review && acknowledged !== review.allergy_review)}
         onClick={() => void sign()}>
         {signed ? 'Signed' : draftId ? 'Retry signing' : 'Save and sign prescription'}
       </button>}
     </div>
-    {preview && <DigitalRxModal onClose={() => setPreview(false)} patientId={patientId} doctorName={doctorName} department={department}
+    {preview && !sessionIssue && <DigitalRxModal onClose={() => setPreview(false)} patientId={patientId} doctorName={doctorName} department={department}
       diagnosis={assessment} prescriptions={items} signed={signed} />}
   </section>;
 }

@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import { billingApi } from '../api';
 import { Link } from 'react-router-dom';
 import { ArrowUpRight, BedDouble, Clock, CreditCard, LayoutGrid, ShieldCheck, Stethoscope, Users } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -45,11 +46,25 @@ export function Dashboard() {
     return () => { active = false; controller.abort(); };
   }, [canSeeBeds]);
 
+  const admin = user?.role === 'HOSPITAL_ADMIN';
+  const [money, setMoney] = useState<{total_collected:string;total_pending:string}>();
+  useEffect(() => {
+    if (!admin) return;
+    const controller = new AbortController();
+    billingApi.read<{total_collected:string;total_pending:string}>('/summary', undefined, controller.signal)
+      .then(setMoney).catch(() => { if (!controller.signal.aborted) setMoney(undefined); });
+    return () => controller.abort();
+  }, [admin, user?.id]);
   const quickActions = [
     { id: 'registry', title: 'Patient registry', text: 'Find a patient or register a new UHID.', href: '/patients', Icon: Users },
     { id: 'wards', title: 'Bed inventory', text: 'Review capacity by ward and floor.', href: '/wards', Icon: BedDouble },
-    { id: 'emr', title: 'Doctor station', text: 'Open consultations and prescriptions.', href: '/emr', Icon: Stethoscope },
-    { id: 'rbac', title: 'Access matrix', text: 'Inspect permissions by hospital role.', href: '/rbac', Icon: ShieldCheck },
+    ...(admin ? [
+      { id: 'staff', title: 'Doctors & staff', text: 'Manage the roster and consultation hours.', href: '/staff', Icon: Stethoscope },
+      { id: 'visits', title: 'Appointments', text: 'Book a visit or check in arrivals.', href: '/appointments', Icon: Clock },
+      { id: 'billing', title: 'Billing', text: 'Review collections and outstanding dues.', href: '/billing', Icon: CreditCard },
+    ] : []),
+    ...(user?.role === 'SUPER_ADMIN'
+      ? [{ id: 'rbac', title: 'Access matrix', text: 'Inspect permissions by hospital role.', href: '/rbac', Icon: ShieldCheck }] : []),
     ...(canSeeBeds ? [{ id: 'ipd', title: 'IPD Command Center', text: 'Manage admissions and bedside workflows.', href: '/ipd', Icon: LayoutGrid }] : []),
     { id: 'abha', title: 'ABHA care portal', text: abdmEnabled ? 'Manage ABHA and consent-based record sharing.' : ABHA_UNAVAILABLE, href: '/abha', Icon: CreditCard, disabled: !abdmEnabled },
   ];
@@ -58,17 +73,24 @@ export function Dashboard() {
   const waited = oldest ? Math.max(0, Math.floor((Date.now() - Date.parse(oldest.created_at)) / 60000)) : null;
 
   return <div className="space-y-6">
-    <header className="relative isolate overflow-hidden rounded-2xl bg-slate-950 p-5 text-white shadow-sm sm:p-7">
+    <header className="relative isolate overflow-hidden rounded-2xl bg-indigo-950 p-5 text-white shadow-sm sm:p-7">
       <div aria-hidden="true" className="pointer-events-none absolute -right-16 -top-40 -z-10 h-96 w-96 rounded-full border-[42px] border-sky-400/10 bg-sky-400/10" />
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-sm font-medium text-sky-200">{user?.department || 'Hospital workspace'}</p>
-          <h1 className="mt-1 text-2xl font-semibold tracking-tight sm:text-3xl">Welcome, {user?.full_name}</h1>
-          <p className="mt-2 text-sm text-slate-300">Review the queue and open your clinical workspace.</p>
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight sm:text-3xl">{admin ? 'Hospital Command Center' : 'Welcome, ' + user?.full_name}</h1>
+          <p className="mt-2 text-sm text-slate-300">{admin ? 'Manage staffing, patient flow and collections.' : 'Review the queue and open your workspace.'}</p>
         </div>
         <Link to="/queue" className="clinical-button text-sky-950">Open OPD queue <ArrowUpRight size={16} aria-hidden="true" /></Link>
       </div>
     </header>
+    {admin && <div className="grid gap-3 sm:grid-cols-2">
+      {([['Today’s net collection',money?.total_collected],['Pending dues',money?.total_pending]] as const)
+        .map(([title,value]) => <Link key={title} to="/billing" className="clinical-panel flex flex-wrap items-center justify-between gap-2 p-4 hover:border-indigo-400">
+          <span className="font-medium text-slate-700">{title}</span>
+          <strong className="text-xl tabular-nums text-indigo-900">{value == null ? '—' : Number(value).toLocaleString('en-IN',{style:'currency',currency:'INR'})}</strong>
+        </Link>)}
+    </div>}
 
     <section className="space-y-3" aria-labelledby="dashboard-census-title">
       <div className="flex flex-wrap items-center justify-between gap-2">

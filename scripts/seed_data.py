@@ -5,25 +5,24 @@ hospital wards, beds, Indian drug formulary, diagnostic lab tests, and NABH indi
 """
 
 import asyncio
-from datetime import date, datetime, timezone
-from decimal import Decimal
 import sys
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 # Add backend directory to sys.path
 backend_dir = Path(__file__).resolve().parent.parent / "backend"
 sys.path.insert(0, str(backend_dir))
 
-from sqlalchemy import select
-
-from app.core.database import async_session_factory, Base, engine
+from app.core.database import Base, async_session_factory, engine
 from app.core.rbac import Role
 from app.core.security import hash_password
-from app.models.user import User
-from app.models.pharmacy import Drug, DrugType, DrugInventory
 from app.models.laboratory import LabTest
-from app.models.ward import Ward, WardType, Bed, BedStatus, BedType
-from app.models.quality import QualityIndicator, QualityFrequency
+from app.models.pharmacy import Drug, DrugInventory, DrugType
+from app.models.quality import QualityFrequency, QualityIndicator
+from app.models.user import User
+from app.models.ward import Bed, BedStatus, BedType, Ward, WardType
+from sqlalchemy import select
 
 
 async def seed() -> None:
@@ -130,8 +129,7 @@ async def seed() -> None:
         ]
 
         for d_name, gen_name, brand, d_type, strg, mfg, sched, u_price, mrp in drugs_data:
-            res = await session.execute(select(Drug).where(Drug.name == d_name))
-            drug = res.scalar_one_or_none()
+            drug = (await session.execute(select(Drug).where(Drug.name == d_name))).scalar_one_or_none()
             if not drug:
                 drug = Drug(
                     name=d_name,

@@ -73,7 +73,8 @@ async def test_complete_registration_encryption_and_search(auth_client: AsyncCli
         additional_demographics={"ethnicity": "Unspecified synthetic"}, abha_address=f"{uuid4().hex}@abdm",
         abha_id=str(uuid4().int)[:14],
     )
-    response = await auth_client.post(BASE + "/", json=payload)
+    assert (await auth_client.post(BASE + "/", json=payload)).status_code == 409
+    response = await auth_client.post(BASE + "/", json={k: v for k, v in payload.items() if not k.startswith("abha_")})
     assert response.status_code == 201, response.text
     record = response.json()
     assert record["pan_number"] == payload["pan_number"] and record["country"] == "India"
@@ -86,6 +87,9 @@ async def test_complete_registration_encryption_and_search(auth_client: AsyncCli
 
     owner = await asyncpg.connect(OWNER)
     try:
+        # A pre-existing mapping is searchable even though staff cannot assert KYC on registration.
+        await owner.execute("UPDATE patients SET abha_id=$1,abha_address=$2 WHERE id=$3",
+                            payload["abha_id"], payload["abha_address"], record["id"])
         for row in await owner.fetch("""
             SELECT phone,pan_number,landline_number,emergency_contact_phone,
                    guarantor_info #>> '{}' AS guarantor,insurance_info #>> '{}' AS insurance,
@@ -161,10 +165,11 @@ async def test_share_autofill_is_consumed_by_registration(auth_client, monkeypat
     abha_number = str(uuid4().int)[:14]
     try:
         hid = await owner.fetchval("SELECT hospital_id FROM users WHERE id=$1", actor["id"])
+        await owner.execute("UPDATE hospitals SET abdm_env='PRODUCTION', hip_id='TEST' WHERE id=$1", hid)
         profile = await owner.fetchval("""
             INSERT INTO abdm_share_profiles(hospital_id,request_id,hip_id,token_number,abha_number,
-                abha_address,patient_name,gender,expires_at)
-            VALUES($1,$2,'TEST','TEST-01',$3,$4,'Synthetic Registry','M',now()+interval '30 minutes')
+                abha_address,patient_name,gender,expires_at,source_mode)
+            VALUES($1,$2,'TEST','TEST-01',$3,$4,'Synthetic Registry','M',now()+interval '30 minutes','PRODUCTION')
             RETURNING id
         """, hid, uuid4().hex, abha_number, address)
         await remember_demographics(str(hid), str(profile), {

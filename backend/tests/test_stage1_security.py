@@ -26,11 +26,14 @@ DATABASE_TEST = pytest.mark.skipif(not OWNER_URL, reason="Dedicated Stage 1 Post
 def test_production_docs_are_disabled():
     import subprocess
     import sys
+    from secrets import token_hex
+
     result = subprocess.run([
         sys.executable, "-c",
         ("from app.main import app; assert app.docs_url is None; "
          "assert app.redoc_url is None; assert app.openapi_url is None"),
-    ], check=False, env={**os.environ, "ENVIRONMENT": "production"}, capture_output=True, text=True)
+    ], check=False, env={**os.environ, "ENVIRONMENT": "production", "SECRET_KEY": token_hex(32)},
+       capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 
 
@@ -41,19 +44,19 @@ def test_redis_tls_uses_ssl_connection():
     assert client.connection_pool.connection_class is SSLConnection
 
 
-def test_cached_timeline_is_tenant_scoped():
-    from app.abdm.hiu_service import _longitudinal_records, hiu_service
-    from app.core.tenant_context import current_hospital, tenant_cache_key
-    first = current_hospital.set({"hospital_id": "hospital-a"})
-    key = tenant_cache_key("patient@sbx")
+def test_hiu_scope_requires_live_tenant_and_facility():
+    from app.abdm.client import ABDMError
+    from app.abdm.hiu_service import _scope
+    from app.core.tenant_context import current_hospital
+
+    token = current_hospital.set(None)
     try:
-        _longitudinal_records[key] = [{"bundle_id": "private"}]
-        assert hiu_service.get_longitudinal_records("patient@sbx") == [{"bundle_id": "private"}]
-        current_hospital.set({"hospital_id": "hospital-b"})
-        assert hiu_service.get_longitudinal_records("patient@sbx") == []
+        for state in (None, {"hospital_id": "a"}, {"abdm_env": "MOCK", "hiu_id": "demo"}):
+            current_hospital.set(state)
+            with pytest.raises(ABDMError):
+                _scope()
     finally:
-        _longitudinal_records.pop(key, None)
-        current_hospital.reset(first)
+        current_hospital.reset(token)
 
 
 def test_stage1_ciphertext_and_legacy_readers():

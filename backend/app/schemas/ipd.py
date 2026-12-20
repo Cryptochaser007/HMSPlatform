@@ -200,7 +200,8 @@ class MutationResult(BaseModel):
 
 
 class DischargeLink(IPDRequest):
-    link_token: SecretStr = Field(min_length=1, max_length=4096)
+    # Legacy input only. Authorization is derived from the verified server-side token.
+    link_token: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
 
 
 class AdmissionIdentity(BaseModel):

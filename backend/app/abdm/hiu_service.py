@@ -1,86 +1,34 @@
-"""
-HIUService – ABDM v3/v0.5 Milestone 3 (M3) Health Information User Engine.
-
-Enables clinicians to:
-  1. Initiate ABDM Consent Requests (`/v0.5/consent-requests/init`) with purpose, HI types & date bounds
-  2. Receive Consent Manager approval callbacks (`/v0.5/consents/hiu/notify`)
-  3. Request encrypted Health Information (`/v0.5/health-information/cm/request`) using real
-     ephemeral Fidelius Curve25519 (X25519) keypairs
-  4. Receive & decrypt Fidelius-encrypted FHIR R4 Document Bundles (`/v0.5/health-information/transfer`)
-  5. Serve structured Longitudinal Health Record timelines in the Doctor EMR station
-"""
-
+"""HIU exchange. Each provider grant has its own signature, transfer, keys and lifetime."""
 from __future__ import annotations
 
+import hashlib
 import json
-import logging
-import uuid
+from collections.abc import Mapping
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
+from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import desc, select
+from pydantic import AwareDatetime, BaseModel, Field, model_validator
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.abdm import callback_trust, m4_evidence
 from app.abdm.client import ABDMClient, ABDMError, utc_timestamp_iso
-from app.abdm.config import ABDM_ENDPOINTS, ABDMMode, get_abdm_settings
-from app.abdm.fidelius import (
-    FideliusKeyPair,
-    decrypt_fhir_bundle,
-    encrypt_fhir_bundle,
-    generate_ephemeral_keypair,
-    verify_nha_webhook_signature,
-)
-from app.core.tenant_context import tenant_cache_key
-from app.utils.fhir import (
-    build_condition_resource,
-    build_diagnostic_report_bundle,
-    build_diagnostic_report_resource,
-    build_discharge_summary_bundle,
-    build_encounter_resource,
-    build_medication_request,
-    build_observation_resource,
-    build_op_consult_bundle,
-    build_organization_resource,
-    build_patient_resource,
-    build_practitioner_resource,
-    parse_fhir_bundle_to_timeline,
-)
+from app.abdm.config import ABDM_ENDPOINTS, ABDMMode
+from app.abdm.fidelius import FideliusKeyPair, generate_ephemeral_keypair
+from app.abdm.m3_documents import receive_page
+from app.abdm.m3_store import Grant, Page, Request, expire_due, retire, seal, unseal
+from app.core.audit import AuditAction, AuditLogger
+from app.core.tenant_context import current_hospital
 
-logger = logging.getLogger("abdm.hiu")
-
-# Ephemeral keypair store (transaction_id -> (FideliusKeyPair, patient_abha))
-# Decrypted longitudinal timeline is intentionally request-local only in this demo.
-_longitudinal_records: dict[str, list[dict[str, Any]]] = {}
-PURPOSES = {
-    "CAREMGT": "Care Management", "BTG": "Break the Glass", "PUBHLTH": "Public Health",
-    "HPAYMT": "Healthcare Payment", "DSRCH": "Disease Surveillance", "PATRQT": "Patient Request",
-}
-
-
-class ConsentRequest(BaseModel):
-    patient_abha: str = Field(..., min_length=4, max_length=255)
-    purpose: str = Field(default="Care Management", max_length=200)
-    purpose_code: str = Field(default="CAREMGT", max_length=30)
-    purpose_ref_uri: str | None = Field(default=None, max_length=500)
-    date_from: datetime
-    date_to: datetime
-    hi_types: list[str] = Field(
-        default=["OPConsultation", "Prescription", "DiagnosticReport", "DischargeSummary"]
-    )
-
-    @field_validator("patient_abha")
-    @classmethod
-    def validate_abha(cls, v: str) -> str:
-        cleaned = v.strip()
-        if any(ch in cleaned for ch in ("<", ">", ";", "'", '"')):
-            raise ValueError("Invalid characters in ABHA address")
-        return cleaned
+TERMINAL = {"DENIED", "REVOKED", "EXPIRED", "FAILED"}
+PURPOSE = {"code": "CAREMGT", "text": "Care Management"}
 
 
 class ConsentNotification(BaseModel):
     consent_request_id: str
-    status: str  # GRANTED, DENIED, REVOKED, EXPIRED
+    status: str
     consent_artefact_id: str | None = None
     signature: str | None = None
 
@@ -90,558 +38,420 @@ class HealthData(BaseModel):
     bundle_data: dict[str, Any]
 
 
-class HIUService:
-    """Health Information User (HIU) orchestrator for ABDM M3 certification."""
+class ConsentRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    encounter_id: UUID
+    purpose_code: Literal["CAREMGT"] = "CAREMGT"
+    date_from: AwareDatetime
+    date_to: AwareDatetime
+    data_erase_at: AwareDatetime
+    hi_types: list[Literal["OPConsultation", "Prescription", "DiagnosticReport", "DischargeSummary"]] = Field(
+        min_length=1, max_length=4)
 
+    @model_validator(mode="after")
+    def bounds(self) -> ConsentRequest:
+        now = datetime.now(UTC)
+        if not (self.date_from < self.date_to <= now < self.data_erase_at <= now + timedelta(days=30)):
+            raise ValueError("Choose a past record period and an expiry within 30 days")
+        if len(set(self.hi_types)) != len(self.hi_types):
+            raise ValueError("Duplicate record types")
+        return self
+
+
+def _id(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 128 or value.strip() != value:
+        raise ABDMError("Invalid HIU reference", http_status=422)
+    return value
+
+
+def _reply(body: dict) -> str:
+    response = body.get("response")
+    return _id(response.get("requestId") if isinstance(response, dict) else None)
+
+
+def _scope() -> tuple[UUID, str, str]:
+    hospital = current_hospital.get()
+    if not hospital or not hospital.get("hiu_id") or hospital["abdm_env"] not in {"SANDBOX", "PRODUCTION"}:
+        raise ABDMError("Verified HIU facility required", http_status=403)
+    return UUID(str(hospital["hospital_id"])), hospital["abdm_env"], hospital["hiu_id"]
+
+
+def _requests():
+    hid, mode, hiu = _scope()
+    return select(Request).where(Request.hospital_id == hid, Request.mode == mode, Request.hiu_id == hiu)
+
+
+async def _request(db: AsyncSession, condition: Any) -> Request:
+    req = await db.scalar(_requests().where(condition).with_for_update())
+    if not req:
+        raise ABDMError("Unknown HIU request", http_status=403)
+    return req
+
+
+async def _pair(db: AsyncSession, condition: Any) -> tuple[Request, Grant]:
+    statement = _requests().add_columns(Grant).join(Grant, Grant.request_id == Request.id).where(
+        Grant.hospital_id == Request.hospital_id, condition).with_for_update()
+    pair = (await db.execute(statement)).one_or_none()
+    if not pair:
+        raise ABDMError("Unknown HIU grant", http_status=403)
+    return pair[0], pair[1]
+
+
+async def _identity(db: AsyncSession, visit: UUID, doctor: UUID) -> dict:
+    hid, _, _ = _scope()
+    row = (await db.execute(text("""
+        SELECT p.id::text AS patient, p.abha_address AS address, p.abha_id AS number,
+               u.full_name AS name, u.registration_number AS registration
+        FROM encounters e JOIN patients p ON p.id=e.patient_id AND p.hospital_id=e.hospital_id
+        JOIN users u ON u.id=e.doctor_id AND u.hospital_id=e.hospital_id
+        WHERE e.hospital_id=:hid AND e.id=:visit AND e.doctor_id=:doctor AND NOT e.is_deleted
+        AND e.status='IN_PROGRESS' AND NOT p.is_deleted AND p.abha_kyc_status='VERIFIED'
+        AND p.abha_verified_at IS NOT NULL AND u.role='DOCTOR' AND u.is_active AND NOT u.is_deleted
+        AND u.is_verified
+    """), {"hid": hid, "visit": visit, "doctor": doctor})).mappings().one_or_none()
+    if not row or not all(v and v.strip() for v in row.values()):
+        raise ABDMError("Assigned verified doctor and verified ABHA required", http_status=403)
+    await m4_evidence.require_exchange(db, "HIU", {str(doctor)})
+    return dict(row)
+
+
+async def _active(db: AsyncSession, req: Request) -> dict:
+    if req.state in TERMINAL or not req.identity_cipher or req.erase_at <= datetime.now(UTC):
+        raise ABDMError("Inactive consent request", http_status=403)
+    identity = await _identity(db, req.encounter_id, req.doctor_id)
+    if unseal(req.identity_cipher) != identity:
+        raise ABDMError("HIU identity changed", http_status=403)
+    return identity
+
+
+def _validate(req: Request, grant: Grant, identity: dict, signed: dict) -> tuple[dict, datetime]:
+    trust = callback_trust.trusted_profile(ABDMMode(req.mode))
+    detail, sig = signed.get("consentDetail"), signed.get("signature")
+    if not trust or not trust.verify_peer:
+        raise ABDMError("Consent trust unavailable", http_status=503)
+    if not isinstance(detail, dict) or not isinstance(sig, str) or not trust.verify_grant(detail, sig):
+        raise ABDMError("Invalid HIU signature", http_status=401)
+    try:
+        permission = detail["permission"]
+        start = datetime.fromisoformat(permission["dateRange"]["from"])
+        end = datetime.fromisoformat(permission["dateRange"]["to"])
+        erase = datetime.fromisoformat(permission["dataEraseAt"])
+        contexts = detail["careContexts"]
+        allowed = (
+            detail["consentId"] == grant.consent_id and detail["patient"]["id"] == identity["address"]
+            and detail["hiu"]["id"] == req.hiu_id and _id(detail["hip"]["id"])
+            and detail.get("consentRequestId", req.gateway_id) == req.gateway_id
+            and detail["purpose"]["code"] == PURPOSE["code"] and permission["accessMode"] == "VIEW"
+            and req.date_from <= start < end <= req.date_to and datetime.now(UTC) < erase <= req.erase_at
+            and isinstance(detail["hiTypes"], list) and detail["hiTypes"]
+            and set(detail["hiTypes"]) <= set(req.hi_types)
+            and isinstance(contexts, list) and contexts
+            and all(_id(c["careContextReference"]) and _id(c["patientReference"]) for c in contexts)
+            and len({c["patientReference"] for c in contexts}) == 1
+        )
+    except (KeyError, TypeError, ValueError):
+        raise ABDMError("Malformed HIU grant", http_status=422) from None
+    if not allowed:
+        raise ABDMError("Consent scope mismatch", http_status=403)
+    return detail, erase
+
+
+def _authorized(req: Request, grant: Grant, identity: dict) -> dict:
+    if (grant.state != "GRANTED" or not grant.signed_cipher or req.state != "NOTIFIED"
+            or grant.erase_at <= datetime.now(UTC)):
+        raise ABDMError("Inactive grant", http_status=403)
+    detail, erase = _validate(req, grant, identity, unseal(grant.signed_cipher))
+    if grant.hip_id != detail["hip"]["id"] or erase != grant.erase_at:
+        raise ABDMError("Grant binding mismatch", http_status=403)
+    return detail
+
+
+class HIUService:
     def __init__(self, client: ABDMClient | None = None) -> None:
-        self.settings = get_abdm_settings()
         self.client = client or ABDMClient()
 
-    # ------------------------------------------------------------------
-    # 1. Initiate Consent Request (`/v0.5/consent-requests/init`)
-    # ------------------------------------------------------------------
-
-    async def create_consent_request(
-        self,
-        db: AsyncSession,
-        request: ConsentRequest,
-        *,
-        requester_name: str = "Consulting Physician",
-        requester_reg: str = "NMC-2018-94021",
-        user_id: str | None = None,
-    ) -> dict[str, Any]:
-        request_id = str(uuid.uuid4())
-        now = datetime.now(UTC)
-        erase_at = now + timedelta(days=30)
-
-        purpose_code = request.purpose_code.upper()
-        purpose_text = PURPOSES.get(purpose_code)
-        if not purpose_text:
-            raise ABDMError("Unsupported consent purpose code", "ABDM-CONSENT-PURPOSE", 422)
-        purpose_ref_uri = request.purpose_ref_uri or f"{self.settings.callback_base_url}/consent-purposes/{purpose_code}"
-        payload = {
-            "requestId": request_id,
-            "timestamp": utc_timestamp_iso(),
-            "consent": {
-                "purpose": {
-                    "text": purpose_text,
-                    "code": purpose_code,
-                    "refUri": purpose_ref_uri,
-                },
-                "patient": {"id": request.patient_abha},
-                "hiu": {"id": self.settings.hiu_id},
-                "requester": {
-                    "name": requester_name,
-                    "identifier": {
-                        "type": "REGNO",
-                        "value": requester_reg,
-                        "system": "https://www.mciindia.org",
-                    },
-                },
-                "hiTypes": request.hi_types,
-                "permission": {
-                    "accessMode": "VIEW",
-                    "dateRange": {
-                        "from": request.date_from.isoformat(),
-                        "to": request.date_to.isoformat(),
-                    },
-                    "dataEraseAt": erase_at.isoformat(),
-                    "frequency": {"unit": "HOUR", "value": 1, "repeats": 0},
-                },
-            },
-        }
-
-        gateway_res = await self.client._make_request(
-            method="POST",
-            endpoint=ABDM_ENDPOINTS["consent_request_init"],
-            data=payload,
-            user_id=user_id,
-        )
-
-        # In MOCK mode, immediately issue a simulated GRANTED consent artefact for end-to-end demo
-        is_mock = self.client.mode == ABDMMode.MOCK
-        consent_artefact_id = f"CONSENT-{uuid.uuid4().hex[:12].upper()}" if is_mock else request_id
-        initial_status = "GRANTED" if is_mock else "REQUESTED"
-
-        record = {
-            "consent_id": consent_artefact_id,
-            "consent_request_id": request_id,
-            "role": "HIU",
-            "patient_abha": request.patient_abha,
-            "purpose_code": purpose_code,
-            "purpose_text": purpose_text,
-            "status": initial_status,
-            "hi_types": request.hi_types,
-            "date_from": request.date_from.isoformat(),
-            "date_to": request.date_to.isoformat(),
-            "data_erase_at": erase_at.isoformat(),
-            "hiu_id": self.settings.hiu_id,
-            "requester_name": requester_name,
-            "abdm_mode": self.client.mode.value,
-            "created_at": now.isoformat(),
-        }
-        try:
-            from app.models.abdm import ABDMConsentArtefact
-
-            db.add(
-                ABDMConsentArtefact(
-                    consent_id=consent_artefact_id,
-                    consent_request_id=request_id,
-                    role="HIU",
-                    patient_abha=request.patient_abha,
-                    purpose_code=purpose_code,
-                    purpose_text=purpose_text,
-                    status=initial_status,
-                    hi_types=request.hi_types,
-                    date_from=request.date_from,
-                    date_to=request.date_to,
-                    data_erase_at=erase_at,
-                    hiu_id=self.settings.hiu_id,
-                    requester_name=requester_name,
-                    requester_user_id=user_id,
-                    signature_verified=is_mock,
-                    artefact_payload=payload,
-                )
-            )
-            await db.flush()
-        except Exception as exc:
-            logger.error("HIU consent persistence failed: %s", exc)
-            raise
-
-        return {
-            **record,
-            "gateway_response": gateway_res,
-            "message": (
-                "Consent artefact simulated as GRANTED (ABDM_ENV=MOCK); ready to fetch Fidelius-encrypted records."
-                if is_mock
-                else "Consent request dispatched to ABDM Consent Manager. Awaiting patient approval on ABHA app."
-            ),
-        }
-
-    # ------------------------------------------------------------------
-    # 2. Consent Approval Callback (`/v0.5/consents/hiu/notify`)
-    # ------------------------------------------------------------------
-
-    async def on_consent_hiu_notify(
-        self,
-        db: AsyncSession,
-        payload: dict[str, Any],
-        raw_body: bytes,
-        signature_header: str | None = None,
-    ) -> dict[str, Any]:
-        req_id = payload.get("requestId") or str(uuid.uuid4())
-        notification = payload.get("notification") or {}
-        consent_req_id = notification.get("consentRequestId") or ""
-        consent_status = str(notification.get("status", "GRANTED")).upper()
-        artefacts = notification.get("consentArtefacts") or []
-
-        is_verified = verify_nha_webhook_signature(
-            payload_bytes=raw_body,
-            signature_header=signature_header,
-            shared_secret=self.settings.abdm_webhook_secret,
-            allow_mock_bypass=(self.client.mode == ABDMMode.MOCK),
-        )
-        if not is_verified and self.client.mode != ABDMMode.MOCK:
-            raise ABDMError(
-                message="Invalid NHA signature on HIU consent notification",
-                error_code="ABDM-SIG-INVALID",
-                http_status=401,
-            )
-
-        await self.client.record_transaction(
-            request_id=req_id,
-            correlation_id=consent_req_id,
-            direction="INBOUND",
-            http_method="POST",
-            endpoint="/api/v1/abdm/v0.5/consents/hiu/notify",
-            http_status=202,
-            payload=payload,
-        )
-
-        artefact_ids = [a.get("id") for a in artefacts if isinstance(a, dict) and a.get("id")]
-        primary_id = artefact_ids[0] if artefact_ids else consent_req_id
-
-        row = None
-        try:
-            from app.models.abdm import ABDMConsentArtefact
-
-            row = (
-                await db.execute(
-                    select(ABDMConsentArtefact).where(
-                        ABDMConsentArtefact.consent_request_id == consent_req_id
-                    )
-                )
-            ).scalar_one_or_none()
-            if row:
-                row.status = consent_status
-                if primary_id:
-                    row.consent_id = primary_id
-                row.signature_verified = is_verified
-                row.signature = str(artefacts[0].get("signature") or "") if artefacts and isinstance(artefacts[0], dict) else None
-                row.artefact_payload = {"notification": notification, "signed_artefacts": artefacts}
-                await db.flush()
-        except Exception as exc:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            logger.debug("HIU consent notify DB update fallback: %s", exc)
-
-        gateway_ack = None
-        fetched = None
-        if self.client.mode != ABDMMode.MOCK:
-            gateway_ack = await self.client._make_request(
-                method="POST", endpoint=ABDM_ENDPOINTS["consent_request_hiu_notify"],
-                data={"requestId": str(uuid.uuid4()), "timestamp": utc_timestamp_iso(),
-                      "acknowledgement": {"status": "OK", "consentRequestId": consent_req_id}},
-                correlation_id=consent_req_id,
-            )
-            if artefact_ids:
-                fetched = await self.client._make_request(
-                    method="POST", endpoint=ABDM_ENDPOINTS["consent_fetch"],
-                    data={"requestId": str(uuid.uuid4()), "timestamp": utc_timestamp_iso(),
-                          "consentRequestId": consent_req_id, "consentArtefactIds": artefact_ids},
-                    correlation_id=consent_req_id,
-                )
-                try:
-                    if row:
-                        row.artefact_payload = {"notification": notification, "signed_artefacts": artefacts, "fetch_response": fetched}
-                        await db.flush()
-                except Exception:
-                    logger.exception("Failed to persist fetched signed consent artefacts")
-
-        return {
-            "status": "ACK",
-            "consent_request_id": consent_req_id,
-            "consent_status": consent_status,
-            "artefact_ids": artefact_ids,
-            "gateway_ack": gateway_ack,
-            "fetch_response": fetched,
-        }
-
-    # ------------------------------------------------------------------
-    # 3. Fetch Health Information (`/v0.5/health-information/cm/request`)
-    # ------------------------------------------------------------------
-
-    async def fetch_health_info(
-        self,
-        db: AsyncSession,
-        consent_artefact_id: str,
-        *,
-        user_id: str | None = None,
-    ) -> dict[str, Any]:
-        consent = await self._find_hiu_consent(db, consent_artefact_id)
-        if not consent:
-            raise ABDMError(
-                message=f"HIU Consent artefact {consent_artefact_id} not found",
-                error_code="ABDM-1005",
-                http_status=404,
-            )
-        if consent["status"] != "GRANTED":
-            raise ABDMError(
-                message=f"Consent status is {consent['status']}; must be GRANTED before fetching HI",
-                error_code="ABDM-1006",
-                http_status=403,
-            )
-
-        # Generate real ephemeral Curve25519 keypair + 32-byte nonce for this HI session
-        hiu_keypair = generate_ephemeral_keypair(ttl_minutes=30)
-        txn_id = str(uuid.uuid4())
-        from app.core.encryption import encrypt_field
-        from app.core.redis_state import get_redis
-        redis_client = await get_redis()
-        key_record = {"private_key_b64": hiu_keypair.private_key_b64, "public_key_b64": hiu_keypair.public_key_b64, "nonce_b64": hiu_keypair.nonce_b64, "expiry_iso": hiu_keypair.expiry_iso, "patient_abha": consent["patient_abha"]}
-        await redis_client.set(f"abdm:hiu:key:{txn_id}", encrypt_field(json.dumps(key_record)), ex=1800)
-
-        payload = {
-            "requestId": str(uuid.uuid4()),
-            "timestamp": utc_timestamp_iso(),
-            "hiRequest": {
-                "consent": {"id": consent_artefact_id},
-                "dateRange": {
-                    "from": consent["date_from"],
-                    "to": consent["date_to"],
-                },
-                "dataPushUrl": f"{self.settings.callback_base_url}/api/v3/health-information/transfer",
-                "keyMaterial": hiu_keypair.to_key_material(),
-            },
-        }
-
-        gateway_res = await self.client._make_request(
-            method="POST",
-            endpoint=ABDM_ENDPOINTS["hi_request"],
-            data=payload,
-            correlation_id=txn_id,
-            user_id=user_id,
-        )
-
-        # In MOCK mode, run a REAL Fidelius ECDH+AES-256-GCM encrypt -> decrypt loop
-        # on NRCeS FHIR R4 bundles so the doctor immediately sees verified decrypted records
-        if self.client.mode == ABDMMode.MOCK:
-            simulated_push = self._build_fidelius_encrypted_mock_push(
-                txn_id=txn_id,
-                patient_abha=consent["patient_abha"],
-                hiu_key_material=hiu_keypair.to_key_material(),
-            )
-            decrypted_result = await self.on_health_information_transfer(simulated_push)
-            return {
-                "transaction_id": txn_id,
-                "consent_artefact_id": consent_artefact_id,
-                "patient_abha": consent["patient_abha"],
-                "status": "RECEIVED_AND_DECRYPTED",
-                "encryption_verified": "FIDELIUS_ECDH_CURVE25519_AES256_GCM",
-                "records_decrypted": decrypted_result["records_decrypted"],
-                "timeline": decrypted_result["timeline"],
-                "abdm_mode": "MOCK",
-            }
-
-        return {
-            "transaction_id": txn_id,
-            "consent_artefact_id": consent_artefact_id,
-            "patient_abha": consent["patient_abha"],
-            "status": "REQUESTED",
-            "encryption_key_algorithm": "ECDH/Curve25519",
-            "gateway_response": gateway_res,
-            "abdm_mode": self.client.mode.value,
-        }
-
-    # ------------------------------------------------------------------
-    # 4. Data Push Receiver & Fidelius Decryption (`/v0.5/health-information/transfer`)
-    # ------------------------------------------------------------------
-
-    async def on_health_information_transfer(
-        self, payload: dict[str, Any]
-    ) -> dict[str, Any]:
-        txn_id = payload.get("transactionId") or ""
-        entries = payload.get("entries") or []
-        sender_key_material = payload.get("keyMaterial") or {}
-
-        await self.client.record_transaction(
-            request_id=str(uuid.uuid4()),
-            correlation_id=txn_id,
-            direction="INBOUND",
-            http_method="POST",
-            endpoint="/api/v1/abdm/v0.5/health-information/transfer",
-            http_status=200,
-            payload={"transactionId": txn_id, "entry_count": len(entries)},
-        )
-
-        from app.core.encryption import decrypt_field
-        from app.core.redis_state import get_redis
-        encrypted = await (await get_redis()).get(f"abdm:hiu:key:{txn_id}")
-        stored = json.loads(decrypt_field(encrypted)) if encrypted else None
-        if not stored:
-            raise ABDMError(
-                message=f"No active HIU ephemeral keypair found for transaction {txn_id}",
-                error_code="ABDM-1007",
-                http_status=400,
-            )
-
-        hiu_keypair = FideliusKeyPair(**{k: stored[k] for k in ("private_key_b64", "public_key_b64", "nonce_b64", "expiry_iso")})
-        patient_abha = stored["patient_abha"]
-        timeline_items: list[dict[str, Any]] = []
-
-        for entry in entries:
-            ciphertext_b64 = entry.get("content") or ""
-            care_context_ref = entry.get("careContextReference") or "EXTERNAL-CONTEXT"
-            if not ciphertext_b64:
-                continue
-
-            plaintext_json = decrypt_fhir_bundle(
-                ciphertext_b64=ciphertext_b64,
-                sender_key_material=sender_key_material,
-                receiver_keypair=hiu_keypair,
-            )
-            bundle = json.loads(plaintext_json)
-            parsed = parse_fhir_bundle_to_timeline(bundle)
-            parsed["care_context_reference"] = care_context_ref
-            parsed["transaction_id"] = txn_id
-            parsed["decryption_cipher"] = "Fidelius ECDH (Curve25519) + AES-256-GCM"
-            timeline_items.append(parsed)
-
-        # Confirm transfer receipt only after all included entries decrypt and
-        # parse successfully; failed crypto leaves the gateway eligible to retry.
+    async def _send(self, endpoint: str, request_id: str, data: dict) -> None:
         await self.client._make_request(
-            method="POST", endpoint=ABDM_ENDPOINTS["hi_notify"],
-            data={"requestId": str(uuid.uuid4()), "timestamp": utc_timestamp_iso(),
-                  "notification": {"transactionId": txn_id, "sessionStatus": "RECEIVED"}},
-            correlation_id=txn_id,
+            method="POST", endpoint=ABDM_ENDPOINTS[endpoint],
+            data={"requestId": request_id, "timestamp": utc_timestamp_iso(), **data},
+            correlation_id=request_id,
         )
 
-        existing = _longitudinal_records.get(tenant_cache_key(patient_abha), [])
-        existing_ids = {item["bundle_id"] for item in existing}
-        for item in timeline_items:
-            if item["bundle_id"] not in existing_ids:
-                existing.insert(0, item)
-        _longitudinal_records[tenant_cache_key(patient_abha)] = existing
-        await (await get_redis()).delete(f"abdm:hiu:key:{txn_id}")
+    async def create_consent_request(self, db: AsyncSession, data: ConsentRequest, actor: UUID) -> dict:
+        hid, mode, hiu = _scope()
+        trust = callback_trust.trusted_profile(self.client.mode)
+        if (not trust or not trust.verify_peer or self.client.settings.abdm_env.value != mode
+                or not callback_trust.trusted_recipient(self.client.mode, hiu, self.client.settings.callback_urls["hi_transfer"])):
+            raise ABDMError("HIU trust unavailable", http_status=503)
+        identity = await _identity(db, data.encounter_id, actor)
+        req = Request(id=uuid4(), hospital_id=hid, mode=mode, hiu_id=hiu, doctor_id=actor,
+                      patient_id=UUID(identity["patient"]), encounter_id=data.encounter_id,
+                      identity_cipher=seal(identity), hi_types=data.hi_types, created_at=datetime.now(UTC),
+                      date_from=data.date_from, date_to=data.date_to, erase_at=data.data_erase_at, state="PENDING")
+        db.add(req)
+        await db.flush()
+        await AuditLogger().log(db, user_id=str(actor), action=AuditAction.CREATE,
+                                entity_type="HIU_REQUEST", entity_id=str(req.id))
+        await self._send("consent_request_init", str(req.id), {"consent": {
+            "purpose": {**PURPOSE, "refUri": self.client.settings.callback_base_url + "/consent-purposes/CAREMGT"},
+            "patient": {"id": identity["address"]}, "hiu": {"id": hiu},
+            "requester": {"name": identity["name"], "identifier": {"type": "REGNO",
+                          "value": identity["registration"], "system": "https://www.mciindia.org"}},
+            "hiTypes": req.hi_types, "permission": {"accessMode": "VIEW",
+                "dateRange": {"from": req.date_from.isoformat(), "to": req.date_to.isoformat()},
+                "dataEraseAt": req.erase_at.isoformat(), "frequency": {"unit": "HOUR", "value": 1, "repeats": 0}},
+        }})
+        return {"request_id": str(req.id), "status": req.state}
 
-        return {
-            "status": "RECEIVED",
-            "transaction_id": txn_id,
-            "patient_abha": patient_abha,
-            "records_decrypted": len(timeline_items),
-            "timeline": existing,
-        }
-
-    # ------------------------------------------------------------------
-    # 5. Query helpers for Doctor EMR Longitudinal Viewer
-    # ------------------------------------------------------------------
-
-    async def list_consents(
-        self, db: AsyncSession, patient_abha: str | None = None
-    ) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        seen: set[str] = set()
+    async def on_init(self, db: AsyncSession, body: dict) -> None:
         try:
-            from app.models.abdm import ABDMConsentArtefact
+            local_id = UUID(_reply(body))
+        except ValueError:
+            raise ABDMError("Invalid HIU initiation reference", http_status=422) from None
+        req = await _request(db, Request.id == local_id)
+        if req.state != "PENDING":
+            raise ABDMError("Initiation already settled", http_status=409)
+        if body.get("error"):
+            req.state, req.identity_cipher = "FAILED", None
+            return
+        info = body.get("consentRequest")
+        gateway_id = _id(info.get("id") if isinstance(info, dict) else None)
+        if await db.scalar(_requests().where(Request.gateway_id == gateway_id)):
+            raise ABDMError("Duplicate gateway request", http_status=409)
+        req.gateway_id, req.state = gateway_id, "REQUESTED"
 
-            q = select(ABDMConsentArtefact).where(
-                ABDMConsentArtefact.role == "HIU",
-                ABDMConsentArtefact.is_deleted == False,
-            )
-            if patient_abha:
-                q = q.where(ABDMConsentArtefact.patient_abha == patient_abha)
-            q = q.order_by(desc(ABDMConsentArtefact.created_at)).limit(30)
-            rows = (await db.execute(q)).scalars().all()
-            for r in rows:
-                seen.add(r.consent_id)
-                results.append(
-                    {
-                        "consent_id": r.consent_id,
-                        "consent_request_id": r.consent_request_id,
-                        "patient_abha": r.patient_abha,
-                        "purpose_code": r.purpose_code,
-                        "purpose_text": r.purpose_text,
-                        "status": r.status,
-                        "hi_types": r.hi_types,
-                        "date_from": r.date_from.isoformat(),
-                        "date_to": r.date_to.isoformat(),
-                        "created_at": r.created_at.isoformat(),
-                    }
-                )
-        except Exception:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
+    async def refresh_status(self, db: AsyncSession, rid: UUID, actor: UUID) -> None:
+        req = await _request(db, (Request.id == rid) & (Request.doctor_id == actor))
+        await _active(db, req)
+        if not req.gateway_id:
+            raise ABDMError("Awaiting initiation", http_status=409)
+        req.status_id = str(uuid4())
+        await self._send("consent_request_status", req.status_id, {"consentRequestId": req.gateway_id})
 
-        return results
+    async def on_status(self, db: AsyncSession, body: dict) -> None:
+        req = await _request(db, Request.status_id == _reply(body))
+        info = body.get("consentRequest")
+        if not isinstance(info, dict) or info.get("id") != req.gateway_id or body.get("error"):
+            raise ABDMError("Unmatched HIU status", http_status=403)
+        req.status_id = None
+        status = info.get("status")
+        if status in ("DENIED", "REVOKED", "EXPIRED"):
+            await self._decide(db, req, status, [])
+        elif status not in ("REQUESTED", "GRANTED", "PENDING"):
+            raise ABDMError("Unknown HIU status", http_status=422)
+        # A status response alone is never evidence of a grant.
 
-    def get_longitudinal_records(self, patient_abha: str) -> list[dict[str, Any]]:
-        return _longitudinal_records.get(tenant_cache_key(patient_abha.strip()), [])
+    async def _decide(self, db: AsyncSession, req: Request, status: str, ids: list[str]) -> None:
+        if req.state in TERMINAL:
+            if status == req.state:
+                return
+            raise ABDMError("Consent already closed", http_status=409)
+        grants = list((await db.scalars(select(Grant).where(
+            Grant.request_id == req.id, Grant.hospital_id == req.hospital_id).with_for_update())).all())
+        if status == "GRANTED":
+            if not ids or req.state not in ("REQUESTED", "NOTIFIED"):
+                raise ABDMError("Missing grant references", http_status=422)
+            await _active(db, req)
+            for cid in ids:
+                if any(g.consent_id == cid for g in grants):
+                    continue
+                if await db.get(Grant, (req.hospital_id, cid)):
+                    raise ABDMError("HIU grant already assigned", http_status=409)
+                grant = Grant(hospital_id=req.hospital_id, request_id=req.id, consent_id=cid,
+                              fetch_id=str(uuid4()), state="PENDING", erase_at=req.erase_at)
+                db.add(grant)
+                await db.flush()
+                await self._send("consent_fetch", grant.fetch_id, {"consentId": cid})
+            req.state = "NOTIFIED"
+        else:
+            if not ids or status == "DENIED":
+                req.state, req.identity_cipher = status, None
+            elif set(ids) - {g.consent_id for g in grants}:
+                raise ABDMError("Unmatched HIU revocation", http_status=403)
+            for g in grants:
+                if (req.state in TERMINAL or g.consent_id in ids) and g.state not in TERMINAL:
+                    await retire(db, g, status)
+        await db.flush()
 
-    async def _find_hiu_consent(
-        self, db: AsyncSession, consent_id: str
-    ) -> dict[str, Any] | None:
-        try:
-            from app.models.abdm import ABDMConsentArtefact
+    async def on_consent_hiu_notify(self, db: AsyncSession, body: dict) -> None:
+        info = body.get("notification")
+        if not isinstance(info, dict) or body.get("error"):
+            raise ABDMError("Invalid HIU notification", http_status=422)
+        req = await _request(db, Request.gateway_id == _id(info.get("consentRequestId")))
+        status = info.get("status")
+        refs = info.get("consentArtefacts", [])
+        if (status not in ("GRANTED", "DENIED", "REVOKED", "EXPIRED") or not isinstance(refs, list)
+                or len(refs) > 100 or any(not isinstance(ref, dict) for ref in refs)):
+            raise ABDMError("Invalid HIU decision", http_status=422)
+        ids = [_id(ref.get("id")) for ref in refs]
+        if "consentId" in info:
+            ids.append(_id(info["consentId"]))
+        if len(ids) != len(set(ids)):
+            raise ABDMError("Duplicate consent IDs", http_status=422)
+        await self._decide(db, req, status, ids)
+        await db.commit()  # A lost ACK can never undo revocation or discard correlation.
+        await self.acknowledge_decision(body)
 
-            row = (
-                await db.execute(
-                    select(ABDMConsentArtefact).where(
-                        ABDMConsentArtefact.consent_id == consent_id
-                    )
-                )
-            ).scalar_one_or_none()
-            if row:
-                return {
-                    "consent_id": row.consent_id,
-                    "patient_abha": row.patient_abha,
-                    "status": row.status,
-                    "date_from": row.date_from.isoformat(),
-                    "date_to": row.date_to.isoformat(),
-                    "hi_types": row.hi_types,
-                }
-        except Exception:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-        return None
+    async def acknowledge_decision(self, body: dict) -> None:
+        await self._send("consent_request_hiu_notify", str(uuid4()), {
+            "acknowledgement": {"status": "OK", "consentRequestId": body["notification"]["consentRequestId"]},
+            "response": {"requestId": body["requestId"]},
+        })
 
-    def _build_fidelius_encrypted_mock_push(
-        self,
-        *,
-        txn_id: str,
-        patient_abha: str,
-        hiu_key_material: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Build 3 NRCeS FHIR R4 Bundles from external HIPs and encrypt with real Fidelius ECDH+AES-GCM."""
-        pat = build_patient_resource(
-            patient_id="pat-ext-001",
-            name=patient_abha.split("@")[0].replace(".", " ").title(),
-            gender="MALE",
-            dob="1991-05-14",
-            abha_id=patient_abha,
-        )
-        # Bundle 1: External Cardiology OP Consult
-        prac1 = build_practitioner_resource("prac-ext-1", "Dr. Vikram Deshmukh, DM (Cardiology)", "MMC-77219")
-        org1 = build_organization_resource("IN2910000123", "Manipal Heart & Multispeciality Institute, Bengaluru", "IN2910000123")
-        enc1 = build_encounter_resource("enc-ext-1", pat["id"], prac1["id"], "COMPLETED", "OPD", "2026-08-14T10:30:00Z")
-        b1 = build_op_consult_bundle(
-            patient=pat,
-            practitioner=prac1,
-            organization=org1,
-            encounter=enc1,
-            conditions=[build_condition_resource("c1", pat["id"], enc1["id"], "I10", "Essential (primary) hypertension")],
-            observations=[build_observation_resource("o1", pat["id"], enc1["id"], "8480-6", "Systolic blood pressure", 146.0, "mmHg")],
-            medications=[build_medication_request("m1", pat["id"], prac1["id"], enc1["id"], "Telmisartan 40mg Tablet", "1 Tab", "OD", 30)],
-            chief_complaint="Routine Hypertension Follow-up",
-        )
+    async def receive_artefact(self, db: AsyncSession, body: dict) -> None:
+        req, grant = await _pair(db, Grant.fetch_id == _reply(body))
+        if grant.state != "PENDING":
+            raise ABDMError("Inactive HIU fetch", http_status=403)
+        if body.get("error"):
+            await retire(db, grant, "FAILED")
+            return
+        signed = body.get("consent")
+        if signed is None:
+            artefacts = body.get("consentArtefacts")
+            if isinstance(artefacts, list) and len(artefacts) == 1:
+                signed = artefacts[0]
+        if not isinstance(signed, dict) or ("status" in signed and signed["status"] != "GRANTED"):
+            raise ABDMError("Expected one signed grant", http_status=422)
+        detail, erase = _validate(req, grant, await _active(db, req), signed)
+        grant.hip_id, grant.erase_at, grant.state = detail["hip"]["id"], erase, "GRANTED"
+        grant.signed_cipher = seal({"consentDetail": detail, "signature": signed["signature"]})
+        await AuditLogger().log(db, action=AuditAction.UPDATE, entity_type="HIU_GRANT",
+                                entity_id=str(req.id), new_value={"state": grant.state})
 
-        # Bundle 2: External Diagnostic Lab Report
-        prac2 = build_practitioner_resource("prac-ext-2", "Dr. Meera Nair, MD (Pathology)", "KMC-55102")
-        org2 = build_organization_resource("IN2910000456", "SRL National Reference Diagnostics, Bengaluru", "IN2910000456")
-        enc2 = build_encounter_resource("enc-ext-2", pat["id"], prac2["id"], "COMPLETED", "OPD", "2026-09-22T08:15:00Z")
-        obs_hba1c = build_observation_resource("o2", pat["id"], enc2["id"], "4548-4", "Hemoglobin A1c (HbA1c)", 7.6, "%")
-        obs_chol = build_observation_resource("o3", pat["id"], enc2["id"], "2093-3", "Total Cholesterol", 224.0, "mg/dL")
-        diag = build_diagnostic_report_resource(
-            "dr-ext-1",
-            pat["id"],
-            enc2["id"],
-            "Glycemic & Lipid Metabolic Panel",
-            "Elevated HbA1c (7.6%) and borderline hypercholesterolemia. Recommend lifestyle + Metformin review.",
-            [obs_hba1c["id"], obs_chol["id"]],
-            issued="2026-09-22T14:00:00Z",
-        )
-        b2 = build_diagnostic_report_bundle(
-            patient=pat,
-            practitioner=prac2,
-            organization=org2,
-            encounter=enc2,
-            report=diag,
-            observations=[obs_hba1c, obs_chol],
-        )
+    async def fetch_health_info(self, db: AsyncSession, cid: str, visit: UUID, actor: UUID) -> dict:
+        req, grant = await _pair(db, Grant.consent_id == cid)
+        if req.doctor_id != actor or req.encounter_id != visit:
+            raise ABDMError("HIU viewer mismatch", http_status=403)
+        detail = _authorized(req, grant, await _active(db, req))
+        if grant.received_at or (grant.key_expiry and grant.key_expiry > datetime.now(UTC)):
+            raise ABDMError("Exchange already requested", http_status=409)
+        if grant.page_count or grant.txn:
+            raise ABDMError("Incomplete exchange expired. Request fresh consent", http_status=409)
+        url = self.client.settings.callback_urls["hi_transfer"]
+        if not callback_trust.trusted_recipient(self.client.mode, req.hiu_id, url):
+            raise ABDMError("Unverified HIU receiver", http_status=503)
+        pair = generate_ephemeral_keypair()
+        grant.exchange_id, grant.txn = str(uuid4()), None
+        grant.key_cipher = seal(asdict(pair))
+        grant.key_expiry = min(datetime.fromisoformat(pair.expiry_iso), grant.erase_at)
+        await db.flush()
+        await self._send("hi_request", grant.exchange_id, {"hiRequest": {
+            "consent": {"id": cid}, "dateRange": detail["permission"]["dateRange"],
+            "dataPushUrl": url, "keyMaterial": pair.to_key_material(),
+        }})
+        return {"status": "REQUESTED", "request_id": grant.exchange_id}
 
-        # Bundle 3: External IPD Discharge Summary
-        prac3 = build_practitioner_resource("prac-ext-3", "Dr. Arvind Menon, MS (General Surgery)", "KMC-31890")
-        org3 = build_organization_resource("IN2910000789", "Apollo Tertiary Care Centre, Bengaluru", "IN2910000789")
-        enc3 = build_encounter_resource("enc-ext-3", pat["id"], prac3["id"], "COMPLETED", "IPD", "2026-06-02T09:00:00Z")
-        b3 = build_discharge_summary_bundle(
-            patient=pat,
-            practitioner=prac3,
-            organization=org3,
-            encounter=enc3,
-            conditions=[build_condition_resource("c3", pat["id"], enc3["id"], "K35.80", "Acute Appendicitis - Post Laparoscopic Appendectomy")],
-            medications=[build_medication_request("m3", pat["id"], prac3["id"], enc3["id"], "Cefuroxime 500mg Tablet", "1 Tab", "BD", 5)],
-            summary_text="Uncomplicated laparoscopic appendectomy performed. Post-op recovery uneventful. Afebrile at discharge.",
-        )
+    async def on_request(self, db: AsyncSession, body: dict) -> None:
+        req, grant = await _pair(db, Grant.exchange_id == _reply(body))
+        _authorized(req, grant, await _active(db, req))
+        if grant.txn or not grant.key_cipher or not grant.key_expiry or grant.key_expiry <= datetime.now(UTC):
+            raise ABDMError("Inactive exchange", http_status=409)
+        if body.get("error"):
+            grant.key_cipher = grant.exchange_id = grant.key_expiry = None
+            return
+        info = body.get("hiRequest")
+        if not isinstance(info, dict) or info.get("sessionStatus") != "ACKNOWLEDGED":
+            raise ABDMError("Invalid transfer acknowledgement", http_status=422)
+        txn = _id(info.get("transactionId"))
+        if await db.scalar(select(Grant).where(Grant.hospital_id == req.hospital_id, Grant.txn == txn)):
+            raise ABDMError("Transaction already bound", http_status=409)
+        grant.txn = txn
 
-        hip_keypair = generate_ephemeral_keypair()
-        entries = []
-        for idx, bundle in enumerate([b1, b2, b3], start=1):
-            cipher_b64, hip_keypair = encrypt_fhir_bundle(
-                plaintext_json=json.dumps(bundle),
-                receiver_key_material=hiu_key_material,
-                sender_keypair=hip_keypair,
-            )
-            entries.append(
-                {
-                    "careContextReference": f"EXT-CARE-CTX-00{idx}",
-                    "content": cipher_b64,
-                    "media": "application/fhir+json",
-                }
-            )
+    async def transfer(self, db: AsyncSession, body: dict, raw: bytes, headers: Mapping[str, str]) -> None:
+        trust = callback_trust.trusted_profile(self.client.mode)
+        if not trust or not trust.verify_peer:
+            raise ABDMError("Independent HIP verification unavailable", http_status=503)
+        req, grant = await _pair(db, Grant.txn == _id(body.get("transactionId")))
+        if not grant.hip_id or not trust.verify_peer(grant.hip_id, raw, headers):
+            raise ABDMError("Unverified HIP delivery", http_status=401)
+        identity = await _active(db, req)
+        detail = _authorized(req, grant, identity)
+        n, count = body.get("pageNumber"), body.get("pageCount")
+        if (type(n) is not int or type(count) is not int or not 0 <= n < count <= 100
+                or grant.page_count not in (None, count)):
+            raise ABDMError("Invalid page bounds", http_status=422)
+        key = (grant.hospital_id, grant.consent_id)
+        digest = hashlib.sha256(json.dumps({k: v for k, v in body.items() if k not in ("timestamp", "requestId")},
+                                           sort_keys=True).encode()).hexdigest()
+        existing = await db.get(Page, (*key, n))
+        pages = select(Page).where(Page.hospital_id == key[0], Page.consent_id == key[1])
+        if existing:
+            if existing.digest != digest:
+                raise ABDMError("Conflicting transfer replay", http_status=409)
+        else:
+            if not grant.key_cipher or not grant.key_expiry or grant.key_expiry <= datetime.now(UTC):
+                raise ABDMError("Transfer key expired", http_status=403)
+            record = receive_page(body, FideliusKeyPair(**unseal(grant.key_cipher)), identity, detail)
+            doc_hash = hashlib.sha256(record["bundle_id"].encode()).hexdigest()
+            if await db.scalar(pages.where(Page.document_hash == doc_hash)):
+                raise ABDMError("Duplicate document", http_status=409)
+            grant.page_count = count
+            db.add(Page(hospital_id=key[0], consent_id=key[1], page_no=n, digest=digest,
+                        document_hash=doc_hash, record_cipher=seal(record)))
+            await db.flush()
+        stored = (await db.scalars(pages)).all()
+        if len(stored) < count:
+            return
+        if not grant.received_at:
+            grant.received_at, grant.key_cipher = datetime.now(UTC), None
+            await AuditLogger().log(db, action=AuditAction.CREATE, entity_type="HIU_RECEIPT",
+                                    entity_id=str(req.id), new_value={"pages": count})
+        refs = sorted({unseal(p.record_cipher)["care_context_reference"] for p in stored if p.record_cipher})
+        notice = {"consentId": grant.consent_id, "transactionId": grant.txn,
+                  "doneAt": grant.received_at.isoformat(), "notifier": {"type": "HIU", "id": req.hiu_id},
+                  "statusNotification": {"sessionStatus": "RECEIVED", "hipId": grant.hip_id,
+                                         "statusResponses": [{"careContextReference": ref, "hiStatus": "OK"}
+                                                             for ref in refs]}}
+        await db.commit()
+        await self._send("hi_notify", str(uuid4()), {"notification": notice})
 
-        return {
-            "pageNumber": 1,
-            "pageCount": 1,
-            "transactionId": txn_id,
-            "entries": entries,
-            "keyMaterial": hip_keypair.to_key_material(),
-        }
+    async def viewer(self, db: AsyncSession, visit: UUID, actor: UUID, records: bool) -> list[dict]:
+        hid, _, _ = _scope()
+        trust = callback_trust.trusted_profile(self.client.mode)
+        if not trust or not trust.verify_peer or self.client.settings.abdm_env != self.client.mode:
+            raise ABDMError("HIU trust unavailable", http_status=503)
+        await expire_due(db, hid)
+        identity = await _identity(db, visit, actor)
+        rows = (await db.execute(_requests().add_columns(Grant).outerjoin(
+            Grant, (Grant.request_id == Request.id) & (Grant.hospital_id == hid)
+        ).where(Request.doctor_id == actor, Request.encounter_id == visit,
+                Request.patient_id == UUID(identity["patient"])).order_by(Request.created_at.desc()))).all()
+        result: list[dict] = []
+        for req, grant in rows:
+            if req.identity_cipher and unseal(req.identity_cipher) != identity:
+                continue
+            detail = None
+            if grant and grant.state == "GRANTED":
+                detail = _authorized(req, grant, identity)
+            if records:
+                if not detail or not grant or not grant.received_at:
+                    continue
+                pages = (await db.scalars(select(Page).where(
+                    Page.hospital_id == hid, Page.consent_id == grant.consent_id,
+                    Page.record_cipher.is_not(None)).order_by(Page.page_no))).all()
+                if len(pages) == grant.page_count:
+                    result.extend({**unseal(p.record_cipher), "erase_at": grant.erase_at.isoformat(),
+                                   "consent_id": grant.consent_id} for p in pages if p.record_cipher)
+                continue
+            transfer = "READY"
+            if grant and grant.received_at:
+                transfer = "RECEIVED"
+            elif grant and grant.key_cipher:
+                transfer = "RECEIVING" if grant.txn else "REQUESTED"
+            elif grant and (grant.page_count or grant.txn):
+                transfer = "INCOMPLETE"
+            result.append({"request_id": str(req.id), "consent_id": grant.consent_id if grant else None,
+                           "status": grant.state if grant else req.state, "transfer": transfer,
+                           "hip_id": grant.hip_id if grant else None, "purpose_text": PURPOSE["text"],
+                           "hi_types": detail["hiTypes"] if detail else req.hi_types,
+                           "date_range": detail["permission"]["dateRange"] if detail else {
+                               "from": req.date_from.isoformat(), "to": req.date_to.isoformat()},
+                           "erase_at": (grant.erase_at if grant else req.erase_at).isoformat()})
+        if records and result:
+            await AuditLogger().log(db, action=AuditAction.READ, user_id=str(actor), entity_type="HIU_VIEW",
+                                    entity_id=str(visit), new_value={"documents": len(result)})
+            result.sort(key=lambda r: datetime.fromisoformat(r["date"]), reverse=True)
+        return result
 
 
 hiu_service = HIUService()

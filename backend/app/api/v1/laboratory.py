@@ -137,6 +137,11 @@ async def verify_lab_results(
     results = await lab_service.verify_results(
         db, order_id, verifier_id=current_user["user_id"], remarks=body.remarks
     )
+    await (await get_audit_logger()).log(
+        db, user_id=current_user["user_id"], action=AuditAction.UPDATE,
+        entity_type="LabOrder", entity_id=order_id,
+        new_value={"status": "VERIFIED", "result_count": len(results)},
+    )
     return [LabResultResponse.model_validate(r) for r in results]
 
 

@@ -8,10 +8,12 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.abdm import m1_identity
 from app.abdm.availability import require_abdm_enabled
 from app.core.audit import AuditAction, get_audit_logger
 from app.core.encryption import decrypt_field, encrypt_field
 from app.core.redis_state import get_redis
+from app.core.tenant_context import current_hospital
 from app.models.abdm import ABDMShareProfile
 from app.schemas.patient import PRIVACY_NOTICE_VERSION, PatientCreate
 from app.services.patient_service import patient_service, phone_digits
@@ -22,11 +24,21 @@ ACTIVE = "PENDING_CHECKIN"
 async def register_with_consent(db: AsyncSession, data: PatientCreate, user: dict):
     if data.abha_id or data.abha_address or data.share_profile_id:
         require_abdm_enabled()
+        if not data.share_profile_id:
+            raise HTTPException(409, "Use a fresh Scan & Share or register without ABHA and verify separately")
+        if "ABDM_LINK" not in user.get("permissions", []):
+            raise HTTPException(403, "ABHA linking permission required")
     source = None
     if data.share_profile_id:
         source = await find_profile(db, user["hospital_id"], data.share_profile_id, lock=True)
         if not matches_registration(source, data):
             raise HTTPException(409, "Scan the patient’s ABHA again or review the shared identifiers")
+        dob = (await read_autofill(source, user["hospital_id"]))["fields"].get("date_of_birth")
+        if (not dob or not m1_identity.demographics_match(data, source.patient_name, source.gender,
+                                                         date.fromisoformat(dob))):
+            raise HTTPException(409, "Shared name, date of birth and gender must match. Rescan or register without ABHA.")
+        if await m1_identity.matched_patient(db, user["hospital_id"], data.abha_id, data.abha_address or ""):
+            raise HTTPException(409, "ABHA already registered. Search for the existing hospital patient.")
     patient = await patient_service.register_patient(db, data, user["hospital_id"])
     await patient_service.record_privacy_consent(db, patient, data)
     if source:
@@ -44,7 +56,11 @@ def redis_key(hospital: str, profile_id: str) -> str:
 
 
 def active_profiles(hospital: str):
+    context = current_hospital.get() or {}
     return select(ABDMShareProfile).where(
+        ABDMShareProfile.source_mode.in_(["SANDBOX", "PRODUCTION"]),
+        ABDMShareProfile.source_mode == context.get("abdm_env"),
+        ABDMShareProfile.hip_id == context.get("hip_id"),
         ABDMShareProfile.hospital_id == hospital,
         ABDMShareProfile.status == ACTIVE,
         ABDMShareProfile.patient_id.is_(None),
@@ -81,7 +97,7 @@ async def find_profile(
 def matches_registration(profile: ABDMShareProfile, data: PatientCreate) -> bool:
     return bool(
         data.abha_address and data.abha_address == profile.abha_address.lower()
-        and (not profile.abha_number or data.abha_id == profile.abha_number.replace("-", ""))
+        and data.abha_id == (profile.abha_number.replace("-", "") if profile.abha_number else None)
     )
 
 
@@ -127,7 +143,7 @@ async def read_autofill(profile: ABDMShareProfile, hospital: str) -> dict:
     details = {
         "first_name": words[0] if words else "",
         "last_name": words[1] if len(words) > 1 else "",
-        "gender": {"M": "MALE", "F": "FEMALE", "O": "OTHER"}.get(gender, gender),
+        "gender": {"M": "MALE", "F": "FEMALE", "O": "OTHER", "U": "UNDISCLOSED", "T": "OTHER", "D": "UNDISCLOSED"}.get(gender, gender),
         "abha_id": profile.abha_number.replace("-", "") if profile.abha_number else None,
         "abha_address": profile.abha_address.lower(),
     }

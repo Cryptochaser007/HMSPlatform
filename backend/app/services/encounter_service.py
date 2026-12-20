@@ -5,8 +5,9 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 from redis.exceptions import RedisError
-from sqlalchemy import func, select, text
+from sqlalchemy import Select, and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import with_expression
 
 from app.core.rbac import Role
 from app.core.redis_state import get_redis
@@ -86,6 +87,17 @@ class EncounterService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Encounter not found")
         return encounter
 
+    @staticmethod
+    def _with_doctor_name(query: Select[tuple[Encounter]]) -> Select[tuple[Encounter]]:
+        # Preserve the token if its doctor is no longer visible. The assignment is
+        # historical, so a doctor who is currently inactive can still be named.
+        return query.outerjoin(User, and_(
+            User.id == Encounter.doctor_id,
+            User.hospital_id == Encounter.hospital_id,
+            User.role == Role.DOCTOR,
+            User.is_deleted.is_(False),
+        )).options(with_expression(Encounter.doctor_name, User.full_name))
+
     async def list_encounters(
         self,
         db: AsyncSession,
@@ -116,7 +128,7 @@ class EncounterService:
         total = (await db.execute(count_q)).scalar() or 0
 
         query = query.order_by(Encounter.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
-        result = await db.execute(query)
+        result = await db.execute(self._with_doctor_name(query))
         items = result.scalars().all()
 
         return {"items": items, "total": total, "page": page, "page_size": page_size}
@@ -139,6 +151,8 @@ class EncounterService:
 
     async def start_consultation(self, db: AsyncSession, encounter_id: str, doctor_id: str) -> Encounter:
         encounter = await self.get_encounter(db, encounter_id, lock=True)
+        if encounter.status == EncounterStatus.IN_PROGRESS:
+            return encounter
         if encounter.status != EncounterStatus.CHECKED_IN:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -197,7 +211,7 @@ class EncounterService:
         """Get OPD queue for a department, ordered by priority and token."""
         today = datetime.now(OPD_TIMEZONE).date()
         result = await db.execute(
-            select(Encounter)
+            self._with_doctor_name(select(Encounter))
             .where(
                 Encounter.department == department,
                 Encounter.encounter_type == EncounterType.OPD,
@@ -218,7 +232,7 @@ class EncounterService:
                 "token_number": enc.token_number,
                 "patient_id": enc.patient_id,
                 "patient_name": "—",  # Filled by API layer after decryption
-                "doctor_name": "—",
+                "doctor_name": enc.doctor_name or "—",
                 "department": enc.department,
                 "status": enc.status.value if hasattr(enc.status, "value") else enc.status,
                 "check_in_time": enc.check_in_time,

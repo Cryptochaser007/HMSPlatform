@@ -7,12 +7,11 @@ from pathlib import Path
 backend_dir = Path(__file__).resolve().parent.parent / "backend"
 sys.path.insert(0, str(backend_dir))
 
-from sqlalchemy.dialects import postgresql
-from sqlalchemy.schema import CreateTable, CreateIndex
-
-from app.core.database import Base
 # Import all models to register them in Base.metadata
 import app.models  # noqa: F401
+from app.core.database import Base
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateIndex, CreateTable
 
 
 def generate_ddl() -> str:

@@ -3,10 +3,10 @@
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app.models.billing import BillItemType, BillType, PaymentMethod
 from app.models.ipd import Payer
@@ -42,16 +42,46 @@ class TariffResponse(TariffInput):
     id: UUID
 
 
+class ConsultationRateInput(BaseModel):
+    doctor_id: UUID | None = None
+    unit_price: Money
+    gst_percentage: Percentage
+    hsn_sac_code: str | None = Field(None, max_length=20, pattern=r"^[0-9]+$")
+    is_active: bool = True
+
+
+class ConsultationRateResponse(BaseModel):
+    configured: TariffResponse | None
+    effective: TariffResponse | None
+    effective_scope: Literal["DOCTOR", "DEPARTMENT", "HOSPITAL"] | None
+
+
 class BillItemCreate(BaseModel):
     item_type: BillItemType
     description: Description
     quantity: int = Field(1, ge=1, le=100000)
-    unit_price: Money
+    unit_price: Money = Decimal(0)
     discount_percent: Percentage = Decimal(0)
     tax_percent: Percentage = Decimal(0)
     reference_id: UUID | None = None
     hsn_sac_code: str | None = Field(None, max_length=20, pattern=r"^[0-9]+$")
     department: BillType | None = None
+    catalog_type: Literal["TARIFF", "LAB_TEST", "DRUG_BATCH"] | None = None
+    catalog_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def require_price_source(self) -> "BillItemCreate":
+        if (self.catalog_type is None) != (self.catalog_id is None):
+            raise ValueError("Catalog type and ID must be provided together")
+        if self.catalog_id is None and (
+            self.item_type != BillItemType.OTHER or "unit_price" not in self.model_fields_set
+        ):
+            raise ValueError("Select a catalog entry or enter a price for an ad-hoc charge")
+        return self
+
+
+class UPISettings(BaseModel):
+    upi_vpa: str | None = Field(None, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9.-]*$")
 
 
 class BillCreate(BaseModel):
@@ -97,6 +127,9 @@ class BillResponse(BaseModel):
     notes: str | None = None
     items: list[BillItemResponse] = Field(default_factory=list)
     created_at: datetime
+    visit_at: datetime | None = None
+    visit_doctor: str | None = None
+    visit_department: str | None = None
     patient_name: str | None = None
     uhid: str | None = None
     paid_amount: Decimal = Decimal(0)

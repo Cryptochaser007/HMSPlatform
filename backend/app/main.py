@@ -98,6 +98,7 @@ app.add_middleware(
         "REQUEST-ID",
         "TIMESTAMP",
         "X-CSRF-Token",
+        "Idempotency-Key",
         "X-HIU-ID",
         "X-LINK-TOKEN",
         "X-ABDM-Signature",
@@ -144,8 +145,10 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
 async def health_check() -> dict[str, Any]:
     """Perform health checks on database and ABDM adapter readiness (WASA-safe)."""
     from app.abdm.config import get_abdm_settings
+    from app.core.security import _get_redis
 
     abdm_cfg = get_abdm_settings()
+    redis_ready = await _get_redis() is not None
     db_health = await check_db_health()
     db_status = db_health["database"]
     if not settings.DEBUG and db_status != "connected":
@@ -154,6 +157,8 @@ async def health_check() -> dict[str, Any]:
         "status": db_health["status"],
         "version": settings.VERSION,
         "database": db_status,
+        "redis": "connected" if redis_ready else "unavailable",
+        "abdm_enabled": settings.ABDM_ENABLED,
         "tables_initialized": db_health.get("tables_initialized", False),
         "environment": settings.ENVIRONMENT,
         "abdm_env": abdm_cfg.abdm_env.value,

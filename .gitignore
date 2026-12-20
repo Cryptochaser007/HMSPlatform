@@ -32,8 +32,26 @@ ENV/
 
 # Environment variables
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+
+# Private credentials and keys
+.aws/
+.ssh/
+.netrc
+.pgpass
+*.pem
+*.key
+*.ppk
+*.p12
+*.pfx
+*.agekey
+id_dsa
+id_ecdsa
+id_ecdsa_sk
+id_ed25519
+id_ed25519_sk
+id_rsa
 
 # IDEs & Editors
 .vscode/
@@ -53,6 +71,20 @@ htmlcov/
 postgres_data/
 redis_data/
 orthanc_data/
+/supabase/.temp/
+/supabase/.branches/
+backups/
+*backup*.sql
+*dump*.sql
+*.sql.gz
+*.sql.zip
+*.dump
+*.backup
+*.bak
+*.age
+/schema.sql
+/roles.sql
+/data.sql
 
 # OS artifacts
 .DS_Store
@@ -72,4 +104,3 @@ yarn-error.log*
 
 
 .vercel
-!.env.example

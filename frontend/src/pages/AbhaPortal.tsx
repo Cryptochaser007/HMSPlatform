@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { abdmApi, patientsApi } from '../services/api';
-import { AbhaProfile, AbdmStatus, AbdmShareProfile } from '../types';
+import { abdmApi } from '../services/api';
+import { registrationApi, type RegisteredPatient } from '../api';
+import { evidenceLabel, identityPreview, type IdentityPreview } from '../components/patients/abhaEvidence';
+import { AbdmStatus, AbdmShareProfile } from '../types';
 import {
   ShieldCheck,
   CreditCard,
@@ -30,7 +32,8 @@ export const AbhaPortal: React.FC = () => {
       const res = await abdmApi.getShareQueue();
       setShareQueue(res.items || []);
     } catch {
-      // ignore if unauthenticated or offline
+      setShareQueue([]);
+      setSuccessNotice('Unable to load the counter. Refresh to try again.')
     } finally {
       setShareLoading(false);
     }
@@ -59,7 +62,7 @@ export const AbhaPortal: React.FC = () => {
           },
         },
       });
-      await loadShareQueue();
+      setSuccessNotice('Simulation completed. No check-in or patient was created.');
     } catch (err: any) {
       alert(err.response?.data?.detail || 'Failed to simulate Scan & Share');
     } finally {
@@ -77,7 +80,7 @@ export const AbhaPortal: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
-  const [generatedProfile, setGeneratedProfile] = useState<AbhaProfile | null>(null);
+  const [generatedProfile, setGeneratedProfile] = useState<IdentityPreview | null>(null);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [selectedAddress, setSelectedAddress] = useState('');
 
@@ -104,11 +107,47 @@ export const AbhaPortal: React.FC = () => {
   const [searchAbhaId, setSearchAbhaId] = useState('');
   const [verifyLoading, setVerifyLoading] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
-  const [verifiedProfile, setVerifiedProfile] = useState<AbhaProfile | null>(null);
+  const [verifiedProfile, setVerifiedProfile] = useState<IdentityPreview | null>(null);
   const [verifyTxnId, setVerifyTxnId] = useState('');
   const [verifyOtpInput, setVerifyOtpInput] = useState('');
   const [verifyStep, setVerifyStep] = useState<1 | 2>(1);
   const [verifyIdentifier, setVerifyIdentifier] = useState('');
+
+  const [uhid, setUhid] = useState('');
+  const [target, setTarget] = useState<RegisteredPatient | null>(null);
+  const [loginConsent, setLoginConsent] = useState(false);
+  const simulated = abdmStatus?.abdm_env === 'MOCK';
+
+  function resetVerification() {
+    setVerifiedProfile(null);
+    setVerifyStep(1);
+    setVerifyIdentifier('');
+    setVerifyTxnId('');
+    setVerifyOtpInput('');
+    setLoginConsent(false);
+    setSuccessNotice(null);
+    setTarget(null);
+    setUhid('');
+  }
+
+  async function linkProfile() {
+    if (!target || !verifiedProfile?.verification_id || verifyLoading || verifyMode !== 'aadhaar') return;
+    setVerifyLoading(true);
+    setVerifyError(null);
+    try {
+      const result = await abdmApi.linkPatient({
+        patient_id: target.id, verification_id: verifiedProfile.verification_id,
+        abha_number: verifiedProfile.health_id_number, abha_address: verifiedProfile.health_id,
+      });
+      resetVerification();
+      setSuccessNotice('ABHA linked to UHID ' + result.uhid);
+    } catch {
+      resetVerification();
+      setVerifyError('Link not confirmed. Review the hospital record and verify again.');
+    } finally {
+      setVerifyLoading(false);
+    }
+  }
 
   // Countdown timer for resend OTP
   useEffect(() => {
@@ -144,16 +183,17 @@ export const AbhaPortal: React.FC = () => {
 
     setLoading(true);
     try {
-      const res = await abdmApi.generateAadhaarOtp(rawAadhaar);
-      const generatedTxn = res.txnId || res.txn_id || `txn-${Date.now()}`;
+      const res = await abdmApi.generateAadhaarOtp(rawAadhaar, consentAgreed);
+      const generatedTxn = res.txnId || res.txn_id;
+      if (!generatedTxn) throw new Error("OTP request incomplete");
+      setAadhaar("");
       setTxnId(generatedTxn);
       setSuccessNotice(res.message || 'OTP successfully dispatched to mobile linked with Aadhaar.');
       setStep(2);
       setResendCountdown(60);
       setResendCount(0);
     } catch (err: any) {
-      console.error('OTP Gen error:', err);
-      setError(err.response?.data?.detail || err.message || 'Failed to send Aadhaar OTP. Try again.');
+      setError('Could not request the OTP. Review the details and try again.');
     } finally {
       setLoading(false);
     }
@@ -187,45 +227,30 @@ export const AbhaPortal: React.FC = () => {
     setLoading(true);
     try {
       const res = await abdmApi.verifyAadhaarOtp(txnId, otp);
-      const profile: AbhaProfile = {
-        health_id: res.healthId || 'arun.kumar@abdm',
-        health_id_number: res.healthIdNumber || '91-4829-1029-4721',
-        name: res.name || 'Arun Kumar',
-        first_name: res.firstName,
-        last_name: res.lastName,
-        gender: res.gender || 'MALE',
-        year_of_birth: res.yearOfBirth || 1991,
-        month_of_birth: res.monthOfBirth || 5,
-        day_of_birth: res.dayOfBirth || 14,
-        mobile: res.mobile || '9876543210',
-        address: res.address || 'Flat 402, Shanti Vihar, Indiranagar',
-        district: res.districtName || 'Bengaluru Urban',
-        state: res.stateName || 'Karnataka',
-        pincode: res.pincode || '560038',
-        kycVerified: true,
-      };
-
+      const profile = identityPreview(res);
+      setOtp('');
+      setSuggestions([]);
       setGeneratedProfile(profile);
       setSelectedAddress(profile.health_id);
       setStep(3);
-      setSuccessNotice('Aadhaar authenticated! ABHA Digital Health Account created.');
-
-      // Fetch ABHA suggestions (CRT_ABHA_112)
+      setSuccessNotice(evidenceLabel(profile) + '. Review the returned profile before continuing.');
       try {
-        const suggRes = await abdmApi.getAddressSuggestions(txnId);
-        if (suggRes.abhaAddressList && suggRes.abhaAddressList.length > 0) {
-          setSuggestions(suggRes.abhaAddressList);
-        }
+        const { abhaAddressList } = await abdmApi.getAddressSuggestions(txnId);
+        setSuggestions(abhaAddressList ?? []);
       } catch {
-        setSuggestions([
-          `arun.kumar@${abdmStatus?.x_cm_id || 'sbx'}`,
-          `arunkumar1991@${abdmStatus?.x_cm_id || 'sbx'}`,
-          `arun.k.91@${abdmStatus?.x_cm_id || 'sbx'}`,
-        ]);
+        setSuggestions([]);
       }
     } catch (err: any) {
-      console.error('Verify error:', err);
-      setError(err.response?.data?.detail || err.message || 'Invalid or expired OTP.');
+      setOtp('');
+      if ([400,422].includes(err.response?.status)) {
+        setError('Check the OTP or cancel this request to start over.');
+        return;
+      }
+      setStep(1);
+      setTxnId('');
+      setConsentAgreed(false);
+      setSuccessNotice(null);
+      setError('Verification did not complete. Review the details and request a fresh OTP.');
     } finally {
       setLoading(false);
     }
@@ -251,21 +276,11 @@ export const AbhaPortal: React.FC = () => {
         ...demoForm,
         aadhaar_number: rawAadhaar,
       });
-      const profile: AbhaProfile = {
-        health_id: res.healthId || `demo.patient@${abdmStatus?.x_cm_id || 'sbx'}`,
-        health_id_number: res.healthIdNumber || '91-4829-1029-4721',
-        name: demoForm.name,
-        gender: demoForm.gender,
-        year_of_birth: parseInt(demoForm.date_of_birth.split('-')[0] || '1990'),
-        mobile: demoForm.mobile,
-        address: demoForm.address,
-        pincode: demoForm.pincode,
-        kycVerified: true,
-      };
+      const profile = identityPreview(res);
       setGeneratedProfile(profile);
       setSelectedAddress(profile.health_id);
       setStep(3);
-      setSuccessNotice('ABHA successfully created via Aadhaar Demographic Authentication (Offline Mode).');
+      setSuccessNotice('Simulation only. No identity has been linked.');
     } catch (err: any) {
       setError(err.response?.data?.detail || 'Demographic authentication failed.');
     } finally {
@@ -285,10 +300,14 @@ export const AbhaPortal: React.FC = () => {
 
     setVerifyLoading(true);
     try {
-      const profile = await abdmApi.getAbhaProfile(searchAbhaId.trim());
-      setVerifiedProfile(profile);
+      if (simulated) {
+        const profile = await abdmApi.getAbhaProfile(searchAbhaId.trim());
+        setVerifiedProfile({ ...profile, abdm_mode: 'MOCK', kycVerified: false });
+      } else {
+        const result = await abdmApi.searchAbhaAddress(searchAbhaId.trim());
+        setSuccessNotice(result.status === 'ACTIVE' ? 'Address found. Use OTP to verify ownership.' : 'No active result confirmed.');
+      }
     } catch (err: any) {
-      console.error('ABHA search error:', err);
       setVerifyError(
         err.response?.data?.detail || 'ABHA account not found on ABDM registry. Check ID and try again.'
       );
@@ -303,6 +322,17 @@ export const AbhaPortal: React.FC = () => {
     setVerifyError(null);
     setVerifyLoading(true);
     try {
+      setVerifiedProfile(null);
+      setSuccessNotice(null);
+      if (!loginConsent) { setVerifyError('Patient consent is required.'); return; }
+      let selected: RegisteredPatient | undefined;
+      if (uhid.trim()) {
+        const matches = (await registrationApi.search(uhid.trim(), 1)).items.filter(
+          p => p.registration_number.toLowerCase() === uhid.trim().toLowerCase());
+        if (matches.length !== 1) { setVerifyError('Check the hospital UHID and try again.'); return; }
+        selected = matches[0];
+      }
+      setTarget(selected ?? null);
       let res: any;
       if (verifyMode === 'aadhaar') {
         const raw = verifyIdentifier.replace(/\s+/g, '');
@@ -311,17 +341,19 @@ export const AbhaPortal: React.FC = () => {
           setVerifyLoading(false);
           return;
         }
-        res = await abdmApi.loginByAadhaar(raw);
+        res = await abdmApi.loginByAadhaar(raw, loginConsent, selected?.id);
       } else if (verifyMode === 'mobile') {
-        res = await abdmApi.generateMobileOtp(verifyIdentifier);
+        res = await abdmApi.generateMobileOtp(verifyIdentifier, loginConsent, selected?.id);
       } else {
-        res = await abdmApi.loginByMobile(verifyIdentifier);
+        res = await abdmApi.loginByMobile(verifyIdentifier, loginConsent, selected?.id);
       }
-      setVerifyTxnId(res.txnId || res.txn_id || `vtxn-${Date.now()}`);
+      if (!res.txnId) throw new Error('Missing transaction');
+      setVerifyTxnId(res.txnId);
+      setVerifyIdentifier('');
       setVerifyStep(2);
       setSuccessNotice(res.message || 'Verification OTP sent to registered mobile.');
     } catch (err: any) {
-      setVerifyError(err.response?.data?.detail || 'Failed to request verification OTP.');
+      setVerifyError('Could not start verification. Review the details and try again.');
     } finally {
       setVerifyLoading(false);
     }
@@ -345,72 +377,34 @@ export const AbhaPortal: React.FC = () => {
       } else {
         res = await abdmApi.verifyMobileLogin(verifyTxnId, verifyOtpInput);
       }
-      const profile: AbhaProfile = {
-        health_id: res.healthId || res.phrAddress?.[0] || 'arun.kumar@sbx',
-        health_id_number: res.healthIdNumber || res.ABHANumber || '91-4829-1029-4721',
-        name: res.name || 'Verified Patient',
-        gender: res.gender || 'M',
-        year_of_birth: res.yearOfBirth || 1991,
-        mobile: res.mobile,
-        address: res.address,
-        district: res.districtName,
-        state: res.stateName,
-        pincode: res.pincode,
-        kycVerified: true,
-      };
+      const profile = identityPreview(res);
+      setVerifyStep(1);
+      setLoginConsent(false);
+      setVerifyOtpInput('');
       setVerifiedProfile(profile);
-      setSuccessNotice('ABHA verified successfully via OTP authentication!');
+      setSuccessNotice(evidenceLabel(profile));
     } catch (err: any) {
-      setVerifyError(err.response?.data?.detail || 'Invalid OTP. Please check and try again.');
+      if ([400,422].includes(err.response?.status)) {
+        setVerifyOtpInput('');
+        setVerifyError('Check the OTP or cancel this request to start over.');
+        return;
+      }
+      resetVerification();
+      setVerifyError(err.response ? 'Verification failed. Start again with a new OTP.' : err.message);
     } finally {
       setVerifyLoading(false);
     }
   };
 
-  // View and Download ABHA Card (CRT_ABHA_114/115/209/308)
-  const handleDownloadCard = () => {
-    window.print();
-  };
-
-  // Auto-import ABHA profile into local patient registry
-  const handleImportToPatient = async (p: AbhaProfile) => {
-    try {
-      const nameParts = p.name.split(' ');
-      const firstName = nameParts[0] || 'Patient';
-      const lastName = nameParts.slice(1).join(' ') || 'ABHA';
-      const dob = `${p.year_of_birth}-${String(p.month_of_birth || 1).padStart(2, '0')}-${String(
-        p.day_of_birth || 1
-      ).padStart(2, '0')}`;
-
-      await patientsApi.create({
-        first_name: firstName,
-        last_name: lastName,
-        gender: p.gender === 'F' ? 'FEMALE' : p.gender === 'M' ? 'MALE' : 'OTHER',
-        date_of_birth: dob,
-        phone: p.mobile || '9876543210',
-        email: p.email,
-        address_line1: p.address,
-        city: p.district || 'Bengaluru',
-        state: p.state || 'Karnataka',
-        pincode: p.pincode || '560001',
-        abha_id: p.health_id_number,
-      });
-
-      alert(`Patient ${p.name} successfully imported into Hospital Registry with ABHA ${p.health_id_number}!`);
-      navigate('/patients');
-    } catch (err: any) {
-      alert(`Could not import patient: ${err.response?.data?.detail || err.message}`);
-    }
-  };
-
   const copyToClipboard = (text: string) => {
     navigator.clipboard.writeText(text);
-    alert(`Copied "${text}" to clipboard!`);
+    setSuccessNotice('Copied.');
   };
 
   return (
     <div className="space-y-6">
       {/* Header Banner */}
+      {simulated && <p className="rounded-lg bg-sky-50 p-3 text-sm font-semibold text-sky-950">Simulation only · Use synthetic data. Identity links and check-ins are disabled.</p>}
       <div className="bg-gradient-to-r from-brand-800 via-brand-700 to-slate-900 rounded-2xl p-6 text-white shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-white/10 backdrop-blur-md rounded-full text-xs font-semibold text-emerald-300 mb-2">
@@ -432,7 +426,7 @@ export const AbhaPortal: React.FC = () => {
               X-CM-ID: {abdmStatus?.x_cm_id || 'sbx'}
             </div>
             <div className="text-sm font-bold text-white">
-              {abdmStatus?.abdm_env === 'MOCK' ? 'Sandbox Simulation' : abdmStatus?.access_status || 'Connected'}
+              {abdmStatus?.abdm_env === 'MOCK' ? 'Sandbox Simulation' : abdmStatus?.access_status || 'Checking availability'}
             </div>
           </div>
         </div>
@@ -441,7 +435,7 @@ export const AbhaPortal: React.FC = () => {
       {/* Navigation Tabs */}
       <div className="flex flex-wrap border-b border-slate-200 bg-white rounded-t-xl px-4 pt-2 gap-4">
         <button
-          onClick={() => setActiveTab('create')}
+          onClick={() => {resetVerification();setActiveTab('create');}}
           className={`pb-3 px-3 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
             activeTab === 'create'
               ? 'border-brand-600 text-brand-700'
@@ -452,7 +446,7 @@ export const AbhaPortal: React.FC = () => {
           Generate New ABHA via Aadhaar
         </button>
         <button
-          onClick={() => setActiveTab('verify')}
+          onClick={() => {resetVerification();setActiveTab('verify');}}
           className={`pb-3 px-3 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
             activeTab === 'verify'
               ? 'border-brand-600 text-brand-700'
@@ -464,7 +458,7 @@ export const AbhaPortal: React.FC = () => {
         </button>
         <button
           onClick={() => {
-            setActiveTab('share');
+            resetVerification(); setActiveTab('share');
             loadShareQueue();
           }}
           className={`pb-3 px-3 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
@@ -532,7 +526,7 @@ export const AbhaPortal: React.FC = () => {
                 >
                   3
                 </div>
-                <span className="text-xs">Digital ABHA Card</span>
+                <span className="text-xs">Profile preview</span>
               </div>
             </div>
 
@@ -551,7 +545,7 @@ export const AbhaPortal: React.FC = () => {
             )}
 
             {/* Mode Selector for ABHA Creation */}
-            {step === 1 && (
+            {simulated && step === 1 && (
               <div className="flex border border-slate-200 rounded-lg p-1 bg-slate-50 mb-6 gap-1">
                 <button
                   type="button"
@@ -596,10 +590,7 @@ export const AbhaPortal: React.FC = () => {
                       className="w-full pl-11 pr-4 py-2.5 text-lg font-mono tracking-widest border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-brand-500 focus:border-transparent"
                     />
                   </div>
-                  <p className="text-[11px] text-slate-500 mt-1.5">
-                    Demo simulation mode: You may enter any 12 digits (e.g.{' '}
-                    <span className="font-mono text-slate-700">9999 8888 7777</span>) to test OTP generation.
-                  </p>
+                  {simulated && <p className="text-xs text-slate-600">Simulation only. Use synthetic identifiers.</p>}
                 </div>
 
                 <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
@@ -778,12 +769,15 @@ export const AbhaPortal: React.FC = () => {
             {/* STEP 2: Enter OTP (CRT_ABHA_105 / 106) */}
             {step === 2 && (
               <form onSubmit={handleVerifyOtp} className="space-y-5">
+                <button type="button" className="clinical-button" disabled={loading} onClick={()=>{
+                  setOtp(''); setStep(1); setTxnId(''); setConsentAgreed(false); setError(null); setSuccessNotice(null);
+                }}>Cancel verification</button>
                 <div>
                   <div className="flex justify-between items-center mb-2">
                     <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider">
                       Enter 6-Digit Aadhaar OTP
                     </label>
-                    <span className="text-xs text-brand-600 font-mono">txnId: {txnId.slice(0, 14)}...</span>
+
                   </div>
                   <input
                     type="text"
@@ -791,14 +785,11 @@ export const AbhaPortal: React.FC = () => {
                     required
                     value={otp}
                     onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
-                    placeholder="123456"
+                    placeholder="6 digits"
                     className="w-full text-center py-3 text-2xl font-mono tracking-[0.5em] border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-brand-500 focus:border-transparent"
                   />
                   <div className="flex justify-between items-center mt-2 text-xs">
-                    <p className="text-[11px] text-slate-500">
-                      Demo OTP: Enter any 6 digits (e.g.{' '}
-                      <span className="font-mono text-slate-700 font-bold">123456</span>)
-                    </p>
+                    <p>{simulated ? 'Synthetic OTP only' : 'Enter the OTP for this request.'}</p>
                     <button
                       type="button"
                       onClick={handleResendOtp}
@@ -844,7 +835,7 @@ export const AbhaPortal: React.FC = () => {
             {/* STEP 3: Render ABHA Card */}
             {step === 3 && generatedProfile && (
               <div className="space-y-6">
-                {/* Official Style Digital ABHA Card */}
+                {/* Official Style Profile preview */}
                 <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-brand-900 text-white rounded-2xl p-6 shadow-xl border border-slate-700 relative overflow-hidden">
                   <div className="absolute top-0 right-0 -mr-8 -mt-8 w-36 h-36 bg-emerald-500/10 rounded-full blur-2xl"></div>
 
@@ -855,13 +846,13 @@ export const AbhaPortal: React.FC = () => {
                       </div>
                       <div>
                         <div className="text-[11px] font-bold tracking-widest text-emerald-400 uppercase">
-                          National Health Authority
+                          Hospital registration
                         </div>
-                        <div className="text-base font-bold tracking-tight">ABHA Digital Health ID</div>
+                        <div className="text-base font-bold tracking-tight">ABHA profile preview</div>
                       </div>
                     </div>
                     <span className="text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full font-semibold flex items-center gap-1">
-                      <CheckCircle2 className="w-3 h-3" /> KYC Verified
+                      <CheckCircle2 className="w-3 h-3" /> {evidenceLabel(generatedProfile)}
                     </span>
                   </div>
 
@@ -892,7 +883,7 @@ export const AbhaPortal: React.FC = () => {
                           <span className="font-semibold">{generatedProfile.name}</span>
                         </div>
                         <div>
-                          <span className="text-[10px] text-slate-400 block">Gender / DOB</span>
+                          <span className="text-[10px] text-slate-400 block">Gender / birth year</span>
                           <span className="font-semibold">
                             {generatedProfile.gender} • {generatedProfile.year_of_birth}
                           </span>
@@ -902,13 +893,13 @@ export const AbhaPortal: React.FC = () => {
 
                     <div className="flex flex-col items-center justify-center bg-white/5 border border-white/10 rounded-xl p-3">
                       <QrCode className="w-20 h-20 text-slate-100 mb-1" />
-                      <span className="text-[9px] text-slate-400 font-mono">Scan for Records</span>
+                      <span className="text-[9px] text-slate-400 font-mono">QR preview unavailable</span>
                     </div>
                   </div>
 
                   <div className="text-[11px] text-slate-400 border-t border-slate-700/60 pt-3 flex items-center justify-between">
                     <span>Ayushman Bharat Digital Mission (ABDM) • Govt of India</span>
-                    <span>Valid Across India</span>
+                    <span>Preview only</span>
                   </div>
                 </div>
 
@@ -917,7 +908,7 @@ export const AbhaPortal: React.FC = () => {
                   <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
                     <div className="text-xs font-semibold text-slate-700 flex items-center justify-between">
                       <span>Available ABHA Address Suggestions (CRT_ABHA_112):</span>
-                      <span className="text-[11px] text-brand-600 font-mono">Selected: {selectedAddress}</span>
+                      <span className="text-[11px] text-brand-600 font-mono">Preview only · {selectedAddress}</span>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {suggestions.map((sugg) => (
@@ -941,31 +932,18 @@ export const AbhaPortal: React.FC = () => {
                 {/* Actions */}
                 <div className="flex flex-wrap gap-3">
                   <button
-                    onClick={() =>
-                      handleImportToPatient({
-                        ...generatedProfile,
-                        health_id: selectedAddress || generatedProfile.health_id,
-                      })
-                    }
+                    onClick={() => navigate('/patients')}
                     className="flex-1 py-3 px-4 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-sm font-semibold transition-colors flex items-center justify-center gap-2 shadow-sm"
                   >
                     <UserPlus className="w-4 h-4" />
-                    Register Directly into Patient Registry
-                  </button>
-                  <button
-                    onClick={handleDownloadCard}
-                    className="py-3 px-4 bg-brand-600 hover:bg-brand-700 text-white rounded-lg text-sm font-semibold transition-colors flex items-center justify-center gap-2 shadow-sm"
-                    title="View & Print ABHA Card (CRT_ABHA_114/209/308)"
-                  >
-                    <CreditCard className="w-4 h-4" />
-                    View &amp; Print Card
+                    Review hospital registry
                   </button>
                   <button
                     onClick={() => {
                       setStep(1);
                       setAadhaar('');
                       setOtp('');
-                      setGeneratedProfile(null);
+                      setGeneratedProfile(null); setConsentAgreed(false); setTxnId('');
                       setSuggestions([]);
                     }}
                     className="py-3 px-4 border border-slate-300 text-slate-700 hover:bg-slate-50 rounded-lg text-sm font-semibold transition-colors"
@@ -994,7 +972,7 @@ export const AbhaPortal: React.FC = () => {
               </div>
               <div className="flex items-start gap-2">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 mt-0.5 shrink-0" />
-                <span>Complies with Digital Personal Data Protection (DPDP) Act 2023.</span>
+                <span>Confirm patient consent before accessing an identity.</span>
               </div>
               <div className="flex items-start gap-2">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 mt-0.5 shrink-0" />
@@ -1024,7 +1002,7 @@ export const AbhaPortal: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setVerifyMode('search');
-                  setVerifyStep(1);
+                  resetVerification();
                   setVerifyError(null);
                 }}
                 className={`flex-1 py-1.5 px-2 font-semibold rounded-md transition-colors ${
@@ -1037,7 +1015,7 @@ export const AbhaPortal: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setVerifyMode('aadhaar');
-                  setVerifyStep(1);
+                  resetVerification();
                   setVerifyError(null);
                   setVerifyIdentifier('');
                 }}
@@ -1051,7 +1029,7 @@ export const AbhaPortal: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setVerifyMode('mobile');
-                  setVerifyStep(1);
+                  resetVerification();
                   setVerifyError(null);
                   setVerifyIdentifier('');
                 }}
@@ -1065,7 +1043,7 @@ export const AbhaPortal: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setVerifyMode('comm_mobile');
-                  setVerifyStep(1);
+                  resetVerification();
                   setVerifyError(null);
                   setVerifyIdentifier('');
                 }}
@@ -1111,15 +1089,23 @@ export const AbhaPortal: React.FC = () => {
                     </button>
                   </div>
                   <p className="text-[11px] text-slate-500 mt-1.5">
-                    Enter an ABHA Number (14 digits) or an ABHA Address (@abdm) to retrieve verified demographic records.
+                    Enter an ABHA Number (14 digits) or an ABHA Address (@abdm) to check availability. Only OTP verification can authorize linking.
                   </p>
                 </div>
               </form>
             )}
 
             {/* Mode 2, 3, 4: OTP Verification Step 1 */}
-            {verifyMode !== 'search' && verifyStep === 1 && (
+            {verifyMode !== 'search' && verifyStep === 1 && !verifiedProfile && (
               <form onSubmit={handleInitiateVerifyOtp} className="space-y-4">
+                {verifyMode === 'aadhaar' && !simulated ? <label className="block text-sm font-medium">Existing hospital UHID (optional)
+                  <input value={uhid} onChange={e=>setUhid(e.target.value)} maxLength={64}
+                    className="clinical-field mt-1 w-full" placeholder="Leave blank for preview only" />
+                </label> : <p className="text-sm text-slate-600">Preview only. Linking requires a verified Aadhaar OTP and a hospital UHID.</p>}
+                <label className="flex items-start gap-2 text-sm">
+                  <input type="checkbox" required checked={loginConsent} onChange={e=>setLoginConsent(e.target.checked)} />
+                  The patient has agreed to OTP verification and, if a UHID is provided, linking to that hospital record.
+                </label>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-2">
                     {verifyMode === 'aadhaar'
@@ -1159,12 +1145,14 @@ export const AbhaPortal: React.FC = () => {
             {/* Mode 2, 3, 4: OTP Verification Step 2 */}
             {verifyMode !== 'search' && verifyStep === 2 && (
               <form onSubmit={handleConfirmVerifyOtp} className="space-y-4">
+                {target && <p className="rounded-lg bg-sky-50 p-3 text-sm">Check patient · {target.first_name} {target.last_name} · {target.registration_number}</p>}
+                <button type="button" className="clinical-button" onClick={resetVerification} disabled={verifyLoading}>Cancel verification</button>
                 <div>
                   <div className="flex justify-between items-center mb-2">
                     <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider">
                       Enter 6-Digit OTP
                     </label>
-                    <span className="text-xs text-brand-600 font-mono">txnId: {verifyTxnId.slice(0, 14)}...</span>
+
                   </div>
                   <div className="flex gap-2">
                     <input
@@ -1173,7 +1161,7 @@ export const AbhaPortal: React.FC = () => {
                       required
                       value={verifyOtpInput}
                       onChange={(e) => setVerifyOtpInput(e.target.value.replace(/\D/g, ''))}
-                      placeholder="123456"
+                      placeholder="6 digits"
                       className="flex-1 px-4 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-brand-500 font-mono text-center tracking-widest text-lg"
                     />
                     <button
@@ -1195,6 +1183,7 @@ export const AbhaPortal: React.FC = () => {
               </form>
             )}
 
+            {successNotice && <p role="status" className="rounded-lg bg-sky-50 p-3 text-sm text-sky-950">{successNotice}</p>}
             {verifyError && (
               <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-lg text-xs flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0" />
@@ -1208,10 +1197,10 @@ export const AbhaPortal: React.FC = () => {
                 <div className="flex items-center justify-between pb-3 border-b border-emerald-200">
                   <div className="flex items-center gap-2 text-emerald-800 font-bold text-sm">
                     <CheckCircle2 className="w-5 h-5 text-emerald-600" />
-                    Verified Active Health Account
+                    ABHA identity review
                   </div>
                   <span className="text-xs bg-emerald-100 text-emerald-800 font-semibold px-2.5 py-0.5 rounded-full">
-                    KYC Verified
+                    {evidenceLabel(verifiedProfile)}
                   </span>
                 </div>
 
@@ -1224,7 +1213,7 @@ export const AbhaPortal: React.FC = () => {
                   <div>
                     <span className="text-slate-500 block">ABHA Number</span>
                     <span className="font-mono font-bold text-slate-900 text-sm">
-                      {verifiedProfile.health_id_number}
+                      {verifiedProfile.health_id_number || '—'}
                     </span>
                   </div>
 
@@ -1236,8 +1225,9 @@ export const AbhaPortal: React.FC = () => {
                   <div>
                     <span className="text-slate-500 block">Gender & DOB</span>
                     <span className="font-medium text-slate-800">
-                      {verifiedProfile.gender} • {verifiedProfile.day_of_birth}/{verifiedProfile.month_of_birth}/
-                      {verifiedProfile.year_of_birth}
+                      {verifiedProfile.gender || '—'} · {verifiedProfile.day_of_birth && verifiedProfile.month_of_birth
+                        ? [verifiedProfile.day_of_birth, verifiedProfile.month_of_birth, verifiedProfile.year_of_birth].join('/')
+                        : verifiedProfile.year_of_birth || 'Date unavailable'}
                     </span>
                   </div>
 
@@ -1249,19 +1239,19 @@ export const AbhaPortal: React.FC = () => {
                   <div>
                     <span className="text-slate-500 block">Address & Pincode</span>
                     <span className="font-medium text-slate-800">
-                      {verifiedProfile.address}, {verifiedProfile.district}, {verifiedProfile.pincode}
+                      {[verifiedProfile.address, verifiedProfile.district, verifiedProfile.pincode].filter(Boolean).join(', ') || '—'}
                     </span>
                   </div>
                 </div>
 
                 <div className="flex gap-3 pt-2">
-                  <button
-                    onClick={() => handleImportToPatient(verifiedProfile)}
-                    className="py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition-colors flex items-center gap-2 shadow-sm"
-                  >
-                    <UserPlus className="w-4 h-4" />
-                    Import to Hospital Patient Registry
-                  </button>
+                  {target && verifiedProfile.verification_id && (
+                    <button type="button" disabled={verifyLoading} onClick={linkProfile}
+                      className="clinical-button bg-sky-700 text-white">
+                      Confirm link to {target.first_name} {target.last_name} · {target.registration_number}
+                    </button>
+                  )}
+                  <button type="button" className="clinical-button" onClick={resetVerification}>Clear profile</button>
                   <button
                     onClick={() => copyToClipboard(verifiedProfile.health_id_number)}
                     className="py-2.5 px-4 border border-slate-300 text-slate-700 hover:bg-white rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5"
@@ -1274,41 +1264,15 @@ export const AbhaPortal: React.FC = () => {
             )}
           </div>
 
-          {/* Side Info */}
-          <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-4">
-            <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2">
-              <Search className="w-4 h-4 text-brand-600" />
-              Quick Sample ABHA Records
-            </h3>
-            <p className="text-xs text-slate-600">
-              Click any of the pre-verified demo identifiers to test gateway verification:
-            </p>
-            <div className="space-y-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchAbhaId('priya.sharma@abdm');
-                }}
-                className="w-full text-left p-2.5 bg-white border border-slate-200 hover:border-brand-500 rounded-lg text-xs transition-colors"
-              >
-                <div className="font-semibold text-slate-800">priya.sharma@abdm</div>
-                <div className="text-[11px] text-slate-500">Priya Sharma • Bengaluru Urban</div>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchAbhaId('91-4829-1029-4721');
-                }}
-                className="w-full text-left p-2.5 bg-white border border-slate-200 hover:border-brand-500 rounded-lg text-xs transition-colors"
-              >
-                <div className="font-semibold text-slate-800">91-4829-1029-4721</div>
-                <div className="text-[11px] text-slate-500">Arun Kumar • Bengaluru Urban</div>
-              </button>
-            </div>
-          </div>
+          <aside className="rounded-xl border border-slate-200 bg-slate-50 p-5 text-sm text-slate-700">
+            <h3 className="mb-2 font-bold">Before linking</h3>
+            Check the hospital UHID, full name, date of birth and gender with the patient.
+            A search result alone cannot verify identity. You can register without ABHA at any time.
+          </aside>
         </div>
       )}
 
+      {activeTab === 'share' && successNotice && <p role="status" className="text-sm text-slate-700">{successNotice}</p>}
       {/* TAB 3: M1 ABHA QR SCAN & SHARE OPD COUNTER */}
       {activeTab === 'share' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1323,13 +1287,13 @@ export const AbhaPortal: React.FC = () => {
                 </p>
               </div>
               <div className="flex gap-2">
-                <button
+                {simulated && <button
                   onClick={handleSimulateQrShare}
                   disabled={shareLoading}
                   className="py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm disabled:opacity-50"
                 >
                   <QrCode className="w-3.5 h-3.5" /> Simulate QR Check-In
-                </button>
+                </button>}
                 <button
                   onClick={loadShareQueue}
                   disabled={shareLoading}
@@ -1345,7 +1309,7 @@ export const AbhaPortal: React.FC = () => {
                 <QrCode className="w-10 h-10 text-slate-400 mx-auto" />
                 <div className="text-sm font-semibold text-slate-700">No Scan &amp; Share check-ins yet</div>
                 <p className="text-xs text-slate-500 max-w-md mx-auto">
-                  When a patient scans the OPD Counter QR code using the ABHA PHR App, their verified profile and
+                  When a patient scans the OPD Counter QR code using the ABHA PHR App, their shared profile and
                   instant counter token appear here automatically.
                 </p>
               </div>
@@ -1376,18 +1340,10 @@ export const AbhaPortal: React.FC = () => {
                       </div>
                     </div>
                     <button
-                      onClick={() =>
-                        handleImportToPatient({
-                          health_id: item.abha_address,
-                          health_id_number: item.abha_number || '91-4829-1029-4721',
-                          name: item.patient_name,
-                          gender: item.gender,
-                          year_of_birth: item.year_of_birth || 1990,
-                        })
-                      }
+                      onClick={() => navigate('/patients')}
                       className="py-1.5 px-3 bg-slate-900 hover:bg-brand-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0"
                     >
-                      <UserPlus className="w-3.5 h-3.5" /> Register &amp; Check-In
+                      <UserPlus className="w-3.5 h-3.5" /> Review in Patients
                     </button>
                   </div>
                 ))}
@@ -1399,13 +1355,12 @@ export const AbhaPortal: React.FC = () => {
             <div className="p-4 bg-white border-2 border-slate-900 rounded-2xl shadow-sm">
               <QrCode className="w-32 h-32 text-slate-900" />
             </div>
-            <div className="text-sm font-bold text-slate-900">OPD Registration Counter QR</div>
+            <div className="text-sm font-bold text-slate-900">OPD counter · QR unavailable</div>
             <div className="text-xs text-slate-600 font-mono">
-              HFR ID: {abdmStatus?.hfr_facility_id || 'HMS_HIP_SANDBOX'}
+              Facility: {abdmStatus?.hfr_facility_id || 'Unavailable'}
             </div>
             <p className="text-xs text-slate-500 leading-relaxed">
-              ABDM Milestone 1 Scan &amp; Share desk poster. Patients scan with any ABHA PHR app to share verified
-              demographics without manual data entry.
+              Use the registered facility QR. Select an active share in Patients to review the details before registration.
             </p>
           </div>
         </div>

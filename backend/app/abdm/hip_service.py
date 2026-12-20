@@ -1,7 +1,7 @@
 """
 HIPService – ABDM v3/v0.5 Milestone 2 (M2) Health Information Provider Engine.
 
-Implements all mandatory NHA HIP certification workflows:
+Local HIP workflows requiring independent verification before enablement:
   1. Care Context Discovery (`/v0.5/care-contexts/discover` -> `on-discover`)
   2. User-Initiated Care Context Linking (`link/init` -> `on-init`, `confirm` -> `on-confirm`)
   3. HIP-Initiated Linking (`/v0.5/links/context/add`)
@@ -15,21 +15,23 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.abdm import callback_trust, m2_delivery, m2_linking, m4_evidence
+from app.abdm.care_context_linking import finish_link_request, stage_link_request
 from app.abdm.client import ABDMClient, ABDMError, utc_timestamp_iso
 from app.abdm.config import ABDM_ENDPOINTS, ABDMMode
 from app.abdm.fidelius import (
-    encrypt_fhir_bundle,
     generate_ephemeral_keypair,
-    verify_nha_webhook_signature,
 )
-from app.core.tenant_context import tenant_cache_key
+from app.core.encryption import decrypt_field, encrypt_field
+from app.core.tenant_context import current_hospital, tenant_cache_key
 from app.utils.fhir import (
     build_condition_resource,
     build_diagnostic_report_bundle,
@@ -45,10 +47,42 @@ from app.utils.fhir import (
     build_prescription_bundle,
 )
 
-logger = logging.getLogger("abdm.hip")
 
-# Link state remains backed by ABDM care-context rows; never cache consent state per worker.
-_hip_links_memory: dict[str, dict[str, Any]] = {}
+@dataclass(frozen=True)
+class HIPRecordScope:
+    hospital_id: str
+    patient_abha: str
+    date_from: datetime
+    date_to: datetime
+    data_erase_at: datetime
+    patient_reference: str | None = None
+
+
+def _consent_timestamp(value: Any) -> datetime:
+    parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if not isinstance(parsed, datetime) or parsed.utcoffset() is None:
+        raise ValueError("Consent timestamps must include a timezone")
+    return parsed
+
+
+def _consent_denied() -> ABDMError:
+    return ABDMError("Request is outside verified HIP consent", "ABDM-FHIR-CONSENT", 403)
+
+
+def _care_context_reference(context: Any) -> str | None:
+    if isinstance(context, dict):
+        reference = context.get("careContextReference") or context.get("referenceNumber")
+        if isinstance(reference, str) and reference.strip():
+            return reference
+    return None
+
+
+def _has_consent_scope(patient: Any, contexts: Any, types: Any) -> bool:
+    return bool(
+        isinstance(patient, str) and patient.strip()
+        and isinstance(contexts, list) and contexts and all(_care_context_reference(context) for context in contexts)
+        and isinstance(types, list) and types and all(isinstance(hi_type, str) and hi_type.strip() for hi_type in types)
+    )
 
 
 class CareContext(BaseModel):
@@ -129,230 +163,17 @@ class HIPService:
     # 1. Care Context Discovery
     # ------------------------------------------------------------------
 
-    async def on_discover(
-        self, db: AsyncSession, payload: dict[str, Any]
-    ) -> dict[str, Any]:
-        req_id = payload.get("requestId") or str(uuid.uuid4())
-        txn_id = payload.get("transactionId") or str(uuid.uuid4())
-        patient_in = payload.get("patient") or {}
+    async def on_discover(self, db: AsyncSession, payload: dict[str, Any]) -> dict[str, Any]:
+        return await m2_linking.discover(self._client, db, payload)
 
-        await self._client.record_transaction(
-            request_id=req_id,
-            correlation_id=txn_id,
-            direction="INBOUND",
-            http_method="POST",
-            endpoint="/api/v1/abdm/v0.5/care-contexts/discover",
-            http_status=202,
-            payload=payload,
-        )
+    async def on_link_init(self, db: AsyncSession, payload: dict[str, Any]) -> dict[str, Any]:
+        return await m2_linking.challenge(self._client, db, payload, confirm=False)
 
-        abha_address = patient_in.get("id")
-        abha_number = None
-        for ident in patient_in.get("verifiedIdentifiers", []):
-            if str(ident.get("type", "")).upper() in ("HEALTH_ID", "ABHA", "NDHM_HEALTH_NUMBER"):
-                abha_number = ident.get("value")
-
-        matched = await self._find_patient_and_contexts(
-            db, abha_number=abha_number, abha_address=abha_address
-        )
-
-        on_discover_body: dict[str, Any] = {
-            "requestId": str(uuid.uuid4()),
-            "timestamp": utc_timestamp_iso(),
-            "transactionId": txn_id,
-            "resp": {"requestId": req_id},
-        }
-        if matched:
-            contexts = matched.get("careContexts") or []
-            if not 1 <= len(contexts) <= 20:
-                on_discover_body["error"] = {"code": 1000, "message": "No discoverable care contexts"}
-            else:
-                on_discover_body["hiType"] = (contexts[0].get("hiType") if isinstance(contexts[0], dict) else None) or "OPConsultation"
-                on_discover_body["count"] = len(contexts)
-            on_discover_body["patient"] = matched
-        else:
-            on_discover_body["error"] = {
-                "code": 1000,
-                "message": "No matching patient found in HIP registry",
-            }
-
-        await self._client._make_request(
-            method="POST",
-            endpoint=ABDM_ENDPOINTS["on_discover"],
-            data=on_discover_body,
-            correlation_id=txn_id,
-        )
-        return on_discover_body
-
-    # ------------------------------------------------------------------
-    # 2. User-Initiated Care Context Linking (init & confirm)
-    # ------------------------------------------------------------------
-
-    async def on_link_init(
-        self, db: AsyncSession, payload: dict[str, Any]
-    ) -> dict[str, Any]:
-        req_id = payload.get("requestId") or str(uuid.uuid4())
-        txn_id = payload.get("transactionId") or str(uuid.uuid4())
-        patient_block = payload.get("patient") or {}
-        patient_ref = patient_block.get("referenceNumber", "UNKNOWN")
-        abha_address = patient_block.get("id") or f"patient@{self._client.settings.x_cm_id}"
-        care_contexts = patient_block.get("careContexts") or []
-
-        await self._client.record_transaction(
-            request_id=req_id,
-            correlation_id=txn_id,
-            direction="INBOUND",
-            http_method="POST",
-            endpoint="/api/v1/abdm/v0.5/links/link/init",
-            http_status=202,
-            payload=payload,
-        )
-
-        link_ref = f"LINK-{uuid.uuid4().hex[:12].upper()}"
-        expiry = (datetime.now(UTC) + timedelta(minutes=10)).strftime(
-            "%Y-%m-%dT%H:%M:%S.%f"
-        )[:-3] + "Z"
-
-        _hip_links_memory[tenant_cache_key(link_ref)] = {
-            "patient_ref": patient_ref,
-            "abha_address": abha_address,
-            "care_contexts": care_contexts,
-            "status": "PENDING",
-        }
-
-        try:
-            from app.models.abdm import ABDMCareContextLink
-
-            for cc in care_contexts:
-                db.add(
-                    ABDMCareContextLink(
-                        abha_address=abha_address,
-                        patient_reference=patient_ref,
-                        care_context_ref=cc.get("referenceNumber", str(uuid.uuid4())),
-                        care_context_display=cc.get("display", "Clinical Visit"),
-                        link_ref_number=link_ref,
-                        transaction_id=txn_id,
-                        auth_mode="MOBILE_OTP",
-                        linking_type="USER_INITIATED",
-                        status="PENDING",
-                    )
-                )
-            await db.flush()
-        except Exception as exc:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            logger.debug("Care context link DB persist fallback: %s", exc)
-
-        on_init_body = {
-            "requestId": str(uuid.uuid4()),
-            "timestamp": utc_timestamp_iso(),
-            "transactionId": txn_id,
-            "link": {
-                "referenceNumber": link_ref,
-                "authenticationType": "DIRECT",
-                "meta": {
-                    "communicationMedium": "MOBILE",
-                    "communicationHint": "OTP sent to registered mobile",
-                    "communicationExpiry": expiry,
-                },
-            },
-            "resp": {"requestId": req_id},
-        }
-        await self._client._make_request(
-            method="POST",
-            endpoint=ABDM_ENDPOINTS["on_link_init"],
-            data=on_init_body,
-            correlation_id=txn_id,
-        )
-        return on_init_body
-
-    async def on_link_confirm(
-        self, db: AsyncSession, payload: dict[str, Any]
-    ) -> dict[str, Any]:
-        req_id = payload.get("requestId") or str(uuid.uuid4())
-        confirmation = payload.get("confirmation") or {}
-        link_ref = confirmation.get("linkRefNumber", "")
-        otp_token = str(confirmation.get("token", "")).strip()
-
-        await self._client.record_transaction(
-            request_id=req_id,
-            correlation_id=link_ref,
-            direction="INBOUND",
-            http_method="POST",
-            endpoint="/api/v1/abdm/v0.5/links/link/confirm",
-            http_status=202,
-            payload=payload,
-        )
-
-        if not link_ref or len(otp_token) < 4:
-            error_body = {
-                "requestId": str(uuid.uuid4()),
-                "timestamp": utc_timestamp_iso(),
-                "error": {"code": 1002, "message": "Invalid link reference or OTP token"},
-                "resp": {"requestId": req_id},
-            }
-            await self._client._make_request(
-                method="POST",
-                endpoint=ABDM_ENDPOINTS["on_link_confirm"],
-                data=error_body,
-                correlation_id=link_ref,
-            )
-            return error_body
-
-        link_session = _hip_links_memory.get(tenant_cache_key(link_ref)) or {
-            "patient_ref": link_ref,
-            "care_contexts": [],
-        }
-        link_session["status"] = "LINKED"
-        now = datetime.now(UTC)
-
-        try:
-            from app.models.abdm import ABDMCareContextLink
-
-            res = await db.execute(
-                select(ABDMCareContextLink).where(
-                    ABDMCareContextLink.link_ref_number == link_ref
-                )
-            )
-            rows = res.scalars().all()
-            if rows:
-                link_session["patient_ref"] = rows[0].patient_reference
-                link_session["care_contexts"] = [
-                    {"referenceNumber": r.care_context_ref, "display": r.care_context_display}
-                    for r in rows
-                ]
-                for r in rows:
-                    r.status = "LINKED"
-                    r.linked_at = now
-                await db.flush()
-        except Exception as exc:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            logger.debug("Link confirm DB update fallback: %s", exc)
-
-        on_confirm_body = {
-            "requestId": str(uuid.uuid4()),
-            "timestamp": utc_timestamp_iso(),
-            "patient": {
-                "referenceNumber": link_session["patient_ref"],
-                "display": "Linked Patient",
-                "careContexts": link_session["care_contexts"],
-            },
-            "resp": {"requestId": req_id},
-        }
-        await self._client._make_request(
-            method="POST",
-            endpoint=ABDM_ENDPOINTS["on_link_confirm"],
-            data=on_confirm_body,
-            correlation_id=link_ref,
-        )
-        return on_confirm_body
-
-    # ------------------------------------------------------------------
-    # 3. HIP-Initiated Linking (`/v0.5/links/context/add`)
-    # ------------------------------------------------------------------
+    async def on_link_confirm(self, db: AsyncSession, payload: dict[str, Any]) -> dict[str, Any]:
+        return await m2_linking.challenge(self._client, db, payload, confirm=True)
 
     async def hip_add_care_contexts(
         self,
-        db: AsyncSession,
         *,
         patient_id: str,
         abha_address: str,
@@ -362,77 +183,88 @@ class HIPService:
         hi_type: str = "OPConsultation",
     ) -> dict[str, Any]:
         """Push newly created OPD/IPD care contexts from HIP to patient's ABHA locker."""
+        references = {context.get("referenceNumber", "") for context in care_contexts}
+        if not 1 <= len(care_contexts) <= 20 or len(references) != len(care_contexts) or any(
+            not ref.strip() or len(ref) > 100 for ref in references
+        ):
+            raise ABDMError("Provide 1 to 20 distinct care context references", "ABDM-1027", 422)
+        hospital = current_hospital.get()
+        if hospital is None:
+            raise ABDMError("Hospital context is required to link care contexts", http_status=403)
+
+        settings = self._client._request_adapter().settings
+        mode = settings.abdm_env
+        configured_hip = hospital.get("hip_id")
+        if mode != ABDMMode.MOCK and not configured_hip:
+            raise ABDMError("HIP linking requires a configured HIP ID", http_status=503)
+        if mode != ABDMMode.MOCK and not (link_access_token or "").strip():
+            raise ABDMError("A patient link token is required", http_status=403)
+        hip_id = str(configured_hip or settings.hip_id)
+
+        if mode == ABDMMode.MOCK:
+            raise ABDMError("Simulations cannot link clinical records", http_status=403)
         req_id = str(uuid.uuid4())
-        if len(care_contexts) > 20:
-            raise ABDMError("Care context count must be between 1 and 20", "ABDM-1027", 422)
         payload = {
-            "requestId": req_id,
-            "timestamp": utc_timestamp_iso(),
-            "hiType": hi_type,
-            "count": len(care_contexts),
-            "link": {
-                "accessToken": link_access_token or await self._client.get_access_token(),
-                "patient": {
-                    "referenceNumber": patient_id,
-                    "display": abha_address,
-                    "careContexts": care_contexts,
-                },
-            },
+            "requestId": req_id, "abhaAddress": abha_address,
+            "patient": [{"referenceNumber": patient_id, "display": "Hospital patient",
+                         "careContexts": care_contexts, "hiType": hi_type, "count": len(care_contexts)}],
         }
-        res = await self._client._make_request(
-            method="POST",
-            endpoint=ABDM_ENDPOINTS["hip_link_add_contexts"],
-            data=payload,
-            headers={"X-LINK-TOKEN": link_access_token} if link_access_token else None,
-            user_id=user_id,
+        headers = {"X-HIP-ID": hip_id, "X-LINK-TOKEN": str(link_access_token)}
+        await stage_link_request(
+            hospital_id=hospital["hospital_id"], patient_id=patient_id, abha_address=abha_address,
+            request_id=req_id, hip_id=hip_id, mode=mode.value, care_contexts=care_contexts,
         )
 
-        now = datetime.now(UTC)
         try:
-            from app.models.abdm import ABDMCareContextLink
-
-            for cc in care_contexts:
-                db.add(
-                    ABDMCareContextLink(
-                        patient_id=patient_id,
-                        abha_address=abha_address,
-                        patient_reference=patient_id,
-                        care_context_ref=cc.get("referenceNumber", str(uuid.uuid4())),
-                        care_context_display=cc.get("display", "Clinical Visit"),
-                        auth_mode="DIRECT",
-                        linking_type="HIP_INITIATED",
-                        status="LINKED",
-                        linked_at=now,
-                    )
-                )
-            await db.flush()
-        except Exception as exc:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            logger.debug("HIP-initiated link DB persist skipped: %s", exc)
+            res = await self._client._make_request(
+                method="POST", endpoint=ABDM_ENDPOINTS["hip_link_add_contexts"],
+                data=payload, headers=headers, user_id=user_id,
+            )
+            if res.get("error") or res.get("status") in ("FAILED", "FAILURE"):
+                await finish_link_request(req_id, hip_id, mode.value, succeeded=False)
+                raise ABDMError("Gateway refused care context", http_status=502)
+        except ABDMError as exc:
+            # A timeout or transport error can occur after the gateway accepted the request.
+            if exc.http_status and 400 <= exc.http_status < 500 and exc.http_status not in (408, 429):
+                await finish_link_request(req_id, hip_id, mode.value, succeeded=False)
+            raise
 
         return {"request_id": req_id, "status": "LINK_REQUESTED", "gateway_response": res}
 
-    async def generate_link_token(self, *, patient_id: str, abha_address: str, user_id: str | None = None) -> dict[str, Any]:
-        """Start HIP initiated link token issuance and retain callback correlation in Redis."""
-        from app.core.redis_state import get_redis
+    async def generate_link_token(self, *, patient_id: str, abha_address: str,
+                                  demographics: dict, user_id: str | None = None) -> dict[str, Any]:
+        """Bind token issuance to the verified hospital record before dispatch."""
+        from app.core.redis_state import InMemoryRedisFallback, get_redis
         redis_client = await get_redis()
-        limit_key = f"abdm:hip:token-limit:{patient_id}"
+        if isinstance(redis_client, InMemoryRedisFallback):
+            raise ABDMError("Shared token storage required", http_status=503)
+        params = m2_linking.scope()
+        if self._client.mode.value != params["mode"]:
+            raise _consent_denied()
+        pending = {"patient": patient_id, "address": abha_address, **params}
+        cached = await redis_client.get(tenant_cache_key(f"abdm:hip:link-token:{patient_id}"))
+        if cached:
+            record = json.loads(decrypt_field(cached))
+            if record.get("token") and all(record.get(k) == v for k, v in pending.items()):
+                return {"status": "TOKEN_AVAILABLE"}
+        limit_key = tenant_cache_key(f"abdm:hip:token-limit:{patient_id}")
         attempts = await redis_client.incr(limit_key)
         if attempts == 1:
             await redis_client.expire(limit_key, 86400)
         if attempts > 3:
             raise ABDMError("HIP link-token request limit exceeded (3 per 24 hours)", "ABDM-1027", 429)
         request_id = str(uuid.uuid4())
+        key = tenant_cache_key(f"abdm:hip:link-token-request:{request_id}")
+        await redis_client.set(key, encrypt_field(json.dumps(pending)), ex=1800)
         result = await self._client._make_request(
             method="POST", endpoint=ABDM_ENDPOINTS["hip_generate_link_token"],
-            data={"requestId": request_id, "timestamp": utc_timestamp_iso(),
-                  "patient": {"referenceNumber": patient_id, "id": abha_address}},
-            user_id=user_id,
+            headers={"X-HIP-ID": params["hip"]},
+            data={**demographics, "requestId": request_id, "abhaAddress": abha_address}, user_id=user_id,
         )
-        if result.get("linkToken"):
-            await redis_client.set(f"abdm:hip:link-token:{patient_id}", result["linkToken"], ex=1800)
-        await redis_client.set(f"abdm:hip:link-token-request:{request_id}", patient_id, ex=1800)
-        return {"request_id": request_id, "status": "TOKEN_REQUESTED", "gateway_response": result}
+        if result.get("error") or result.get("status") in ("FAILED", "FAILURE"):
+            await redis_client.delete(key)
+            raise ABDMError("Gateway refused token request", http_status=502)
+        return {"request_id": request_id, "status": "TOKEN_REQUESTED"}
 
     # ------------------------------------------------------------------
     # 4. Consent Notification Webhook (`/v0.5/consents/hip/notify`)
@@ -442,28 +274,109 @@ class HIPService:
         self,
         db: AsyncSession,
         payload: dict[str, Any],
-        raw_body: bytes,
-        signature_header: str | None = None,
     ) -> dict[str, Any]:
         req_id = payload.get("requestId") or str(uuid.uuid4())
         notification = payload.get("notification") or {}
-        consent_id = notification.get("consentId") or str(uuid.uuid4())
-        consent_status = str(notification.get("status", "GRANTED")).upper()
+        if not isinstance(notification, dict):
+            raise ABDMError("Invalid HIP notification", http_status=422)
         detail = notification.get("consentDetail") or {}
-        signature = notification.get("signature") or signature_header or ""
+        if not isinstance(detail, dict) or any(
+            not isinstance(detail.get(field, {}), dict) for field in ("hip", "hiu", "patient", "permission", "purpose")
+        ):
+            raise ABDMError("Invalid consent detail", http_status=422)
+        mock = self._client.mode == ABDMMode.MOCK
+        hospital = current_hospital.get()
+        if not mock and (not hospital or not hospital.get("hip_id")):
+            raise _consent_denied()
+        hip_id = str(hospital["hip_id"]) if hospital and hospital.get("hip_id") else self._client.settings.hip_id
+        consent_id = notification.get("consentId") or detail.get("consentId") or (str(uuid.uuid4()) if mock else "")
+        consent_status = str(notification.get("status", "GRANTED" if mock else "")).upper()
+        signature = notification.get("signature")
+        is_verified = False
+        if not mock:
+            if consent_status not in {"GRANTED", "REVOKED", "EXPIRED"}:
+                raise ABDMError("Unsupported HIP notification", "ABDM-CONSENT-NOTIFY", 422)
+            if consent_status == "GRANTED":
+                if not isinstance(signature, str) or not signature.strip():
+                    raise ABDMError("Signed consent grant required", "ABDM-SIG-INVALID", 401)
+                if (detail.get("consentId") != notification.get("consentId")
+                        or (detail.get("hip") or {}).get("id") != hip_id or not (detail.get("hiu") or {}).get("id")):
+                    raise _consent_denied()
+                trust = callback_trust.trusted_profile(self._client.mode)
+                if not trust:
+                    raise ABDMError("Consent trust unavailable", "ABDM-TRUST", 503)
+                if not trust.verify_grant(detail, signature):
+                    raise ABDMError("Invalid consent grant", "ABDM-SIG-INVALID", 401)
+                is_verified = True
 
-        is_verified = verify_nha_webhook_signature(
-            payload_bytes=raw_body,
-            signature_header=signature_header or signature,
-            shared_secret=self._client.settings.abdm_webhook_secret,
-            allow_mock_bypass=(self._client.mode == ABDMMode.MOCK),
+        notified_hip = (detail.get("hip") or {}).get("id")
+        if not mock and notified_hip and notified_hip != hip_id:
+            raise _consent_denied()
+        if not isinstance(consent_id, str) or not consent_id.strip() or consent_status not in {"REQUESTED", "GRANTED", "DENIED", "REVOKED", "EXPIRED"}:
+            raise ABDMError("Consent notification requires an ID and status", "ABDM-CONSENT-NOTIFY", 422)
+
+        from app.models.abdm import ABDMConsentArtefact
+
+        query = select(ABDMConsentArtefact).where(
+            ABDMConsentArtefact.consent_id == consent_id, ABDMConsentArtefact.is_deleted.is_(False),
         )
-        if not is_verified and self._client.mode != ABDMMode.MOCK:
-            raise ABDMError(
-                message="Invalid NHA digital signature on consent notification",
-                error_code="ABDM-SIG-INVALID",
-                http_status=401,
-            )
+        if hospital:
+            query = query.where(ABDMConsentArtefact.hospital_id == hospital["hospital_id"])
+        existing = await db.scalar(query.with_for_update())
+        if existing and (existing.role != "HIP" or existing.hip_id != hip_id):
+            raise _consent_denied()
+        terminal_statuses = {"REVOKED", "EXPIRED", "DENIED"}
+        if existing and existing.status in terminal_statuses and consent_status not in terminal_statuses:
+            raise _consent_denied()
+        if not mock and not existing and consent_status != "GRANTED":
+            raise ABDMError("HIP consent artefact not found", "ABDM-CONSENT-NOTIFY", 404)
+
+        if not mock and existing and consent_status == "GRANTED" and existing.artefact_payload != detail:
+            raise _consent_denied()
+        if consent_status == "GRANTED" or not existing:
+            perm = detail.get("permission") or {}
+            date_range = perm.get("dateRange") or {}
+            if not isinstance(date_range, dict):
+                raise ABDMError("Invalid consent date range", http_status=422)
+            now = datetime.now(UTC)
+            patient_abha = (detail.get("patient") or {}).get("id")
+            hi_types = detail.get("hiTypes") or []
+            care_contexts = detail.get("careContexts") or []
+            if mock:
+                date_from = self._parse_iso(date_range.get("from"), now - timedelta(days=365))
+                date_to = self._parse_iso(date_range.get("to"), now)
+                erase_at = self._parse_iso(perm.get("dataEraseAt"), now + timedelta(days=30))
+                patient_abha = patient_abha or "unknown@sbx"
+            else:
+                try:
+                    date_from = _consent_timestamp(date_range.get("from"))
+                    date_to = _consent_timestamp(date_range.get("to"))
+                    erase_at = _consent_timestamp(perm.get("dataEraseAt"))
+                except ValueError as exc:
+                    raise ABDMError("Consent notification requires valid timestamps", "ABDM-CONSENT-NOTIFY", 422) from exc
+                if date_from > date_to or erase_at <= now or not _has_consent_scope(patient_abha, care_contexts, hi_types):
+                    raise ABDMError("Consent notification requires a valid patient and record scope", "ABDM-CONSENT-NOTIFY", 422)
+
+            if existing is None:
+                existing = ABDMConsentArtefact(consent_id=consent_id, role="HIP", hip_id=hip_id)
+                db.add(existing)
+            existing.patient_abha = patient_abha
+            existing.hiu_id = (detail.get("hiu") or {}).get("id")
+            existing.hi_types = hi_types
+            existing.care_contexts = care_contexts
+            existing.date_from = date_from
+            existing.date_to = date_to
+            existing.data_erase_at = erase_at
+            existing.purpose_code = (detail.get("purpose") or {}).get("code", "CAREMGT")
+            existing.purpose_text = (detail.get("purpose") or {}).get("text", "Care Management")
+            existing.artefact_payload = detail
+
+        existing.status = consent_status
+        existing.signature_verified = is_verified
+        if consent_status == "GRANTED":
+            existing.signature = signature or None
+        # Acknowledge the callback only once the tenant-scoped change is durable.
+        await db.commit()
 
         await self._client.record_transaction(
             request_id=req_id,
@@ -475,79 +388,23 @@ class HIPService:
             payload=payload,
         )
 
-        perm = detail.get("permission") or {}
-        date_range = perm.get("dateRange") or {}
-        now = datetime.now(UTC)
-        date_from = self._parse_iso(date_range.get("from"), now - timedelta(days=365))
-        date_to = self._parse_iso(date_range.get("to"), now)
-        erase_at = self._parse_iso(perm.get("dataEraseAt"), now + timedelta(days=30))
-        patient_abha = detail.get("patient", {}).get("id", "unknown@sbx")
-        hi_types = detail.get("hiTypes") or ["OPConsultation", "Prescription", "DiagnosticReport"]
-        care_contexts = detail.get("careContexts") or []
+        return await self.acknowledge_consent(payload, hip_id)
 
-        artefact_record = {
-            "consent_id": consent_id,
-            "role": "HIP",
-            "patient_abha": patient_abha,
-            "status": consent_status,
-            "hi_types": hi_types,
-            "care_contexts": care_contexts,
-            "date_from": date_from,
-            "date_to": date_to,
-            "data_erase_at": erase_at,
-            "hip_id": detail.get("hip", {}).get("id") or self._client.settings.hip_id,
-            "hiu_id": detail.get("hiu", {}).get("id"),
-            "signature_verified": is_verified,
-        }
-        try:
-            from app.models.abdm import ABDMConsentArtefact
-
-            existing = (
-                await db.execute(
-                    select(ABDMConsentArtefact).where(
-                        ABDMConsentArtefact.consent_id == consent_id
-                    )
-                )
-            ).scalar_one_or_none()
-            if existing:
-                existing.status = consent_status
-                existing.signature_verified = is_verified
-            else:
-                db.add(
-                    ABDMConsentArtefact(
-                        consent_id=consent_id,
-                        role="HIP",
-                        patient_abha=patient_abha,
-                        purpose_code=detail.get("purpose", {}).get("code", "CAREMGT"),
-                        purpose_text=detail.get("purpose", {}).get("text", "Care Management"),
-                        status=consent_status,
-                        hi_types=hi_types,
-                        care_contexts=care_contexts,
-                        date_from=date_from,
-                        date_to=date_to,
-                        data_erase_at=erase_at,
-                        hip_id=artefact_record["hip_id"],
-                        hiu_id=artefact_record["hiu_id"],
-                        signature=signature[:1024] if signature else None,
-                        signature_verified=is_verified,
-                        artefact_payload=detail,
-                    )
-                )
-            await db.flush()
-        except Exception as exc:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            logger.debug("HIP consent artefact DB persist fallback: %s", exc)
-
+    async def acknowledge_consent(self, payload: dict[str, Any], hip_id: str) -> dict[str, Any]:
+        notification = payload["notification"]
+        consent_id = notification.get("consentId") or notification["consentDetail"]["consentId"]
+        req_id = payload["requestId"]
         on_notify_body = {
             "requestId": str(uuid.uuid4()),
             "timestamp": utc_timestamp_iso(),
             "acknowledgement": {"status": "OK", "consentId": consent_id},
-            "resp": {"requestId": req_id},
+            "response": {"requestId": req_id},
         }
         await self._client._make_request(
             method="POST",
             endpoint=ABDM_ENDPOINTS["hip_consent_on_notify"],
             data=on_notify_body,
+            headers={"X-HIP-ID": hip_id},
             correlation_id=consent_id,
         )
         return on_notify_body
@@ -562,9 +419,21 @@ class HIPService:
         req_id = payload.get("requestId") or str(uuid.uuid4())
         txn_id = payload.get("transactionId") or str(uuid.uuid4())
         hi_req = payload.get("hiRequest") or {}
+        if not isinstance(hi_req, dict) or not isinstance(hi_req.get("consent", {}), dict):
+            raise ABDMError("Invalid transfer request", http_status=422)
         consent_id = hi_req.get("consent", {}).get("id") or payload.get("consent_id") or ""
         data_push_url = hi_req.get("dataPushUrl") or payload.get("data_push_url") or ""
         key_material = hi_req.get("keyMaterial") or payload.get("key_material") or {}
+        mock = self._client.mode == ABDMMode.MOCK
+        if not mock and (not isinstance(consent_id, str) or not consent_id.strip()
+                         or not isinstance(data_push_url, str)):
+            raise ABDMError("Invalid transfer identifiers", http_status=422)
+        hospital = current_hospital.get()
+        if not mock and (not hospital or not hospital.get("hip_id")):
+            raise _consent_denied()
+        hip_id = str(hospital["hip_id"]) if hospital and hospital.get("hip_id") else self._client.settings.hip_id
+        has_recipient_keys = bool(isinstance(key_material, dict) and isinstance(key_material.get("dhPublicKey"), dict)
+                                  and key_material["dhPublicKey"].get("keyValue") and key_material.get("nonce"))
 
         await self._client.record_transaction(
             request_id=req_id,
@@ -576,87 +445,76 @@ class HIPService:
             payload=payload,
         )
 
-        # Verify consent artefact status (must be GRANTED and within erase window)
         artefact = await self._load_consent_artefact(db, consent_id)
         if artefact and artefact.get("status") != "GRANTED":
-            raise ABDMError(
-                message=f"Consent {consent_id} is not active (status={artefact.get('status')})",
-                error_code="ABDM-1006",
-                http_status=403,
-            )
+            raise _consent_denied()
+        if not mock and artefact and not isinstance(hi_req.get("dateRange"), dict):
+            raise ABDMError("A requested date range is required", http_status=422)
+        scope = self._verified_transfer_scope(artefact, hospital, hi_req.get("dateRange")) if not mock else None
 
         from app.services.ipd_abdm import discharge_bundle, ipd_references
 
         inpatient = {}
         recorded_contexts = (artefact or {}).get("care_contexts") or []
+        recorded_types = (artefact or {}).get("hi_types") or []
+        if not mock and (not has_recipient_keys or not data_push_url):
+            raise ABDMError("Live export requires recipient key material and a delivery URL", "ABDM-FHIR-RECIPIENT", 422)
+        if not mock and not callback_trust.trusted_recipient(
+            self._client.mode, (artefact or {}).get("hiu_id") or "", data_push_url
+        ):
+            raise _consent_denied()
         references = ipd_references(recorded_contexts)
         if references and len(recorded_contexts) != 1:
             raise ABDMError("Request one inpatient discharge document per transfer", "ABDM-IPD-422", 422)
         for reference in references:
-            if not key_material.get("dhPublicKey", {}).get("keyValue") or not key_material.get("nonce"):
+            if not has_recipient_keys:
                 raise ABDMError("Discharge export requires recipient key material", "ABDM-IPD-422", 422)
-            inpatient[reference] = await discharge_bundle(db, reference, consent_id)
+            window = (scope.date_from, scope.date_to) if scope else None
+            inpatient[reference] = await discharge_bundle(db, reference, consent_id, requested_window=window)
 
-        # Step A: Acknowledge receipt to NHA Gateway (`/v0.5/health-information/hip/on-request`)
-        on_req_body = {
-            "requestId": str(uuid.uuid4()),
-            "timestamp": utc_timestamp_iso(),
-            "hiRequest": {"transactionId": txn_id, "sessionStatus": "ACKNOWLEDGED"},
-            "resp": {"requestId": req_id},
-        }
-        await self._client._make_request(
-            method="POST",
-            endpoint=ABDM_ENDPOINTS["hip_hi_on_request"],
-            data=on_req_body,
-            correlation_id=txn_id,
-        )
-
-        # Step B: Serialize internal clinical records into NRCeS FHIR R4 Bundles
-        care_contexts = (artefact or {}).get("care_contexts") or [
+        # Validate every requested record before acknowledging or pushing any data.
+        care_contexts = recorded_contexts or [
             {"careContextReference": f"ENC-{txn_id[:8]}"}
         ]
-        hi_types = (artefact or {}).get("hi_types") or [
+        hi_types = recorded_types or [
             "OPConsultation",
             "Prescription",
             "DiagnosticReport",
         ]
 
-        hip_keypair = generate_ephemeral_keypair()
-        encrypted_entries: list[dict[str, Any]] = []
+        pages: list[dict[str, Any]] = []
+        manifest: list[dict[str, Any]] = []
+        providers: set[str] = set()
+        recipient_expiry = None
+        if not mock:
+            refs = [_care_context_reference(entry) for entry in care_contexts]
+            if len(set(refs)) != len(refs) or (references and set(hi_types) != {"DischargeSummary"}):
+                raise _consent_denied()
+        if not has_recipient_keys:
+            key_material = generate_ephemeral_keypair().to_key_material()
         status_entries: list[dict[str, Any]] = []
 
         for ctx in care_contexts:
-            ref = ctx.get("careContextReference") or ctx.get("referenceNumber") or "ENC-DEFAULT"
+            ref = _care_context_reference(ctx)
+            if ref is None:
+                if not mock:
+                    raise ABDMError("Live export requires a care context reference", "ABDM-FHIR-CONSENT", 422)
+                ref = "ENC-DEFAULT"
             if ref.startswith("IPD-"):
                 bundles = [inpatient[ref]]
             else:
-                bundles = await self._build_fhir_bundles_for_context(db, ref, hi_types)
+                bundles = await self._build_fhir_bundles_for_context(db, ref, hi_types, scope=scope)
 
             for bundle in bundles:
-                bundle_json = json.dumps(bundle, default=str)
-                if key_material.get("dhPublicKey", {}).get("keyValue") and key_material.get("nonce"):
-                    encrypted_content, hip_keypair = encrypt_fhir_bundle(
-                        plaintext_json=bundle_json,
-                        receiver_key_material=key_material,
-                        sender_keypair=hip_keypair,
-                    )
-                else:
-                    # Only used if caller omitted Curve25519 keyMaterial in a dry-run test
-                    peer_sim = generate_ephemeral_keypair()
-                    encrypted_content, hip_keypair = encrypt_fhir_bundle(
-                        plaintext_json=bundle_json,
-                        receiver_key_material=peer_sim.to_key_material(),
-                        sender_keypair=hip_keypair,
-                    )
-
-                encrypted_entries.append(
-                    {
-                        "content": encrypted_content,
-                        "media": "application/fhir+json",
-                        "checksum": "",
-                        "careContextReference": ref,
-                    }
-                )
+                providers.update(str(e["resource"]["id"]) for e in bundle["entry"]
+                                 if e["resource"]["resourceType"] == "Practitioner")
+                if not mock and recipient_expiry is None:
+                    recipient_expiry = m2_delivery.validate_keys(key_material)
+                manifest.append({"context": ref, "resources": [
+                    (item["resource"]["resourceType"], item["resource"]["id"])
+                    for item in bundle["entry"][1:]
+                ]})
+                pages.append(m2_delivery.page(bundle, ref, key_material))
             status_entries.append(
                 {
                     "careContextReference": ref,
@@ -665,24 +523,44 @@ class HIPService:
                 }
             )
 
-        # Step C: Push encrypted FHIR bundles to HIU's dataPushUrl
-        push_payload = {
-            "pageNumber": 1,
-            "pageCount": 1,
-            "transactionId": txn_id,
-            "entries": encrypted_entries,
-            "keyMaterial": hip_keypair.to_key_material(),
+        on_req_body = {
+            "requestId": str(uuid.uuid4()),
+            "timestamp": utc_timestamp_iso(),
+            "hiRequest": {"transactionId": txn_id, "sessionStatus": "ACKNOWLEDGED"},
+            "response": {"requestId": req_id},
         }
-        if data_push_url:
-            await self._client._make_request(
-                method="POST",
-                endpoint=data_push_url,
-                data=push_payload,
-                require_auth=False,
-                correlation_id=txn_id,
-            )
+        if not pages:
+            raise _consent_denied()
+        if not mock:
+            await m4_evidence.require_exchange(db, "HIP", providers)
+        fingerprint = {"request": hi_req, "records": manifest, "consent": consent_id, "hip": hip_id,
+                       "recipient": data_push_url, "keys": key_material}
 
-        # Step D: Send delivery confirmation (`/v0.5/health-information/notify`)
+        async def deliver(step: str, endpoint: str, data: dict, recipient: bool = False) -> None:
+            async def send() -> None:
+                now = datetime.now(UTC)
+                if scope and (scope.data_erase_at <= now or recipient_expiry is None or recipient_expiry <= now):
+                    raise _consent_denied()
+                options = ({"target": "recipient", "require_auth": False} if recipient
+                           else {"headers": {"X-HIP-ID": hip_id}})
+                response = await self._client._make_request(
+                    method="POST", endpoint=endpoint, data=data, correlation_id=txn_id, **options,
+                )
+                if isinstance(response, dict) and (response.get("error") or response.get("status") in ("FAILED", "FAILURE")):
+                    raise ABDMError("Transfer refused", http_status=502)
+            if mock:
+                await send()
+            else:
+                await m2_delivery.checkpoint(txn_id, step, fingerprint, send)
+
+        await deliver("ack", ABDM_ENDPOINTS["hip_hi_on_request"], on_req_body)
+        if data_push_url:
+            for index, page in enumerate(pages):
+                await deliver(f"page_{index}", data_push_url, {
+                    "pageNumber": index, "pageCount": len(pages), "transactionId": txn_id, **page,
+                }, recipient=True)
+
+        # Send delivery confirmation to the gateway.
         notify_payload = {
             "requestId": str(uuid.uuid4()),
             "timestamp": utc_timestamp_iso(),
@@ -690,25 +568,20 @@ class HIPService:
                 "consentId": consent_id,
                 "transactionId": txn_id,
                 "doneAt": utc_timestamp_iso(),
-                "notifier": {"type": "HIP", "id": self._client.settings.hip_id},
+                "notifier": {"type": "HIP", "id": hip_id},
                 "statusNotification": {
                     "sessionStatus": "TRANSFERRED",
-                    "hipId": self._client.settings.hip_id,
+                    "hipId": hip_id,
                     "statusResponses": status_entries,
                 },
             },
         }
-        await self._client._make_request(
-            method="POST",
-            endpoint=ABDM_ENDPOINTS["hi_notify"],
-            data=notify_payload,
-            correlation_id=txn_id,
-        )
+        await deliver("notify", ABDM_ENDPOINTS["hi_notify"], notify_payload)
 
         return {
             "transaction_id": txn_id,
             "consent_id": consent_id,
-            "bundles_pushed": len(encrypted_entries),
+            "bundles_pushed": len(pages),
             "encryption": "FIDELIUS_ECDH_CURVE25519_AES256_GCM",
             "session_status": "TRANSFERRED",
         }
@@ -717,104 +590,296 @@ class HIPService:
     # Internal DB & FHIR Serialization Helpers
     # ------------------------------------------------------------------
 
-    async def _find_patient_and_contexts(
-        self,
-        db: AsyncSession,
-        *,
-        abha_number: str | None,
-        abha_address: str | None,
-    ) -> dict[str, Any] | None:
-        try:
-            from app.models.encounter import Encounter
-            from app.models.patient import Patient
-
-            conditions = []
-            if abha_number:
-                conditions.append(Patient.abha_id == abha_number)
-            if abha_address:
-                conditions.append(Patient.abha_address == abha_address)
-
-            if not conditions:
-                return None
-
-            query = select(Patient).where(Patient.is_deleted == False)
-            if len(conditions) == 2:
-                query = query.where(conditions[0] | conditions[1])
-            else:
-                query = query.where(conditions[0])
-
-            patient = (await db.execute(query)).scalar_one_or_none()
-            if not patient:
-                return None
-
-            enc_res = await db.execute(
-                select(Encounter).where(
-                    Encounter.patient_id == patient.id,
-                    Encounter.is_deleted == False,
-                )
-            )
-            encounters = enc_res.scalars().all()
-            care_contexts = [
-                {
-                    "referenceNumber": str(enc.id),
-                    "display": f"{enc.encounter_type.value if hasattr(enc.encounter_type, 'value') else enc.encounter_type} - {enc.department} ({enc.created_at.strftime('%Y-%m-%d')})",
-                }
-                for enc in encounters
-            ] or [
-                {
-                    "referenceNumber": f"UHID-{patient.registration_number}",
-                    "display": f"Hospital Registration Profile ({patient.registration_number})",
-                }
-            ]
-            return {
-                "referenceNumber": str(patient.id),
-                "display": f"{patient.first_name} {patient.last_name}",
-                "careContexts": care_contexts,
-                "matchedBy": ["HEALTH_ID"],
-            }
-        except Exception as exc:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            logger.debug("Local patient discovery query fallback: %s", exc)
-            return None
-
     async def _load_consent_artefact(
         self, db: AsyncSession, consent_id: str
     ) -> dict[str, Any] | None:
-        try:
-            from app.models.abdm import ABDMConsentArtefact
+        from app.models.abdm import ABDMConsentArtefact
 
-            row = (
-                await db.execute(
-                    select(ABDMConsentArtefact).where(
-                        ABDMConsentArtefact.consent_id == consent_id
-                    )
-                )
-            ).scalar_one_or_none()
-            if row:
-                return {
-                    "consent_id": row.consent_id,
-                    "status": row.status,
-                    "hi_types": row.hi_types or [],
-                    "care_contexts": row.care_contexts or [],
-                    "date_from": row.date_from,
-                    "date_to": row.date_to,
-                }
-        except Exception:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-        return None
+        query = select(ABDMConsentArtefact).where(
+            ABDMConsentArtefact.consent_id == consent_id, ABDMConsentArtefact.is_deleted.is_(False),
+        )
+        hospital = current_hospital.get()
+        if hospital:
+            query = query.where(ABDMConsentArtefact.hospital_id == hospital["hospital_id"])
+        # Keep a concurrent revocation from changing this artefact during the transfer.
+        row = await db.scalar(query.with_for_update(read=True))
+        if row is None:
+            return None
+        if self._client.mode != ABDMMode.MOCK and row.status == "GRANTED":
+            trust = callback_trust.trusted_profile(self._client.mode)
+            detail = row.artefact_payload
+            if (not trust or not isinstance(detail, dict) or not row.signature
+                    or not trust.verify_grant(detail, row.signature)
+                    or detail.get("consentId") != consent_id
+                    or (detail.get("hiu") or {}).get("id") != row.hiu_id
+                    or (detail.get("hip") or {}).get("id") != row.hip_id
+                    or (detail.get("patient") or {}).get("id") != row.patient_abha
+                    or detail.get("careContexts") != row.care_contexts or detail.get("hiTypes") != row.hi_types):
+                raise _consent_denied()
+            permission = detail["permission"]
+            if (_consent_timestamp(permission["dataEraseAt"]) != row.data_erase_at
+                    or _consent_timestamp(permission["dateRange"]["from"]) != row.date_from
+                    or _consent_timestamp(permission["dateRange"]["to"]) != row.date_to):
+                raise _consent_denied()
+        return {
+            "hiu_id": row.hiu_id,
+            "status": row.status, "role": row.role, "hospital_id": str(row.hospital_id), "hip_id": row.hip_id,
+            "signature_verified": row.signature_verified, "patient_abha": row.patient_abha,
+            "hi_types": row.hi_types, "care_contexts": row.care_contexts,
+            "date_from": row.date_from, "date_to": row.date_to, "data_erase_at": row.data_erase_at,
+        }
+
+    @staticmethod
+    def _verified_transfer_scope(
+        artefact: dict[str, Any] | None, hospital: dict[str, Any] | None, requested_window: Any,
+    ) -> HIPRecordScope:
+        if (
+            not artefact or not hospital or artefact.get("role") != "HIP" or not artefact.get("signature_verified")
+            or artefact.get("hospital_id") != str(hospital["hospital_id"]) or artefact.get("hip_id") != hospital["hip_id"]
+            or not _has_consent_scope(artefact.get("patient_abha"), artefact.get("care_contexts"), artefact.get("hi_types"))
+        ):
+            raise _consent_denied()
+        try:
+            date_from = _consent_timestamp(artefact.get("date_from"))
+            date_to = _consent_timestamp(artefact.get("date_to"))
+            erase_at = _consent_timestamp(artefact.get("data_erase_at"))
+            if requested_window is not None:
+                if not isinstance(requested_window, dict):
+                    raise ValueError("Invalid requested date range")
+                start = _consent_timestamp(requested_window.get("from"))
+                end = _consent_timestamp(requested_window.get("to"))
+            else:
+                start, end = date_from, date_to
+        except ValueError as exc:
+            raise _consent_denied() from exc
+        if erase_at <= datetime.now(UTC) or not date_from <= start <= end <= date_to:
+            raise _consent_denied()
+        references = [item.get("patientReference") for item in artefact["care_contexts"] if "patientReference" in item]
+        if references and (len(references) != len(artefact["care_contexts"])
+                           or any(not isinstance(ref, str) or not ref.strip() or ref != references[0]
+                                  for ref in references)):
+            raise _consent_denied()
+        return HIPRecordScope(str(hospital["hospital_id"]), artefact["patient_abha"], start, end, erase_at,
+                              references[0] if references else None)
 
     async def _build_fhir_bundles_for_context(
         self,
         db: AsyncSession,
         care_context_ref: str,
         hi_types: list[str],
+        *,
+        scope: HIPRecordScope | None = None,
     ) -> list[dict[str, Any]]:
-        """Serialize real DB encounter/Rx/lab/discharge data into NRCeS FHIR R4 Document Bundles."""
+        """Use recorded clinical data for live exchanges and keep fixtures in MOCK."""
+        mock = self._client.mode == ABDMMode.MOCK
+        supported = {"OPConsultation", "Prescription"}
+        requested = set(hi_types) & supported
+        if not mock and (not requested or set(hi_types) - supported):
+            raise ABDMError("Unsupported encounter document type", "ABDM-FHIR-TYPE", 422)
+
+        bundles = []
+        if requested:
+            try:
+                bundles = await self._stored_fhir_bundles(db, care_context_ref, requested, scope)
+            except ABDMError as exc:
+                if not mock or exc.error_code not in {"ABDM-FHIR-NOT-FOUND", "ABDM-FHIR-IDENTIFIER"}:
+                    raise
+                return self._mock_fhir_bundles(care_context_ref, hi_types)
+        if mock:
+            bundles.extend(self._mock_fhir_bundles(care_context_ref, list(set(hi_types) - supported)))
+        return bundles
+
+    async def _stored_fhir_bundles(
+        self, db: AsyncSession, care_context_ref: str, requested: set[str], scope: HIPRecordScope | None,
+    ) -> list[dict[str, Any]]:
+        from sqlalchemy.orm import load_only, selectinload
+
+        from app.models.abdm import ABDMCareContextLink
+        from app.models.clinical import ClinicalNote, Prescription, PrescriptionStatus
+        from app.models.encounter import Encounter
+        from app.models.patient import Patient
+        from app.models.tenant import Hospital
+        from app.models.user import User
+
+        missing_record = ABDMError("Required encounter records are unavailable", "ABDM-FHIR-NOT-FOUND", 404)
+        try:
+            encounter_id = str(uuid.UUID(care_context_ref))
+        except ValueError as exc:
+            raise missing_record from exc
+        encounter_query = select(Encounter).where(Encounter.id == encounter_id, Encounter.is_deleted.is_(False))
+        tenant = current_hospital.get()
+        if tenant:
+            encounter_query = encounter_query.where(Encounter.hospital_id == tenant["hospital_id"])
+        encounter = await db.scalar(encounter_query)
+        if encounter is None:
+            if scope:
+                raise _consent_denied()
+            raise missing_record
+        hid = encounter.hospital_id
+        patient = await db.scalar(select(Patient).options(load_only(
+            Patient.id, Patient.first_name, Patient.last_name, Patient.gender, Patient.date_of_birth,
+            Patient.abha_id, Patient.abha_address, Patient.registration_number, Patient.abha_kyc_status, Patient.abha_verified_at,
+        )).where(Patient.id == encounter.patient_id, Patient.hospital_id == hid, Patient.is_deleted.is_(False)))
+        hospital = await db.scalar(select(Hospital).where(
+            Hospital.id == hid, Hospital.is_deleted.is_(False), Hospital.is_active.is_(True),
+        ))
+        if patient is None or hospital is None:
+            raise missing_record
+        visit_start = encounter.start_time or encounter.check_in_time or encounter.created_at
+        if scope:
+            if (patient.abha_kyc_status != "VERIFIED" or not patient.abha_verified_at
+                    or (scope.patient_reference and scope.patient_reference != str(patient.id))):
+                raise _consent_denied()
+            if str(hid) != scope.hospital_id or patient.abha_address != scope.patient_abha or not (
+                scope.date_from <= visit_start <= scope.date_to
+            ):
+                raise _consent_denied()
+            linked = await db.scalar(select(ABDMCareContextLink.id).where(
+                ABDMCareContextLink.hospital_id == hid, ABDMCareContextLink.patient_id == patient.id,
+                ABDMCareContextLink.abha_address == scope.patient_abha,
+                ABDMCareContextLink.care_context_ref == care_context_ref,
+                ABDMCareContextLink.link_request_mode == self._client.mode.value,
+                ABDMCareContextLink.link_request_hip_id == (tenant or {}).get("hip_id"),
+                ABDMCareContextLink.status == "LINKED", ABDMCareContextLink.is_deleted.is_(False),
+            ).limit(1))
+            if linked is None:
+                raise _consent_denied()
+
+        rx_query = select(Prescription).options(
+            load_only(Prescription.id, Prescription.doctor_id, Prescription.created_at, Prescription.signed_at),
+            selectinload(Prescription.items),
+        ).where(
+            Prescription.hospital_id == hid, Prescription.encounter_id == encounter.id,
+            Prescription.is_deleted.is_(False), Prescription.signed_at.is_not(None), Prescription.status.in_([
+                PrescriptionStatus.SIGNED, PrescriptionStatus.PARTIALLY_DISPENSED, PrescriptionStatus.DISPENSED,
+            ]),
+        )
+        if scope:
+            rx_time = func.coalesce(Prescription.signed_at, Prescription.created_at)
+            rx_query = rx_query.where(rx_time.between(scope.date_from, scope.date_to))
+        prescriptions = (await db.scalars(rx_query.order_by(Prescription.signed_at, Prescription.id))).all()
+        orders = [
+            (rx, sorted((item for item in rx.items if not item.is_deleted and item.hospital_id == hid),
+                        key=lambda item: str(item.id)))
+            for rx in prescriptions
+        ]
+        orders = [(rx, items) for rx, items in orders if items]
+        if "Prescription" in requested and not orders:
+            raise missing_record
+
+        doctor_ids = {encounter.doctor_id} | {rx.doctor_id for rx, _ in orders}
+        doctors_query = select(User).options(load_only(
+            User.id, User.full_name, User.registration_number,
+        )).where(User.hospital_id == hid, User.id.in_(doctor_ids), User.is_deleted.is_(False)).order_by(User.id)
+        doctors = (await db.scalars(doctors_query)).all()
+        if {str(doctor.id) for doctor in doctors} != {str(doctor_id) for doctor_id in doctor_ids}:
+            raise missing_record
+        if requested and not (
+            (patient.registration_number or "").strip()
+            and (hospital.hfr_facility_id or "").strip()
+            and all((doctor.registration_number or "").strip() for doctor in doctors)
+        ):
+            raise ABDMError(
+                "Prescription export requires a patient UHID, practitioner registration numbers and an HFR facility ID",
+                "ABDM-FHIR-IDENTIFIER", 422,
+            )
+        practitioners = {
+            str(doctor.id): build_practitioner_resource(str(doctor.id), doctor.full_name, doctor.registration_number)
+            for doctor in doctors
+        }
+
+        patient_res = build_patient_resource(
+            str(patient.id), f"{patient.first_name} {patient.last_name}", patient.gender.value,
+            patient.date_of_birth.isoformat() if patient.date_of_birth else None, abha_id=patient.abha_id,
+            uhid=patient.registration_number, hospital_id=str(hid),
+        )
+        organization = build_organization_resource(str(hid), hospital.name, hospital.hfr_facility_id)
+        if not hospital.hfr_facility_id:
+            organization.pop("identifier", None)
+        attending = practitioners[str(encounter.doctor_id)]
+        encounter_res = build_encounter_resource(
+            str(encounter.id), str(patient.id), str(encounter.doctor_id),
+            encounter.status.value, encounter.encounter_type.value,
+            visit_start.isoformat(),
+            encounter.end_time.isoformat() if encounter.end_time else None,
+        )
+        if encounter.end_time is None:
+            encounter_res["period"].pop("end", None)
+
+        bundles = []
+        medications = []
+        for rx, items in orders:
+            authored_on = (rx.signed_at or rx.created_at).isoformat()
+            requests = [build_medication_request(
+                str(item.id), str(patient.id), str(rx.doctor_id), str(encounter.id),
+                item.drug_name, item.dosage, item.frequency, item.duration_days,
+                snomed_ct_code=item.snomed_ct_code, authored_on=authored_on, quantity=item.quantity,
+                route=item.route, substitutable=item.is_substitutable,
+                additional_instructions=[*(item.meal_timing or []), *([item.instructions] if item.instructions else [])],
+            ) for item in items]
+            medications.extend(requests)
+            if "Prescription" in requested:
+                bundles.append(build_prescription_bundle(
+                    patient=patient_res, practitioner=practitioners[str(rx.doctor_id)],
+                    organization=organization, encounter=encounter_res, medications=requests,
+                    encounter_practitioner=attending, authored_on=authored_on,
+                ))
+
+        if "OPConsultation" in requested:
+            notes_query = select(ClinicalNote).where(
+                ClinicalNote.hospital_id == hid, ClinicalNote.encounter_id == encounter.id,
+                ClinicalNote.is_deleted.is_(False), ClinicalNote.finalized_at.is_not(None),
+                ClinicalNote.author_id == encounter.doctor_id, ClinicalNote.note_type == "SOAP",
+            ).order_by(ClinicalNote.finalized_at.desc(), ClinicalNote.id).limit(1)
+            if scope:
+                notes_query = notes_query.where(ClinicalNote.finalized_at.between(scope.date_from, scope.date_to))
+            note = await db.scalar(notes_query)
+            if not note or not note.finalized_at or not note.assessment or not note.icd_codes:
+                raise missing_record
+            conditions = [
+                build_condition_resource(str(uuid.uuid5(uuid.UUID(str(note.id)), code)), str(patient.id),
+                                         str(encounter.id), code, note.assessment)
+                for code in dict.fromkeys(note.icd_codes)
+            ]
+            for condition in conditions:
+                condition["recordedDate"] = note.finalized_at.isoformat()
+            observations = []
+            for field, loinc, label, unit in (
+                ("temperature", "8310-5", "Body temperature", "Cel"), ("pulse", "8867-4", "Heart rate", "/min"),
+                ("bp_systolic", "8480-6", "Systolic blood pressure", "mm[Hg]"),
+                ("bp_diastolic", "8462-4", "Diastolic blood pressure", "mm[Hg]"),
+                ("spo2", "59408-5", "Oxygen saturation by pulse oximetry", "%"),
+                ("respiratory_rate", "9279-1", "Respiratory rate", "/min"),
+                ("height", "8302-2", "Body height", "cm"), ("weight", "29463-7", "Body weight", "kg"),
+                ("bmi", "39156-5", "Body mass index", "kg/m2"),
+            ):
+                value = (note.vitals or {}).get(field)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    obs = build_observation_resource(str(uuid.uuid5(uuid.UUID(str(note.id)), field)),
+                                                     str(patient.id), str(encounter.id), loinc, label, value, unit)
+                    obs["effectiveDateTime"] = note.created_at.isoformat()
+                    observations.append(obs)
+            bundles.insert(0, build_op_consult_bundle(
+                patient=patient_res, practitioner=attending, organization=organization,
+                encounter=encounter_res, conditions=conditions, medications=medications, observations=observations,
+                authored_on=note.finalized_at.isoformat(),
+                soap=[("Subjective", note.subjective), ("Objective", note.objective),
+                      ("Assessment", note.assessment), ("Plan", note.plan)],
+                additional_practitioners=[resource for resource in practitioners.values() if resource is not attending],
+            ))
+        return bundles
+
+    def _mock_fhir_bundles(self, care_context_ref: str, hi_types: list[str]) -> list[dict[str, Any]]:
+        """Produce example documents for a simulated care context."""
+        if not hi_types:
+            return []
         patient_res = build_patient_resource(
             patient_id=f"pat-{care_context_ref[:8]}",
             name="Verified ABHA Patient",
             gender="OTHER",
             dob="1990-01-01",
+            uhid=f"MOCK-{care_context_ref[:8]}",
+            hospital_id="mock",
         )
         practitioner_res = build_practitioner_resource(
             practitioner_id="prac-hms-01",
@@ -838,85 +903,7 @@ class HIPService:
         observations: list[dict[str, Any]] = []
         medications: list[dict[str, Any]] = []
 
-        # Attempt to enrich with live SQLAlchemy records if care_context_ref is an Encounter UUID
-        try:
-            from sqlalchemy.orm import selectinload
-
-            from app.models.clinical import ClinicalNote, Prescription, PrescriptionStatus
-            from app.models.encounter import Encounter
-            from app.models.patient import Patient
-
-            enc = (
-                await db.execute(select(Encounter).where(Encounter.id == care_context_ref))
-            ).scalar_one_or_none()
-            if enc:
-                pat = (
-                    await db.execute(select(Patient).where(Patient.id == enc.patient_id))
-                ).scalar_one_or_none()
-                if pat:
-                    patient_res = build_patient_resource(
-                        patient_id=str(pat.id),
-                        name=f"{pat.first_name} {pat.last_name}",
-                        gender=pat.gender.value if hasattr(pat.gender, "value") else str(pat.gender),
-                        dob=pat.date_of_birth.isoformat() if pat.date_of_birth else "1990-01-01",
-                        abha_id=pat.abha_id,
-                    )
-                encounter_res = build_encounter_resource(
-                    encounter_id=str(enc.id),
-                    patient_id=patient_res["id"],
-                    doctor_id=str(enc.doctor_id),
-                    status=enc.status.value if hasattr(enc.status, "value") else str(enc.status),
-                    encounter_type=enc.encounter_type.value if hasattr(enc.encounter_type, "value") else str(enc.encounter_type),
-                    start_time=enc.created_at.isoformat(),
-                )
-                notes = (
-                    await db.execute(
-                        select(ClinicalNote).where(ClinicalNote.encounter_id == enc.id)
-                    )
-                ).scalars().all()
-                for n in notes:
-                    if n.assessment:
-                        conditions.append(
-                            build_condition_resource(
-                                condition_id=str(uuid.uuid4()),
-                                patient_id=patient_res["id"],
-                                encounter_id=str(enc.id),
-                                icd_code="J06.9",
-                                display_name=n.assessment[:180],
-                            )
-                        )
-                rxs = (
-                    await db.execute(
-                        select(Prescription).options(selectinload(Prescription.items)).where(
-                            Prescription.encounter_id == enc.id, Prescription.is_deleted.is_(False),
-                            Prescription.status.in_([PrescriptionStatus.SIGNED, PrescriptionStatus.DISPENSED]),
-                        )
-                    )
-                ).scalars().all()
-                for rx in rxs:
-                    for item in getattr(rx, "items", []) or []:
-                        if item.is_deleted:
-                            continue
-                        medications.append(
-                            build_medication_request(
-                                med_id=str(item.id),
-                                patient_id=patient_res["id"],
-                                doctor_id=str(rx.doctor_id),
-                                encounter_id=str(enc.id),
-                                medication_name=item.drug_name,
-                                dosage=item.dosage,
-                                frequency=item.frequency,
-                                duration_days=item.duration_days,
-                                snomed_ct_code=item.snomed_ct_code,
-                                additional_instructions=[*item.meal_timing, *([item.instructions] if item.instructions else [])],
-                            )
-                        )
-        except Exception as exc:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            logger.debug("FHIR context DB enrichment fallback: %s", exc)
-
-        # Ensure non-empty clinical artifacts for valid NRCeS DocumentBundles
-        if not conditions:
+        if "OPConsultation" in hi_types or "DischargeSummary" in hi_types:
             conditions.append(
                 build_condition_resource(
                     condition_id=str(uuid.uuid4()),
@@ -926,7 +913,7 @@ class HIPService:
                     display_name="Acute pharyngitis, unspecified",
                 )
             )
-        if not observations:
+        if "OPConsultation" in hi_types or "DiagnosticReport" in hi_types:
             observations.append(
                 build_observation_resource(
                     observation_id=str(uuid.uuid4()),
@@ -938,7 +925,7 @@ class HIPService:
                     unit="beats/minute",
                 )
             )
-        if not medications and self._client.mode == ABDMMode.MOCK:
+        if "Prescription" in hi_types or "OPConsultation" in hi_types or "DischargeSummary" in hi_types:
             medications.append(
                 build_medication_request(
                     med_id=str(uuid.uuid4()),

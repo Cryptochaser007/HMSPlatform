@@ -1,61 +1,38 @@
-"""ABDM Health Facility Registry (HFR) integration service."""
+"""Health facility verification. Only an exact registry match can be active."""
+from typing import Literal
 
-import logging
-from typing import Any
+from fastapi import HTTPException
+from pydantic import Field
 
-from pydantic import BaseModel
-
-from app.abdm.client import ABDMClient
+from app.abdm.m4_registry import Code, Evidence, Name, binding, one
 
 
-class HFRProfile(BaseModel):
-    facility_id: str
-    name: str
-    facility_type: str
-    address: str
-    ownership: str  # PUBLIC / PRIVATE
-    specialities: list[str] = []
-    services: list[str] = []
-    is_active: bool = True
+class HFRProfile(Evidence):
+    facility_id: Code
+    name: Name
+    facility_type: Code
+    address: Name
+    ownership: Code
+    specialities: list[Name] = Field(default_factory=list)
+    services: list[Name] = Field(default_factory=list)
+    status: Literal["ACTIVE", "INACTIVE", "SUSPENDED", "DRAFT", "SUBMITTED"]
+    verified: bool
+
+    @property
+    def is_active(self) -> bool:
+        return self.status == "ACTIVE" and self.verified
 
 
 class HFRService:
-    """Health Facility Registry integration and hospital profile management."""
-
-    def __init__(self, client: ABDMClient | None = None) -> None:
-        self.client = client or ABDMClient()
-
     async def get_facility_profile(self, facility_id: str) -> HFRProfile:
-        """Fetch facility details from ABDM HFR."""
-        try:
-            res = await self.client._make_request(
-                method="GET",
-                endpoint=f"/v1/facility/{facility_id}",
-            )
-            return HFRProfile(
-                facility_id=facility_id,
-                name=res.get("facilityName", "NABH Accredited Multi-speciality Hospital"),
-                facility_type=res.get("facilityType", "Hospital"),
-                address=res.get("address", "Sector 4, Healthcare Enclave, New Delhi"),
-                ownership="PRIVATE",
-                specialities=["Cardiology", "Orthopedics", "Pathology", "General Medicine"],
-                services=["OPD", "IPD", "ICU", "Diagnostics", "Pharmacy", "Radiology"],
-            )
-        except Exception:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            return HFRProfile(
-                facility_id=facility_id,
-                name="NABH Certified Multi-Speciality Hospital",
-                facility_type="Hospital",
-                address="Healthcare Campus, New Delhi 110001",
-                ownership="PRIVATE",
-                specialities=["Cardiology", "Orthopedics", "Pediatrics", "General Surgery"],
-                services=["OPD", "IPD", "Emergency", "Laboratory", "Radiology", "Pharmacy"],
-            )
-
-    async def register_facility(self, facility_data: dict[str, Any]) -> str:
-        """Submit hospital registration to HFR."""
-        return facility_data.get("facility_id", "IN0710000012")
+        connector = binding()
+        if facility_id != connector.facility:
+            raise HTTPException(403, "Facility is outside this hospital")
+        result = await connector.call("facility.search", facilityId=facility_id, page=1, size=10)
+        profile = one(HFRProfile, result)
+        if profile.facility_id != connector.facility:
+            raise HTTPException(409, "Facility identity mismatch")
+        return profile
 
 
 hfr_service = HFRService()

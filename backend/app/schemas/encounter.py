@@ -1,9 +1,11 @@
 """Pydantic v2 schemas for Encounters (OPD/IPD workflow)."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
+
+from app.core.config import get_settings
 
 
 class EncounterCreate(BaseModel):
@@ -35,6 +37,7 @@ class EncounterResponse(BaseModel):
     id: str
     patient_id: str
     doctor_id: str
+    doctor_name: str | None = None
     encounter_type: str
     status: str
     token_number: int | None = None
@@ -49,6 +52,22 @@ class EncounterResponse(BaseModel):
     follow_up_date: date | None = None
     priority: str
     created_at: datetime
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def opd_wait_minutes(self) -> int | None:
+        if self.encounter_type != "OPD" or not self.check_in_time:
+            return None
+        if not self.start_time and self.status != "CHECKED_IN":
+            return None
+        end = self.start_time or datetime.now(UTC)
+        return max(0, int((end - self.check_in_time).total_seconds() // 60))
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def opd_tat_breached(self) -> bool:
+        minutes = self.opd_wait_minutes
+        return minutes is not None and minutes >= get_settings().OPD_WAIT_TARGET_MINUTES
 
 
 class QueueResponse(BaseModel):

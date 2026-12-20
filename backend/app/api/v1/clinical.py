@@ -1,12 +1,14 @@
 """Electronic Medical Records (EMR): SOAP notes, vitals, prescriptions."""
 
 from typing import Any
+from urllib.parse import urlencode
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.patients import PatientRoute
+from app.api.v1.triage import router as triage_router
 from app.core.audit import AuditAction, get_audit_logger
 from app.core.database import get_db
 from app.core.rbac import Permission
@@ -17,16 +19,70 @@ from app.schemas.clinical import (
     ClinicalNoteCreate,
     ClinicalNoteResponse,
     ClinicalNoteUpdate,
+    ConsultationComplete,
+    ConsultationContext,
+    ConsultationHistory,
+    ConsultationResult,
     PrescriptionCreate,
     PrescriptionResponse,
     PrescriptionSign,
 )
 from app.schemas.rx_catalog import ICD10, DiagnosisSuggestion, TemplateSave
 from app.services import rx_allergy, rx_catalog_service
-from app.services.clinical_service import clinical_service
+from app.services.clinical_service import clinical_service, whatsapp_number
+from app.services.encounter_service import encounter_service
 from app.services.prescription_pdf import PageSize, render_prescription
 
 router = APIRouter(prefix="/clinical", tags=["Electronic Medical Records (EMR)"], route_class=PatientRoute)
+emr_read = Depends(require_permissions(Permission.ENCOUNTER_READ.value, Permission.EMR_READ.value))
+router.include_router(triage_router)
+
+
+@router.get("/encounters/{encounter_id}/context", response_model=ConsultationContext, dependencies=[emr_read])
+async def consultation_context(
+    encounter_id: UUID, user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> ConsultationContext:
+    encounter = await encounter_service.get_encounter(db, str(encounter_id))
+    return await clinical_service.consultation_context(db, encounter, user)
+
+
+@router.get("/encounters/{encounter_id}/history", response_model=ConsultationHistory, dependencies=[emr_read])
+async def consultation_history(
+    encounter_id: UUID, user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> ConsultationHistory:
+    encounter = await encounter_service.get_encounter(db, str(encounter_id))
+    return await clinical_service.consultation_history(db, encounter, user)
+
+
+@router.post("/encounters/{encounter_id}/complete", response_model=ConsultationResult,
+             dependencies=[Depends(require_permissions(Permission.EMR_CREATE.value, Permission.ENCOUNTER_UPDATE.value))])
+async def finalize_consultation(
+    encounter_id: UUID, data: ConsultationComplete,
+    user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> ConsultationResult:
+    return await clinical_service.finalize_consultation(db, str(encounter_id), data, user)
+
+
+@router.get("/encounters/{encounter_id}/whatsapp-link", dependencies=[emr_read])
+async def consultation_whatsapp_link(
+    encounter_id: UUID, response: Response,
+    user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    encounter = await encounter_service.get_encounter(db, str(encounter_id))
+    clinical_service.check_consultation_access(encounter, user)
+    if encounter.status != "COMPLETED":
+        raise HTTPException(409, "Complete the consultation before opening WhatsApp")
+    patient = await clinical_service.consultation_patient(db, encounter)
+    number = whatsapp_number(patient)
+    if not number:
+        raise HTTPException(404, "The patient has no eligible WhatsApp opt-in")
+    await (await get_audit_logger()).log(
+        db, user_id=user["user_id"], action=AuditAction.EXPORT, entity_type="ConsultationContact",
+        entity_id=encounter.id, new_value={"channel": "WHATSAPP"},
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    query = urlencode({"text": "Hello, please contact the hospital for your visit documents."})
+    return {"url": f"https://wa.me/{number}?{query}"}
 
 
 @router.get("/diagnosis-suggestions", response_model=list[DiagnosisSuggestion],

@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { CheckCircle2, ClipboardPlus, Search, Users } from 'lucide-react';
 import { registrationApi, type RegisteredPatient, type RegistryResult } from '../api';
 import { PatientRegistration } from '../components/patients/PatientRegistration';
 import { patientError } from '../api';
+import { PatientDetails } from '../components/patients/PatientDetails';
 import { ClearSelection, EmptyState, Skeleton, StatusPill } from '../components/ui/ClinicalUI';
 import { cardFocusState, useFocusGroup } from '../components/ui/FocusCard';
 import { useAbdmEnabled } from '../context/AbdmAvailability';
@@ -18,12 +19,16 @@ const shortDate = new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'sho
 
 export function Patients() {
   const { user }=useAuth();
-  const role=user?.role||'';
+  return <RegistryWorkspace key={[user?.hospital_id,user?.id,user?.role].join('/')} role={user?.role||''} />;
+}
+
+function RegistryWorkspace({role}:{role:string}) {
+  const { patientId } = useParams();
+  const restore = useRef<string | null>(null);
   const abdmEnabled=useAbdmEnabled();
   const navigate=useNavigate();
   const focus=useFocusGroup();
   const [mode,setMode]=useState<'search'|'register'>('search');
-  const [edit,setEdit]=useState<RegisteredPatient>();
   const [query,setQuery]=useState('');
   const [page,setPage]=useState(1);
   const [result,setResult]=useState<RegistryResult|null>(null);
@@ -31,32 +36,41 @@ export function Patients() {
   const [loading,setLoading]=useState(true);
   const [working,setWorking]=useState(false);
   const [error,setError]=useState('');
-  const [notice,setNotice]=useState<{uhid:string; edited:boolean}|null>(null);
+  const [notice,setNotice]=useState<{uhid:string}|null>(null);
   const canCreate=registrationRoles.includes(role);
   const canEdit=editRoles.includes(role);
   const canBill=billingRoles.includes(role);
   useEffect(()=>{
+    if(patientId){
+      restore.current=patientId;
+      focus.select(patientId);
+      setMode('search');setNotice(null);setResult(null);setLoading(true);
+      return;
+    }
     if(mode!=='search')return;
     const controller=new AbortController();
     setError('');setLoading(true);
     const timer=window.setTimeout(()=>{
-      registrationApi.search(query.trim(),page,controller.signal).then(setResult)
+      registrationApi.search(query.trim(),page,controller.signal).then(records=>{if(!controller.signal.aborted)setResult(records);})
         .catch(failure=>{if(!controller.signal.aborted)setError(patientError(failure));})
         .finally(()=>{if(!controller.signal.aborted)setLoading(false);});
     },query?240:0);
     return()=>{window.clearTimeout(timer);controller.abort();};
-  },[query,page,refresh,mode]);
+  },[query,page,refresh,mode,patientId,focus.select]);
 
-  async function editPatient(id:string){
-    setError('');setWorking(true);
-    try{
-      setEdit(await registrationApi.detail(id));setNotice(null);setMode('register');
-    }catch(failure){setError(patientError(failure));}
-    finally{setWorking(false);}
-  }
+  useEffect(()=>{
+    if(patientId || loading || !restore.current)return;
+    const link=document.getElementById('view-'+restore.current);
+    if(!link)focus.clear();
+    (link??document.getElementById('registry-search'))?.focus();
+    restore.current=null;
+  },[patientId,loading,focus.clear]);
+
+  if(patientId)return <PatientDetails key={patientId} id={patientId} canEdit={canEdit} abdmEnabled={abdmEnabled}/>;
+
   function done(patient:RegisteredPatient, openOpd:boolean){
-    setNotice({uhid:patient.registration_number,edited:Boolean(edit)});
-    setMode('search');setEdit(undefined);setQuery('');setPage(1);setRefresh(v=>v+1);
+    setNotice({uhid:patient.registration_number});
+    setMode('search');setQuery('');setPage(1);setRefresh(v=>v+1);
     if(openOpd)navigate('/queue?patient='+encodeURIComponent(patient.id)+'&new=1');
   }
 
@@ -68,19 +82,18 @@ export function Patients() {
       <p className="mt-1 text-sm text-slate-600">Find existing records or register a patient and issue their UHID.</p></div>
       <div className="flex flex-wrap gap-2" aria-label="Patient workspace mode">
         <button type="button" className={mode==='search'?'clinical-primary':'clinical-button'} aria-pressed={mode==='search'} disabled={working}
-          onClick={()=>{setMode('search');setEdit(undefined);}}><Search className="h-4 w-4" aria-hidden/> Search Patient</button>
-        {canCreate&&<button type="button" className={mode==='register'&&!edit?'clinical-primary':'clinical-button'}
-          aria-pressed={mode==='register'&&!edit} disabled={working}
-          onClick={()=>{setEdit(undefined);setNotice(null);setMode('register');}}><ClipboardPlus className="h-4 w-4" aria-hidden/> Register Patient</button>}
+          onClick={()=>{setMode('search');}}><Search className="h-4 w-4" aria-hidden/> Search Patient</button>
+        {canCreate&&<button type="button" className={mode==='register'?'clinical-primary':'clinical-button'}
+          aria-pressed={mode==='register'} disabled={working}
+          onClick={()=>{setNotice(null);setMode('register');}}><ClipboardPlus className="h-4 w-4" aria-hidden/> Register Patient</button>}
       </div>
     </header>
     {notice&&<div role="status" className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
-      <CheckCircle2 className="h-5 w-5" aria-hidden/> {notice.edited?'Changes saved':'Patient registered'}
+      <CheckCircle2 className="h-5 w-5" aria-hidden/> Patient registered
       <strong className="font-mono tabular-nums">{notice.uhid}</strong>
     </div>}
     {mode==='register'?<>
-      {edit&&<p className="text-sm font-semibold text-slate-700">Editing {displayName(edit)} · <span className="font-mono">{edit.registration_number}</span></p>}
-      <PatientRegistration key={edit?.id||'new'} patient={edit} abdmEnabled={abdmEnabled} canIssueToken={canCreate}
+      <PatientRegistration abdmEnabled={abdmEnabled} canIssueToken={canCreate}
         onDone={done} onWorking={setWorking}/>
     </>:<>
       <form role="search" onSubmit={e=>e.preventDefault()} className="clinical-surface flex flex-wrap items-end gap-3 p-4">
@@ -111,7 +124,8 @@ export function Patients() {
               <td data-label="Mobile" className="p-3 text-sm tabular-nums">{patient.phone}</td>
               {abdmEnabled&&<td data-label="ABHA" className="p-3 font-mono text-xs">{patient.abha_id?masked(patient.abha_id):'—'}</td>}
               <td data-label="Actions" className="p-3"><div className="flex flex-wrap gap-1">
-                {canEdit&&<button type="button" className="clinical-button" disabled={working} onClick={()=>void editPatient(patient.id)}>Edit</button>}
+                <Link id={'view-'+patient.id} className="clinical-primary" to={'/patients/'+encodeURIComponent(patient.id)}
+                  aria-label={'View Details for '+displayName(patient)}>View Details</Link>
                 {canCreate&&<Link className="clinical-button" to={'/queue?patient='+encodeURIComponent(patient.id)+'&new=1'}>New OPD visit</Link>}
                 {canCreate&&<Link className="clinical-button" to={'/appointments?patient='+encodeURIComponent(patient.id)}>Book appointment</Link>}
                 {canCreate&&<Link className="clinical-button" to={'/ipd?patient='+encodeURIComponent(patient.id)}>Admit IPD</Link>}

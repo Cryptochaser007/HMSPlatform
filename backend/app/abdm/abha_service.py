@@ -11,7 +11,7 @@ Supports:
 
 from __future__ import annotations
 
-import json
+import hashlib
 import logging
 import re
 import uuid
@@ -20,21 +20,20 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.abdm.client import ABDMClient, ABDMError, utc_timestamp_iso
+from app.abdm import m1_identity as identity
+from app.abdm.client import ABDMClient, ABDMError
 from app.abdm.config import ABDM_ENDPOINTS, ABDMMode
-from app.core.tenant_context import tenant_cache_key
+from app.core.tenant_context import current_hospital, tenant_cache_key
 from app.core.wasa_security import mask_identifier
 
 logger = logging.getLogger("abdm.abha")
 
 _RE_ABHA_NUM = re.compile(r"^\d{2}-?\d{4}-?\d{4}-?\d{4}$")
 _RE_ABHA_ADDR = re.compile(r"^[a-zA-Z0-9._-]{3,64}@(abdm|sbx|ndhm)$", re.IGNORECASE)
-
-# In-memory buffer for Scan & Share counter queue if DB migration 002 is not yet applied
-_SHARE_QUEUE_KEY = "abdm:share:queue"
 
 
 class ABHAProfile(BaseModel):
@@ -49,7 +48,7 @@ class ABHAProfile(BaseModel):
     middle_name: str | None = Field(default=None)
     last_name: str | None = Field(default=None)
     gender: str = Field(..., description="M / F / O")
-    year_of_birth: int = Field(..., ge=1900)
+    year_of_birth: int | None = Field(None, ge=1800, le=9999)
     month_of_birth: int | None = Field(default=None, ge=1, le=12)
     day_of_birth: int | None = Field(default=None, ge=1, le=31)
     address: str | None = Field(default=None)
@@ -60,12 +59,12 @@ class ABHAProfile(BaseModel):
     email: str | None = Field(default=None)
     profile_photo: str | None = Field(default=None)
     kycVerified: bool = Field(default=False)
-    kyc_status: str = Field(default="VERIFIED")
+    kyc_status: str = Field(default="UNVERIFIED")
     abdm_mode: str = Field(default="MOCK")
 
     @property
     def date_of_birth(self) -> date | None:
-        if self.month_of_birth and self.day_of_birth:
+        if self.year_of_birth and self.month_of_birth and self.day_of_birth:
             return date(self.year_of_birth, self.month_of_birth, self.day_of_birth)
         return None
 
@@ -75,6 +74,10 @@ class ABHAService:
 
     def __init__(self, client: ABDMClient | None = None) -> None:
         self._client = client or ABDMClient()
+
+    @property
+    def mode(self) -> ABDMMode:
+        return self._client.mode
 
     # ------------------------------------------------------------------
     # M1: Aadhaar OTP flow (ABHA v3)
@@ -124,7 +127,6 @@ class ABHAService:
                 error_code="VALIDATION",
                 http_status=422,
             )
-        logger.info("ABHA v3 Aadhaar OTP verify txnId=%s", txn_id)
         otp_val = otp_clean
         if self._client.mode != ABDMMode.MOCK:
             cert = await self.get_nha_public_certificate()
@@ -238,6 +240,8 @@ class ABHAService:
     async def get_abha_profile(
         self, abha_id: str, user_id: str | None = None
     ) -> ABHAProfile:
+        if self.mode != ABDMMode.MOCK:
+            raise ABDMError("Authenticate with an OTP to access a profile", http_status=403)
         cleaned = abha_id.strip()
         result = await self._client._make_request(
             method="GET",
@@ -259,29 +263,36 @@ class ABHAService:
         patient_id: str,
         abha_number: str,
         abha_address: str,
-        kyc_status: str = "VERIFIED",
+        verification_id: str,
+        user: dict,
     ) -> dict[str, Any]:
-        """Store verified 14-digit ABHA number, ABHA address, KYC status & timestamp on Patient."""
-        from app.models.patient import Patient
+        from fastapi import HTTPException
 
-        res = await db.execute(
-            select(Patient).where(Patient.id == patient_id, Patient.is_deleted == False)
-        )
-        patient = res.scalar_one_or_none()
-        if not patient:
-            raise ABDMError(
-                message="Patient record not found",
-                error_code="ABDM-1004",
-                http_status=404,
-            )
+        from app.core.audit import AuditAction, get_audit_logger
+        from app.services.patient_service import patient_service
+
+        if self.mode == ABDMMode.MOCK:
+            raise HTTPException(403, "Simulation cannot link an ABHA")
+        self._client._request_adapter()
+        patient = await patient_service.get_patient(db, patient_id, lock=True)
+        digits = identity.number(abha_number)
+        addr = identity.address(abha_address, self.mode)
+        await identity.consume(self.mode, user, verification_id, patient, digits, addr)
+        existing = await identity.matched_patient(db, user["hospital_id"], digits, addr, adding_number=True)
+        if ((existing and existing.id != patient.id)
+                or (not existing and (patient.abha_id or patient.abha_address))):
+            raise HTTPException(409, "This mapping would replace an existing ABHA or duplicate a patient")
 
         now = datetime.now(UTC)
-        patient.abha_id = abha_number.strip()
-        patient.abha_address = abha_address.strip().lower()
-        patient.abha_kyc_status = kyc_status.upper()
+        patient.abha_id = digits
+        patient.abha_address = addr
+        patient.abha_kyc_status = "VERIFIED"
         patient.abha_verified_at = now
-        await db.flush()
-        await db.refresh(patient)
+        await patient_service.flush_identifiers(db)
+        await (await get_audit_logger()).log(
+            db, user_id=user["user_id"], action=AuditAction.UPDATE, entity_type="Patient",
+            entity_id=patient.id, new_value={"event": "ABHA_LINKED", "mode": self.mode.value},
+        )
 
         return {
             "patient_id": str(patient.id),
@@ -301,37 +312,66 @@ class ABHAService:
     ) -> dict[str, Any]:
         """Process incoming NHA ABHA QR Scan & Share webhook and issue instant OPD token."""
         req_id = payload.get("requestId") or str(uuid.uuid4())
-        intent = payload.get("intent", {})
         meta_data = payload.get("metaData") or {}
         profile = payload.get("profile") or {}
-        patient_data = profile.get("patient") or payload.get("patient") or {}
-
-        abha_number = (
-            patient_data.get("abhaNumber")
-            or patient_data.get("healthIdNumber")
-            or ""
-        )
-        abha_address = (
-            patient_data.get("abhaAddress")
-            or patient_data.get("healthId")
-            or "unknown@sbx"
-        )
-        name = patient_data.get("name") or "ABHA Patient"
-        gender = patient_data.get("gender") or "O"
+        patient_data = (profile.get("patient") or payload.get("patient") or {}) if isinstance(profile, dict) else {}
+        if not isinstance(patient_data, dict) or not isinstance(meta_data, dict) or not isinstance(req_id, str) or len(req_id) > 100:
+            raise ABDMError("Invalid profile share", http_status=422)
+        name = patient_data.get("name")
+        gender = patient_data.get("gender")
         yob = patient_data.get("yearOfBirth")
+        if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 255 or gender not in ("M", "F", "O", "D", "T", "U")
+                or (yob is not None and not re.fullmatch(r"[0-9]{4}", str(yob)))
+                or not isinstance(patient_data.get("identifiers", []), list)):
+            raise ABDMError("Incomplete counter profile", http_status=422)
+        if self.mode == ABDMMode.MOCK:
+            # Synthetic callbacks must never enter the hospital queue or match real patients.
+            return {"status": "ACCEPTED", "token_number": "SIMULATED", "abdm_mode": "MOCK"}
+        hospital = current_hospital.get() or {}
+        if not hospital.get("hip_id") or hospital.get("abdm_env") != self.mode.value:
+            raise ABDMError("Missing share facility", http_status=403)
+        intent = payload.get("intent")
+        if isinstance(intent, dict):
+            intent = intent.get("type")
+        if (intent != "PROFILE_SHARE" or meta_data.get("hipId") != hospital["hip_id"]
+                or not meta_data.get("context") or not yob or not isinstance(profile.get("patient"), dict)):
+            raise ABDMError("Missing share intent, facility, counter or patient details", http_status=422)
+        numbers = {identity.number(patient_data[k]) for k in ("abhaNumber", "healthIdNumber", "ABHANumber")
+                   if patient_data.get(k)}
+        addresses = {identity.address(patient_data[k], self.mode) for k in ("abhaAddress", "healthId")
+                     if patient_data.get(k)}
+        if len(numbers) > 1 or len(addresses) != 1:
+            raise ABDMError("One address and at most one ABHA number required", http_status=422)
+        abha_number = numbers.pop() if numbers else None
+        abha_address = addresses.pop()
+        found = await identity.matched_patient(db, hospital["hospital_id"], abha_number, abha_address)
+        if found and not identity.demographics_match(found, name, gender, identity.birth_date(patient_data)):
+            raise ABDMError("Profile conflicts with hospital record", http_status=409)
+        matched_patient_id = str(found.id) if found else None
         raw_mobile = None
         for ident in patient_data.get("identifiers", []):
-            if str(ident.get("type", "")).upper() == "MOBILE":
+            if isinstance(ident, dict) and str(ident.get("type", "")).upper() == "MOBILE":
                 raw_mobile = ident.get("value")
         if not raw_mobile:
             raw_mobile = patient_data.get("phoneNumber") or patient_data.get("mobile")
         mobile_masked = mask_identifier(str(raw_mobile), 4) if raw_mobile else None
 
-        hip_id = meta_data.get("hipId") or self._client.settings.hip_id
-        counter_id = meta_data.get("context") or intent.get("type") or "OPD-COUNTER-01"
-        from app.core.redis_state import get_redis
-        day_key = datetime.now(UTC).strftime("%Y%m%d")
-        token_number = f"TKN-{await (await get_redis()).incr(f'abdm:share:token:{day_key}') }"
+        hip_id = hospital["hip_id"]
+        counter_id = meta_data["context"]
+        if not isinstance(counter_id, str) or not counter_id.strip() or len(counter_id) > 100:
+            raise ABDMError("Invalid counter", http_status=422)
+        from app.core.redis_state import InMemoryRedisFallback, get_redis
+        redis = await get_redis()
+        if isinstance(redis, InMemoryRedisFallback):
+            raise ABDMError("Counter unavailable", http_status=503)
+        day_key = (datetime.now(UTC) + timedelta(hours=5, minutes=30)).strftime("%Y%m%d")
+        token_key = tenant_cache_key(f"abdm:share:token:{self.mode.value}:{day_key}")
+        sequence = await redis.eval("""
+            local n = redis.call('INCR', KEYS[1])
+            if n == 1 then redis.call('EXPIRE', KEYS[1], 172800) end
+            return n
+        """, 1, token_key)
+        token_number = str(sequence)
         now = datetime.now(UTC)
         expires_at = now + timedelta(minutes=30)
 
@@ -345,80 +385,19 @@ class ABHAService:
             payload=payload,
         )
 
-        # Match existing patient if already registered
-        matched_patient_id: str | None = None
-        try:
-            from app.models.patient import Patient
+        from app.models.abdm import ABDMShareProfile
 
-            if abha_number or abha_address:
-                q = select(Patient).where(
-                    (Patient.abha_id == abha_number) | (Patient.abha_address == abha_address)
-                )
-                found = (await db.execute(q)).scalar_one_or_none()
-                if found:
-                    matched_patient_id = str(found.id)
-        except Exception:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            try:
-                await db.rollback()
-            except Exception:
-                logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-
-        record_dict = {
-            "id": str(uuid.uuid4()),
-            "request_id": req_id,
-            "hip_id": hip_id,
-            "counter_id": counter_id,
-            "token_number": token_number,
-            "abha_number": abha_number,
-            "abha_address": abha_address,
-            "patient_name": name,
-            "gender": gender,
-            "year_of_birth": yob,
-            "mobile_masked": mobile_masked,
-            "patient_id": matched_patient_id,
-            "status": "PENDING_CHECKIN",
-            "expires_at": expires_at.isoformat(),
-            "created_at": now.isoformat(),
-        }
-
-        share_row_id: str | None = None
-        share_hospital_id: str = ""
-        try:
-            from app.models.abdm import ABDMShareProfile
-
-            share_row = ABDMShareProfile(
-                request_id=req_id,
-                hip_id=hip_id,
-                counter_id=counter_id,
-                token_number=token_number,
-                abha_number=abha_number or None,
-                abha_address=abha_address,
-                patient_name=name,
-                gender=gender,
-                year_of_birth=int(yob) if yob else None,
-                mobile_masked=mobile_masked,
-                patient_id=matched_patient_id,
-                status="PENDING_CHECKIN",
-                expires_at=expires_at,
-            )
-            db.add(share_row)
-            await db.flush()
-            record_dict["id"] = str(share_row.id)
-            share_row_id = str(share_row.id)
-            share_hospital_id = str(share_row.hospital_id)
-        except Exception as exc:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            logger.debug("Using in-memory Scan & Share queue fallback: %s", exc)
-            try:
-                await db.rollback()
-            except Exception:
-                logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            # Redis fallback is shared across workers; protect the patient profile at rest.
-            from app.core.encryption import encrypt_field
-            queue = await get_redis()
-            await queue.lpush(tenant_cache_key(_SHARE_QUEUE_KEY), encrypt_field(json.dumps(record_dict, separators=(",", ":"))))
-            await queue.ltrim(tenant_cache_key(_SHARE_QUEUE_KEY), 0, 499)
+        share_row = ABDMShareProfile(
+            hospital_id=hospital["hospital_id"], source_mode=self.mode.value, request_id=req_id,
+            hip_id=hip_id, counter_id=counter_id, token_number=token_number, abha_number=abha_number,
+            abha_address=abha_address, patient_name=name.strip(), gender=gender,
+            year_of_birth=int(yob) if yob else None, mobile_masked=mobile_masked,
+            patient_id=matched_patient_id, status="PENDING_CHECKIN", expires_at=expires_at,
+        )
+        db.add(share_row)
+        await db.flush()
+        share_row_id = str(share_row.id)
+        share_hospital_id = str(share_row.hospital_id)
 
         # Keep optional registration fields only for the active share window.
         if matched_patient_id is None and share_row_id:
@@ -429,47 +408,69 @@ class ABHAService:
             except (RedisError, RuntimeError, ValueError, TypeError):
                 logger.warning("Scan & Share registration autofill cache unavailable")
 
-        # Send async on-share acknowledgement back to NHA Gateway
-        on_share_payload = {
-            "requestId": str(uuid.uuid4()),
-            "timestamp": utc_timestamp_iso(),
-            "acknowledgement": {
-                "status": "SUCCESS",
-                "abhaAddress": abha_address,
-                "profile": {
-                    "context": counter_id,
-                    "tokenNumber": token_number,
-                    "expiry": "1800",
-                },
-            },
-            "response": {"requestId": req_id},
-        }
-        try:
-            await self._client._make_request(
-                method="POST",
-                endpoint=ABDM_ENDPOINTS["patient_share_on_share"],
-                data=on_share_payload,
-                correlation_id=req_id,
-            )
-        except Exception as exc:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-            logger.warning("on-share callback dispatch warning: %s", exc)
-
         return {
             "status": "ACCEPTED",
             "token_number": token_number,
             "expires_in_seconds": 1800,
-            "share_profile": record_dict,
         }
+
+    async def acknowledge_share(self, hospital: dict, delivery_id: str) -> None:
+        """Post after the HTTP response. A retry reuses the same committed counter token."""
+        from app.core import database
+        from app.models.abdm import ABDMShareProfile
+        from app.models.tenant import Hospital
+
+        scope = current_hospital.set(hospital)
+        try:
+            async with database.async_session_factory.begin() as db:
+                await database.require_rls_runtime_role(db)
+                await database.set_db_scope(db, hospital["hospital_id"])
+                share = await db.scalar(select(ABDMShareProfile).join(
+                    Hospital, Hospital.id == ABDMShareProfile.hospital_id
+                ).where(
+                    Hospital.id == hospital["hospital_id"], Hospital.is_active.is_(True),
+                    Hospital.is_deleted.is_(False), Hospital.hip_id == hospital["hip_id"],
+                    Hospital.abdm_env == self.mode.value, ABDMShareProfile.hip_id == Hospital.hip_id,
+                    ABDMShareProfile.source_mode == self.mode.value, ABDMShareProfile.request_id == delivery_id,
+                    ABDMShareProfile.is_deleted.is_(False), ABDMShareProfile.acknowledged_at.is_(None),
+                    ABDMShareProfile.expires_at > func.now(),
+                ).with_for_update(of=ABDMShareProfile, skip_locked=True))
+                if not share:
+                    return
+                remaining = max(1, round((share.expires_at - datetime.now(UTC)).total_seconds()))
+                ack = await self._client._make_request(
+                    method="POST", endpoint=ABDM_ENDPOINTS["patient_share_on_share"],
+                    data={
+                        "acknowledgement": {
+                            "status": "SUCCESS", "abhaAddress": share.abha_address,
+                            "profile": {"context": share.counter_id, "tokenNumber": share.token_number,
+                                        "expiry": str(remaining)},
+                        },
+                        "response": {"requestId": delivery_id},
+                    }, correlation_id=delivery_id,
+                )
+                if ack.get("error") or ack.get("status") in ("FAILED", "REJECTED"):
+                    raise ABDMError("Counter acknowledgement rejected", http_status=503)
+                share.acknowledged_at = datetime.now(UTC)
+        except (ABDMError, SQLAlchemyError, OSError, RedisError):
+            logger.warning("Counter acknowledgement pending retry", exc_info=False)
+        finally:
+            current_hospital.reset(scope)
 
     async def list_share_queue(self, db: AsyncSession) -> list[dict[str, Any]]:
         """List recent ABHA QR Scan & Share counter check-in profiles."""
+        if self.mode == ABDMMode.MOCK:
+            return []
+        hospital = current_hospital.get() or {}
         try:
             from app.models.abdm import ABDMShareProfile
 
             res = await db.execute(
                 select(ABDMShareProfile)
-                .where(ABDMShareProfile.is_deleted == False)
+                .where(ABDMShareProfile.is_deleted.is_(False), ABDMShareProfile.status == "PENDING_CHECKIN",
+                       ABDMShareProfile.expires_at > func.now(), ABDMShareProfile.source_mode == self.mode.value,
+                       ABDMShareProfile.hospital_id == hospital.get("hospital_id"),
+                       ABDMShareProfile.hip_id == hospital.get("hip_id"))
                 .order_by(desc(ABDMShareProfile.created_at))
                 .limit(25)
             )
@@ -495,13 +496,9 @@ class ABHAService:
                     }
                     for r in rows
                 ]
-        except Exception:
-            logging.getLogger(__name__).exception("Operation failed at an application boundary", exc_info=False)
-        from app.core.encryption import decrypt_field
-        from app.core.redis_state import get_redis
-        queue = await get_redis()
-        values = await queue.lrange(tenant_cache_key(_SHARE_QUEUE_KEY), 0, 24)
-        return [json.loads(decrypt_field(value)) for value in values]
+            return []
+        except Exception as exc:
+            raise ABDMError("Share queue unavailable", http_status=503) from exc
 
     # ------------------------------------------------------------------
     # M1: RSA-OAEP NHA Public Certificate Fetching & Encryption (SANDBOX mode)
@@ -519,7 +516,8 @@ class ABHAService:
         now = _time.time()
         cached = getattr(self, "_nha_cert_cache", None)
         cached_at = getattr(self, "_nha_cert_cached_at", 0.0)
-        if cached and (now - cached_at) < 82800:
+        cert_scope = (self.mode.value, self._client.settings.abha_url)
+        if cached and getattr(self, "_cert_scope", None) == cert_scope and 0 <= now - cached_at < 82800:
             return cached
 
         logger.info("Fetching NHA RSA public certificate for OTP encryption")
@@ -529,12 +527,19 @@ class ABHAService:
             target="abha",
         )
         cert = result.get("publicKey") or result.get("certificate") or result.get("cert") or ""
+        if str(result.get("encryptionAlgorithm")).lower() != "rsa/ecb/oaepwithsha-1andmgf1padding":
+            raise ABDMError("Missing or unsupported ABHA encryption algorithm", http_status=503)
         if not cert:
             raise ABDMError(
                 message="NHA public certificate response missing publicKey field",
                 error_code="ABDM-CERT",
                 http_status=502,
             )
+        if not isinstance(cert, str):
+            raise ABDMError("Invalid ABHA certificate", http_status=502)
+        if not cert.startswith("-----BEGIN PUBLIC KEY-----"):
+            cert = "-----BEGIN PUBLIC KEY-----\n" + cert.strip() + "\n-----END PUBLIC KEY-----"
+        self._cert_scope = cert_scope
         self._nha_cert_cache = cert
         self._nha_cert_cached_at = now
         return cert
@@ -592,7 +597,7 @@ class ABHAService:
         """
         from app.core.redis_state import get_redis
         redis_client = await get_redis()
-        key = f"abha:otp-resend:{txn_id}"
+        key = tenant_cache_key("abha:otp-resend:" + hashlib.sha256(txn_id.encode()).hexdigest())
         try:
             count = int(await redis_client.get(key) or 0)
             cooldown = await redis_client.get(f"{key}:cooldown")
@@ -605,7 +610,6 @@ class ABHAService:
         except Exception as exc:
             if self._client.mode != ABDMMode.MOCK:
                 raise ABDMError("OTP resend guard unavailable", "ABDM-OTP-GUARD", 503) from exc
-        logger.info("ABHA v3 Resend OTP txnId=%s system=%s", txn_id, otp_system)
         return await self._client._make_request(
             method="POST",
             endpoint=ABDM_ENDPOINTS.get("abha_resend_otp", "/enrollment/request/otp"),
@@ -793,12 +797,19 @@ class ABHAService:
             endpoint=ABDM_ENDPOINTS.get("abha_login_request_otp", "/profile/login/request/otp"),
             target="abha",
             data={
-                "scope": ["abha-login"],
+                "scope": ["abha-login", "aadhaar-verify"],
                 "loginHint": "aadhaar",
                 "loginId": login_id,
                 "otpSystem": "aadhaar",
             },
             user_id=user_id,
+        )
+
+    async def authenticated_profile(self, token: str) -> dict:
+        """Use the user token from this login once. Never return it to the browser."""
+        return await self._client._make_request(
+            method="GET", endpoint=ABDM_ENDPOINTS["abha_profile"], target="abha",
+            headers={"X-token": f"Bearer {token}"},
         )
 
     async def verify_aadhaar_login_otp(
@@ -820,7 +831,7 @@ class ABHAService:
             endpoint=ABDM_ENDPOINTS.get("abha_login_verify_otp", "/profile/login/verify"),
             target="abha",
             data={
-                "scope": ["abha-login"],
+                "scope": ["abha-login", "aadhaar-verify"],
                 "authData": {
                     "authMethods": ["otp"],
                     "otp": {"txnId": txn_id, "otpValue": otp_value},
@@ -884,25 +895,18 @@ class ABHAService:
 
     @staticmethod
     def _parse_profile(data: dict) -> ABHAProfile:
-        phr_list = data.get("phrAddress")
-        health_id = (
-            data.get("healthId")
-            or (phr_list[0] if isinstance(phr_list, list) and phr_list else None)
-            or data.get("healthIdNumber")
-            or data.get("ABHANumber")
-            or ""
-        )
+        dob = identity.birth_date(data)
         return ABHAProfile(
-            health_id=health_id,
+            health_id=data.get("healthId") or data.get("preferredAbhaAddress") or "",
             health_id_number=data.get("healthIdNumber") or data.get("ABHANumber") or "",
             name=data.get("name", ""),
             first_name=data.get("firstName"),
             middle_name=data.get("middleName"),
             last_name=data.get("lastName"),
-            gender=data.get("gender", "O"),
-            year_of_birth=int(data.get("yearOfBirth", data.get("yob", 1990))),
-            month_of_birth=data.get("monthOfBirth") or data.get("mob"),
-            day_of_birth=data.get("dayOfBirth") or data.get("dob"),
+            gender=data.get("gender") or "",
+            year_of_birth=dob.year if dob else None,
+            month_of_birth=dob.month if dob else None,
+            day_of_birth=dob.day if dob else None,
             address=data.get("address"),
             district=data.get("districtName") or data.get("district"),
             state=data.get("stateName") or data.get("state"),
@@ -910,9 +914,9 @@ class ABHAService:
             mobile=data.get("mobile"),
             email=data.get("email"),
             profile_photo=data.get("profilePhoto"),
-            kycVerified=bool(data.get("kycVerified", True)),
-            kyc_status=str(data.get("kycStatus", "VERIFIED")),
-            abdm_mode=str(data.get("abdm_mode", "LIVE")),
+            kycVerified=False,
+            kyc_status="UNVERIFIED",
+            abdm_mode="MOCK",
         )
 
 

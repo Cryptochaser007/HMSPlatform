@@ -1,0 +1,153 @@
+"""Mounted, restricted-role journeys using the disposable MVP runner."""
+import os
+from decimal import Decimal
+from uuid import uuid4
+
+import pytest
+from app.abdm.client import ABDMClient
+from app.core.config import get_settings
+from app.main import app
+from httpx import ASGITransport, AsyncClient
+
+from tests.test_billing_workflow import BILLING, OWNER, call, invite, setup_visit, tariff, tenant
+
+pytestmark = pytest.mark.skipif(
+    not OWNER or os.getenv("HMS_LOCAL_REGRESSION") != "1", reason="Use scripts/run_mvp_regression.py",
+)
+
+
+async def test_patient_detail_read_edit_permissions_and_hospital_isolation():
+    assert not get_settings().ABDM_ENABLED
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="http://test") as admin,
+        AsyncClient(transport=transport, base_url="http://test") as reader,
+        AsyncClient(transport=transport, base_url="http://test") as outsider,
+    ):
+        await tenant(admin)
+        await tenant(outsider)
+        await invite(admin, reader, "BILLING_CLERK")
+        created = await call(admin, "POST", "/api/v1/patients/", {
+            "first_name": "Synthetic", "last_name": "Viewer", "date_of_birth": "1992-04-10",
+            "gender": "OTHER", "phone": "9990001100", "state": "Maharashtra", "district": "Mumbai",
+            "privacy_consent": True, "city": "Mumbai",
+        }, 201)
+        url = "/api/v1/patients/" + created["id"]
+        summary = await call(reader, "GET", url)
+        assert summary["id"] == created["id"] and summary["uhid"] == created["uhid"]
+        assert "pan_number" not in summary and "insurance_info" not in summary and not summary["abha_id"]
+        await call(reader, "GET", url + "/registration", status=403)
+        await call(reader, "PUT", url, {"city": "Denied"}, 403)
+        await call(outsider, "GET", url, status=404)
+        await call(outsider, "GET", url + "/registration", status=404)
+        await call(outsider, "PUT", url, {"city": "Denied"}, 404)
+        assert (await call(admin, "GET", url + "/registration"))["city"] == "Mumbai"
+        await call(admin, "PUT", url, {"city": "Pune"})
+        after = await call(reader, "GET", url)
+        assert after["city"] == "Pune" and after["uhid"] == summary["uhid"]
+
+
+async def test_walk_in_queue_shows_assigned_doctor_to_reader_in_same_hospital_only():
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="http://test") as admin,
+        AsyncClient(transport=transport, base_url="http://test") as doctor,
+        AsyncClient(transport=transport, base_url="http://test") as nurse,
+        AsyncClient(transport=transport, base_url="http://test") as outsider,
+    ):
+        await tenant(admin)
+        await tenant(outsider)
+        assigned = await invite(admin, doctor, "DOCTOR")
+        await invite(admin, nurse, "NURSE")
+        _, visit = await setup_visit(admin, assigned)
+        base = "/api/v1/encounters/"
+        listing = base + "?encounter_type=OPD"
+        department = base + "queue/" + visit["department"]
+        await call(nurse, "GET", base + "assignable-doctors", status=403)
+        for status in ("CHECKED_IN", "IN_PROGRESS"):
+            if status == "IN_PROGRESS":
+                await call(doctor, "POST", base + visit["id"] + "/start")
+            row, = (await call(nurse, "GET", listing))["items"]
+            assert row["id"] == visit["id"] and row["status"] == status
+            assert row["doctor_id"] == assigned["id"]
+            assert row["doctor_name"] == assigned["full_name"]
+            assert "email" not in row and "doctor" not in row
+            token, = await call(nurse, "GET", department)
+            assert token["doctor_name"] == assigned["full_name"]
+        assert (await call(outsider, "GET", listing))["items"] == []
+        assert await call(outsider, "GET", department) == []
+
+
+async def test_two_hospital_consultations_and_collections_without_abdm(monkeypatch):
+    assert not get_settings().ABDM_ENABLED
+    gateway_calls = []
+
+    async def unavailable(*args, **kwargs):
+        gateway_calls.append(True)
+        raise AssertionError("Disabled integration attempted a gateway request")
+
+    monkeypatch.setattr(ABDMClient, "_make_request", unavailable)
+    monkeypatch.setattr(ABDMClient, "get_access_token", unavailable)
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="http://test") as admin_a,
+        AsyncClient(transport=transport, base_url="http://test") as admin_b,
+        AsyncClient(transport=transport, base_url="http://test") as doctor_a,
+        AsyncClient(transport=transport, base_url="http://test") as doctor_b,
+    ):
+        await tenant(admin_a)
+        await tenant(admin_b)
+        a = await invite(admin_a, doctor_a, "DOCTOR")
+        b = await invite(admin_b, doctor_b, "DOCTOR")
+        # Same synthetic demographics, service code and retry keys across hospitals.
+        payload = {
+            "request_id": str(uuid4()), "subjective": "Synthetic complaint", "objective": "Test exam",
+            "assessment": "Test diagnosis", "plan": "Test plan", "icd_codes": ["J06.9"],
+            "prescription": [{"drug_name": "Synthetic item", "dosage": "Test", "frequency": "1-0-1",
+                              "duration_days": 3, "quantity": 6, "meal_timing": ["After Food"]}],
+        }
+        headers = {"Idempotency-Key": str(uuid4())}
+        for admin, doctor, assigned, stranger, outsider, price in (
+            (admin_a, doctor_a, a, admin_b, doctor_b, 125),
+            (admin_b, doctor_b, b, admin_a, doctor_a, 220),
+        ):
+            await tariff(admin, "OPD:CONSULTATION", "OPD_CONSULT", price)
+            patient, visit = await setup_visit(admin, assigned)
+            eid = visit["id"]
+            clinical = f"/api/v1/clinical/encounters/{eid}"
+            await call(doctor, "POST", f"/api/v1/encounters/{eid}/start")
+            await call(outsider, "GET", clinical + "/context", status=404)
+            await call(outsider, "POST", clinical + "/complete", payload, 404)
+            await call(admin, "POST", clinical + "/complete", payload, 403)
+            completed = await call(doctor, "POST", clinical + "/complete", payload)
+            assert completed["encounter"]["patient_id"] == patient["id"]
+            assert await call(doctor, "POST", clinical + "/complete", payload) == completed
+            pdf, = completed["prescription_pdf_urls"]
+            assert (await call(doctor, "GET", pdf)).content.startswith(b"%PDF")
+            await call(outsider, "GET", pdf, status=404)
+            bill, = (await call(admin, "GET", BILLING + "/bills?patient_id=" + patient["id"]))["items"]
+            line, = bill["items"]
+            assert line["item_type"] == "CONSULTATION" and Decimal(line["unit_price"]) == price
+            url = f"{BILLING}/bills/{bill['id']}"
+            await call(stranger, "GET", url + "/ledger", status=404)
+            payment = {"amount": str(price), "payment_method": "CASH"}
+            denied = await stranger.post(url + "/payments", headers=headers, json=payment)
+            assert denied.status_code == 404
+            first = await admin.post(url + "/payments", headers=headers, json=payment)
+            retry = await admin.post(url + "/payments", headers=headers, json=payment)
+            assert first.status_code == retry.status_code == 201
+            assert first.json()["id"] == retry.json()["id"]
+            ledger = await call(admin, "GET", url + "/ledger")
+            assert ledger["bill"]["payment_status"] == "PAID"
+            assert Decimal(ledger["bill"]["balance_due"]) == 0
+            assert [entry["id"] for entry in ledger["payments"]] == [first.json()["id"]]
+            # A changed draft must never look like a successful retry of the signed note.
+            changed_rx = [{**payload["prescription"][0], "quantity": 9}]
+            for change in ({"plan": "Changed plan"}, {"prescription": changed_rx}, {"request_id": str(uuid4())}):
+                await call(doctor, "POST", clinical + "/complete", {**payload, **change}, 409)
+            replay = await call(doctor, "POST", clinical + "/complete", dict(reversed(payload.items())))
+            assert replay == completed
+        for client in (admin_a, doctor_a, admin_b, doctor_b):
+            await call(client, "POST", "/api/v1/auth/logout")
+            await call(client, "GET", "/api/v1/auth/me", status=401)
+        assert not gateway_calls

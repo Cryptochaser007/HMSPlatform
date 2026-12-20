@@ -14,7 +14,9 @@ class ABDMShareProfile(TenantOwned, Base):
 
     __tablename__ = "abdm_share_profiles"
 
-    request_id: Mapped[Any] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    source_mode: Mapped[str | None] = mapped_column(Text)
+    acknowledged_at: Mapped[Any] = mapped_column(DateTime(timezone=True), nullable=True)
+    request_id: Mapped[Any] = mapped_column(String(100), nullable=False, index=True)
     hip_id: Mapped[Any] = mapped_column(String(100), nullable=False)
     counter_id: Mapped[Any] = mapped_column(String(100), nullable=True)
     token_number: Mapped[Any] = mapped_column(String(20), nullable=False)
@@ -40,6 +42,8 @@ class ABDMCareContextLink(TenantOwned, Base):
     care_context_ref: Mapped[Any] = mapped_column(String(100), nullable=False)
     care_context_display: Mapped[Any] = mapped_column(String(255), nullable=False)
     link_ref_number: Mapped[Any] = mapped_column(String(100), nullable=True, index=True)
+    link_request_hip_id: Mapped[Any] = mapped_column(String(100), nullable=True)
+    link_request_mode: Mapped[Any] = mapped_column(String(20), nullable=True)
     transaction_id: Mapped[Any] = mapped_column(String(100), nullable=True)
     auth_mode: Mapped[Any] = mapped_column(String(30), nullable=False, default="MOBILE_OTP")
     linking_type: Mapped[Any] = mapped_column(String(30), nullable=False, default="USER_INITIATED")

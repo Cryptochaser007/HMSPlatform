@@ -1,10 +1,15 @@
 """Pydantic v2 schemas for Clinical Notes, Prescriptions, and Vitals."""
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+
+from app.models.radiology import Modality, RadiologyPriority
+from app.schemas.encounter import EncounterResponse
+from app.schemas.laboratory import LabResultResponse
+from app.schemas.radiology import RadiologyReportResponse
 
 
 class VitalsSchema(BaseModel):
@@ -54,6 +59,8 @@ class ClinicalNoteResponse(BaseModel):
     is_amendment: bool
     amended_from_id: str | None = None
     created_at: datetime
+    finalized_at: datetime | None = None
+    digital_signature: str | None = None
 
 
 class MedicineSelection(BaseModel):
@@ -152,4 +159,87 @@ class PrescriptionResponse(AllergyReview):
     items: list[PrescriptionItemResponse] = Field(default_factory=list)
     created_at: datetime
     signed_at: datetime | None = None
+
+
+SOAPText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+ICDCode = Annotated[str, StringConstraints(to_upper=True, strip_whitespace=True, pattern=r"^[A-Z][0-9]{2}(\.[A-Z0-9]{1,4})?$")]
+
+
+class ConsultationLabOrder(BaseModel):
+    test_id: UUID
+    priority: Literal["ROUTINE", "URGENT", "STAT"] = "ROUTINE"
+
+
+class ConsultationRadiologyOrder(BaseModel):
+    modality: Modality
+    body_part: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    priority: RadiologyPriority = RadiologyPriority.ROUTINE
+
+
+class ConsultationComplete(BaseModel):
+    request_id: UUID
+    subjective: SOAPText
+    objective: SOAPText
+    assessment: SOAPText
+    plan: SOAPText
+    icd_codes: list[ICDCode] = Field(min_length=1, max_length=20)
+    vitals: VitalsSchema | None = None
+    follow_up_date: date | None = None
+    prescription: list[PrescriptionItemCreate] = Field(default_factory=list, max_length=50)
+    allergy_review: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
+    labs: list[ConsultationLabOrder] = Field(default_factory=list, max_length=25)
+    radiology: list[ConsultationRadiologyOrder] = Field(default_factory=list, max_length=25)
+
+
+class ConsultationPatient(BaseModel):
+    id: str
+    first_name: str
+    last_name: str
+    registration_number: str
+    date_of_birth: date
+    gender: str
+    blood_group: str | None
+    allergies: list[str]
+    abha_masked: str | None
+    whatsapp_available: bool
+
+
+class ConsultationContext(EncounterResponse):
+    nursing_handover: ClinicalNoteResponse | None = None
+    patient: ConsultationPatient
+    last_prescription: PrescriptionResponse | None = None
+    signed_prescriptions: list[PrescriptionResponse] = Field(default_factory=list)
+    latest_note: ClinicalNoteResponse | None = None
+    past_visits: list[EncounterResponse]
+
+
+class ConsultationLabResult(BaseModel):
+    id: str
+    name: str
+    status: str
+    tat_breached: bool
+    results: list[LabResultResponse]
+
+
+class ConsultationImagingResult(BaseModel):
+    id: str
+    modality: str
+    body_part: str
+    status: str
+    report: RadiologyReportResponse | None
+
+
+class ConsultationHistory(BaseModel):
+    notes: list[ClinicalNoteResponse]
+    labs: list[ConsultationLabResult]
+    radiology: list[ConsultationImagingResult]
+
+
+class ConsultationResult(BaseModel):
+    encounter: EncounterResponse
+    note: ClinicalNoteResponse
+    prescriptions: list[PrescriptionResponse]
+    prescription_pdf_urls: list[str]
+    lab_order_ids: list[str]
+    radiology_order_ids: list[str]
 

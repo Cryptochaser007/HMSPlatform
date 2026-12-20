@@ -1,714 +1,266 @@
-import { ClearSelection, EmptyState, Skeleton } from '../components/ui/ClinicalUI';
-import { cardFocusState, FocusCard, useFocusGroup } from '../components/ui/FocusCard';
-import React, { useState, useEffect } from 'react';
-import { useSearchParams, useNavigate } from 'react-router-dom';
+import { vitalFields, VitalsHistory } from './NursingVitals';
+import { useEffect, useState } from 'react';
+import { isAxiosError } from 'axios';
+import { Link, useSearchParams } from 'react-router-dom';
+import { Stethoscope } from 'lucide-react';
+import { clinicalApi, patientError, type ConsultationContext, type ConsultationLabOrder, type ConsultationRadiologyOrder } from '../api';
 import { encountersApi } from '../services/api';
-import { clinicalApi } from '../api';
-import { Encounter, Vitals, LabResultItem, RecordedVitals } from '../types';
-import { PrescriptionEditor } from '../components/emr/PrescriptionEditor';
+import { ClinicalStatus, EmptyState, Skeleton, StatusPill } from '../components/ui/ClinicalUI';
+import { FocusCard, useFocusGroup } from '../components/ui/FocusCard';
+import { ConsultationOrders, ConsultationResults } from '../components/emr/ConsultationDiagnostics';
+import { PrescriptionEditor, type ConsultationRxDraft } from '../components/emr/PrescriptionEditor';
 import { HIULongitudinalPanel } from '../components/emr/HIULongitudinalPanel';
-import { ABHA_UNAVAILABLE, useAbdmEnabled } from '../context/AbdmAvailability';
+import { useAbdmEnabled } from '../context/AbdmAvailability';
 import { useAuth } from '../context/AuthContext';
-import {
-  Stethoscope,
-  Activity,
-  FileText,
-  CheckCircle2,
-  AlertCircle,
-  ArrowLeft,
-  Microscope,
-  ArrowUpRight,
-  ArrowDownRight,
-  Printer,
-  ShieldCheck,
-} from 'lucide-react';
+import type { AllergyReview, Encounter, Prescription, RecordedVitals } from '../types';
 
 const emptySoap = { subjective: '', objective: '', assessment: '', plan: '' };
+const emptyDraft = { items: [], acknowledged: null, ready: true };
+const soapLabels = { subjective: 'Subjective', objective: 'Objective', assessment: 'Assessment', plan: 'Plan' };
+const orderTabs = ['Prescription', 'Lab Orders', 'Radiology Orders', 'History and Results'] as const;
 
-const SAMPLE_LAB_RESULTS: LabResultItem[] = [
-  // Hematology (CBC)
-  {
-    id: 'l1',
-    parameter_name: 'Hemoglobin (Hb)',
-    value: '13.8',
-    unit: 'g/dL',
-    reference_interval: '13.0 - 17.0',
-    flag: 'NORMAL',
-    category: 'Complete Blood Count (CBC)',
-  },
-  {
-    id: 'l2',
-    parameter_name: 'Total Leukocyte Count (WBC)',
-    value: '11,400',
-    unit: '/cu.mm',
-    reference_interval: '4,000 - 10,000',
-    flag: 'HIGH',
-    category: 'Complete Blood Count (CBC)',
-  },
-  {
-    id: 'l3',
-    parameter_name: 'Platelet Count',
-    value: '240,000',
-    unit: '/cu.mm',
-    reference_interval: '150,000 - 450,000',
-    flag: 'NORMAL',
-    category: 'Complete Blood Count (CBC)',
-  },
-  {
-    id: 'l4',
-    parameter_name: 'Erythrocyte Sedimentation Rate (ESR)',
-    value: '28',
-    unit: 'mm/1st hr',
-    reference_interval: '0 - 15',
-    flag: 'HIGH',
-    category: 'Complete Blood Count (CBC)',
-  },
+function ageInYears(dob: string) {
+  const now = new Date();
+  const [year, month, day] = dob.split('-').map(Number);
+  const birthdayPending = now.getMonth() + 1 < month || (now.getMonth() + 1 === month && now.getDate() < day);
+  return now.getFullYear() - year - Number(birthdayPending);
+}
 
-  // Metabolic & Renal
-  {
-    id: 'l5',
-    parameter_name: 'Fasting Blood Sugar (FBS)',
-    value: '142',
-    unit: 'mg/dL',
-    reference_interval: '70 - 100',
-    flag: 'HIGH',
-    category: 'Biochemistry & Renal Profile',
-  },
-  {
-    id: 'l6',
-    parameter_name: 'HbA1c (Glycated Hemoglobin)',
-    value: '7.8',
-    unit: '%',
-    reference_interval: '< 5.7',
-    flag: 'HIGH',
-    category: 'Biochemistry & Renal Profile',
-  },
-  {
-    id: 'l7',
-    parameter_name: 'Serum Creatinine',
-    value: '0.9',
-    unit: 'mg/dL',
-    reference_interval: '0.7 - 1.3',
-    flag: 'NORMAL',
-    category: 'Biochemistry & Renal Profile',
-  },
-  {
-    id: 'l8',
-    parameter_name: 'Blood Urea Nitrogen (BUN)',
-    value: '16',
-    unit: 'mg/dL',
-    reference_interval: '7 - 20',
-    flag: 'NORMAL',
-    category: 'Biochemistry & Renal Profile',
-  },
-
-  // Lipid Profile
-  {
-    id: 'l9',
-    parameter_name: 'Total Cholesterol',
-    value: '228',
-    unit: 'mg/dL',
-    reference_interval: '< 200',
-    flag: 'HIGH',
-    category: 'Lipid Profile',
-  },
-  {
-    id: 'l10',
-    parameter_name: 'Triglycerides',
-    value: '185',
-    unit: 'mg/dL',
-    reference_interval: '< 150',
-    flag: 'HIGH',
-    category: 'Lipid Profile',
-  },
-  {
-    id: 'l11',
-    parameter_name: 'HDL (Good Cholesterol)',
-    value: '38',
-    unit: 'mg/dL',
-    reference_interval: '> 40',
-    flag: 'LOW',
-    category: 'Lipid Profile',
-  },
-  {
-    id: 'l12',
-    parameter_name: 'LDL (Bad Cholesterol)',
-    value: '145',
-    unit: 'mg/dL',
-    reference_interval: '< 100',
-    flag: 'HIGH',
-    category: 'Lipid Profile',
-  },
-];
-
-export const DoctorEMR: React.FC = () => {
-  const abdmEnabled = useAbdmEnabled();
-  const [searchParams] = useSearchParams();
-  const navigate = useNavigate();
-  const encounterIdFromUrl = searchParams.get('encounter_id');
-
-  const panelFocus = useFocusGroup();
-  const [activeTab, setActiveTab] = useState<'soap' | 'labs' | 'hiu'>('soap');
-  const [encounters, setEncounters] = useState<Encounter[]>([]);
-  const [selectedEncounterId, setSelectedEncounterId] = useState<string>(encounterIdFromUrl || '');
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState(false);
+export function DoctorEMR() {
+  const [params, setParams] = useSearchParams();
   const { user } = useAuth();
+  const [encounters, setEncounters] = useState<Encounter[]>();
+  const [error, setError] = useState('');
+  const requested = params.get('encounter_id');
+  useEffect(() => {
+    let cancelled = false;
+    encountersApi.list({ doctor_id: user?.role === 'DOCTOR' ? user.id : undefined }).then(result => {
+      if (!cancelled) setEncounters(result.items.filter(visit => ['CHECKED_IN', 'IN_PROGRESS', 'COMPLETED'].includes(visit.status)));
+    }).catch((failure: unknown) => { if (!cancelled) setError(patientError(failure)); });
+    return () => { cancelled = true; };
+  }, [user?.id, user?.role]);
+  const selected = requested ?? encounters?.find(visit => visit.status !== 'COMPLETED')?.id ?? '';
+  return <div className="space-y-5">
+    <header className="clinical-pagebar">
+      <div><Link className="text-sm font-semibold text-brand-700" to="/queue">Back to OPD Queue</Link>
+        <h2 className="flex items-center gap-2 text-2xl font-semibold"><Stethoscope className="h-6 w-6 text-brand-600" /> Doctor Consultation</h2>
+      </div>
+      <label className="text-sm font-semibold">Consulting patient
+        <select className="clinical-field block max-w-full" value={selected} disabled={!encounters}
+          onChange={event => setParams(event.target.value ? { encounter_id: event.target.value } : {})}>
+          <option value="">Select a visit</option>
+          {selected && !encounters?.some(visit => visit.id === selected) && <option value={selected}>Selected visit</option>}
+          {encounters?.map(visit => <option key={visit.id} value={visit.id}>
+            {['Token ' + (visit.token_number ?? '—'), visit.department, visit.status].join(' · ')}
+          </option>)}
+        </select>
+      </label>
+    </header>
+    {error && <p role="alert" className="text-sm text-rose-700">{error}</p>}
+    {selected ? <ConsultationWorkspace key={selected} id={selected} /> : encounters
+      ? <EmptyState title="No consultation selected">Open a visit from the OPD queue.</EmptyState>
+      : !error && <Skeleton label="Loading consultation queue" />}
+  </div>;
+}
 
-  // Vitals State
-  const [vitals, setVitals] = useState<Vitals>({});
-
-  // Computed BMI
-  const bmi =
-    vitals.weight && vitals.height
-      ? (vitals.weight / Math.pow(vitals.height / 100, 2)).toFixed(1)
-      : '—';
-
-  const { temperature, systolic, diastolic, ...otherVitals } = vitals;
-  const recordedVitals: RecordedVitals = {
-    ...otherVitals, bp_systolic: systolic, bp_diastolic: diastolic,
-    temperature: temperature === undefined ? undefined : Number(((temperature - 32) * 5 / 9).toFixed(1)),
-    bmi: bmi === '—' ? undefined : Number(bmi),
-  };
+function ConsultationWorkspace({ id }: { id: string }) {
+  const { user, verifySession } = useAuth();
+  const abdmEnabled = useAbdmEnabled();
+  const focus = useFocusGroup();
+  const [context, setContext] = useState<ConsultationContext>();
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
   const [soap, setSoap] = useState(emptySoap);
-  useEffect(() => { setSoap(emptySoap); setVitals({}); }, [selectedEncounterId]);
-  useEffect(() => { if (encounterIdFromUrl) setSelectedEncounterId(encounterIdFromUrl); }, [encounterIdFromUrl]);
+  const [vitals, setVitals] = useState<RecordedVitals>({});
+  const [icdCode, setIcdCode] = useState('');
+  const [followUp, setFollowUp] = useState('');
+  const [rxDraft, setRxDraft] = useState<ConsultationRxDraft>(emptyDraft);
+  const [labs, setLabs] = useState<ConsultationLabOrder[]>([]);
+  const [scans, setScans] = useState<ConsultationRadiologyOrder[]>([]);
+  const [signedRx, setSignedRx] = useState<Prescription>();
+  const [updatedReview, setUpdatedReview] = useState<AllergyReview>();
+  const [requestId] = useState(() => crypto.randomUUID());
+  const [tab, setTab] = useState<typeof orderTabs[number] | 'ABDM History'>('Prescription');
 
   useEffect(() => {
-    const fetchEncounters = async () => {
-      try {
-        setLoading(true);
-        const res = await encountersApi.list();
-        setEncounters(res.items || []);
-        if (!selectedEncounterId && res.items?.length > 0) {
-          setSelectedEncounterId(res.items[0].id);
-        }
-      } catch (err: any) {
-        console.error(err);
-        setError('Failed to fetch waiting encounters');
-      } finally {
-        setLoading(false);
+    const controller = new AbortController();
+    clinicalApi.consultationContext(id, controller.signal).then(record => {
+      if (controller.signal.aborted) return;
+      setContext(record);
+      setVitals(record.latest_note?.vitals ?? record.nursing_handover?.vitals ?? {});
+      setFollowUp(record.follow_up_date ?? '');
+      setIcdCode(record.latest_note?.icd_codes?.[0] ?? '');
+      if (record.status === 'COMPLETED') {
+        const note = record.latest_note;
+        if (note) setSoap({ subjective: note.subjective ?? '', objective: note.objective ?? '', assessment: note.assessment ?? '', plan: note.plan ?? '' });
+        setSignedRx(record.signed_prescriptions[0]);
       }
-    };
+    }).catch((failure: unknown) => { if (!controller.signal.aborted) setError(patientError(failure)); });
+    return () => controller.abort();
+  }, [id]);
 
-    fetchEncounters();
-  }, []);
+  if (!context) return error ? <p role="alert" className="text-sm text-rose-700">{error}</p> : <Skeleton label="Loading encounter context" />;
+  const { patient, status } = context;
+  const assignedDoctor = user?.role === 'DOCTOR' && context.doctor_id === user.id;
+  const canEdit = assignedDoctor && status === 'IN_PROGRESS';
+  const canAdmit = assignedDoctor && ['CHECKED_IN', 'IN_PROGRESS'].includes(status) && context.encounter_type !== 'IPD';
+  const bmi = vitals.height && vitals.weight ? Number((vitals.weight / ((vitals.height / 100) ** 2)).toFixed(1)) : undefined;
+  const age = ageInYears(patient.date_of_birth);
+  const completed = status === 'COMPLETED';
 
-  const activeEncounter = encounters.find((e) => e.id === selectedEncounterId);
+  async function start() {
+    setBusy(true); setError('');
+    try {
+      if (await verifySession()) {
+        const started = await clinicalApi.startConsultation(id);
+        setContext(started);
+        setVitals(started.latest_note?.vitals ?? started.nursing_handover?.vitals ?? {});
+      }
+    }
+    catch (failure) { setError(patientError(failure)); }
+    finally { setBusy(false); }
+  }
 
-  const openPrescription = () => {
-    setActiveTab('soap');
-    window.setTimeout(() => document.getElementById('digital-prescription')?.scrollIntoView({ block: 'start' }), 0);
-  };
-
-  const handleSaveConsultation = async () => {
-    if (!selectedEncounterId) {
-      setError('Please select an active encounter to consult.');
+  async function complete() {
+    setError('');
+    const code = icdCode.trim().toUpperCase();
+    if (Object.values(soap).some(value => !value.trim()) || !/^[A-Z][0-9]{2}(\.[A-Z0-9]{1,4})?$/.test(code)) {
+      setError('Complete all SOAP fields and enter a valid ICD-10 code.');
       return;
     }
-
-    setSaving(true);
-    setError(null);
-    setSuccess(false);
-
-    try {
-      // 1. Save SOAP Note with Vitals
-      await clinicalApi.createNote({
-        encounter_id: selectedEncounterId,
-        note_type: 'SOAP',
-        subjective: soap.subjective,
-        objective: soap.objective,
-        assessment: soap.assessment,
-        plan: soap.plan,
-        vitals: recordedVitals,
-      });
-
-      // 2. Mark Encounter as Completed
-      await encountersApi.updateStatus(selectedEncounterId, 'COMPLETED');
-
-      setSuccess(true);
-    } catch (err: any) {
-      console.error(err);
-      setError(err.response?.data?.detail || 'Failed to finalize consultation note');
-    } finally {
-      setSaving(false);
+    if (!rxDraft.ready) {
+      setTab('Prescription');
+      setError('Review the prescription. Add any selected medicine, complete the regimen, and acknowledge any allergy matches.');
+      return;
     }
-  };
+    setBusy(true);
+    try {
+      if (!await verifySession()) return;
+      const signed = await clinicalApi.completeConsultation(id, {
+        ...soap, request_id: requestId, icd_codes: [code], vitals: { ...vitals, bmi }, follow_up_date: followUp || null,
+        prescription: rxDraft.items, allergy_review: rxDraft.acknowledged, labs, radiology: scans,
+      });
+      setContext(current => current ? { ...current, ...signed.encounter, patient: current.patient, latest_note: signed.note } : current);
+      setSignedRx(signed.prescriptions[0]); setLabs([]); setScans([]); setTab('Prescription');
+    } catch (failure) {
+      if (isAxiosError(failure) && [401, 403].includes(failure.response?.status ?? 0) && !await verifySession()) return;
+      const detail = isAxiosError(failure) && failure.response?.status === 409 ? failure.response.data?.detail : null;
+      if (detail && Array.isArray(detail.warnings) && typeof detail.allergy_review === 'string') {
+        setUpdatedReview(detail); setTab('Prescription'); setError('Review the recorded allergy matches before signing.');
+      } else setError(patientError(failure));
+    } finally { setBusy(false); }
+  }
 
-  return (
-    <div className="space-y-6">
-      {/* Toast Alert */}
+  async function openWhatsApp() {
+    const tab = window.open('', '_blank');
+    if (!tab) { setError('Allow pop-ups to open WhatsApp.'); return; }
+    tab.opener = null;
+    setBusy(true); setError('');
+    try {
+      const result = await clinicalApi.consultationWhatsApp(id);
+      const url = new URL(result.url);
+      if (url.origin !== 'https://wa.me') throw new Error('Unexpected WhatsApp URL');
+      tab.location.replace(url.href);
+    } catch (failure) { tab.close(); setError(patientError(failure)); }
+    finally { setBusy(false); }
+  }
 
-
-      {/* Top Navigation */}
-      <header className="clinical-pagebar">
-        <div>
-          <button
-            onClick={() => navigate('/queue')}
-            className="text-xs font-semibold text-slate-500 hover:text-slate-800 flex items-center gap-1 mb-1 transition-colors"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" /> Back to OPD Queue
-          </button>
-          <h2 className="text-2xl font-bold text-slate-900 flex items-center gap-2">
-            <Stethoscope className="w-6 h-6 text-brand-600" /> Doctor Consultation Station (EMR)
-          </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            SOAP Clinical Notes, Physiological Vitals, Digital e-Prescriptions.
-          </p>
-        </div>
-
-        {/* Encounter Selector & Digital Rx Share */}
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <label htmlFor="emr-consulting-patient" className="text-sm font-semibold text-slate-700">Consulting patient</label>
-          {loading ? (
-            <span role="status" className="text-sm text-slate-600">Loading queue…</span>
-          ) : (
-            <select
-              id="emr-consulting-patient"
-              value={selectedEncounterId}
-              onChange={(e) => {
-                setSelectedEncounterId(e.target.value);
-                setSuccess(false);
-                panelFocus.clear();
-              }}
-              className="clinical-field !mt-0 max-w-full sm:w-auto"
-            >
-              {encounters.map((enc) => (
-                <option key={enc.id} value={enc.id}>
-                  Token #{enc.token_number || '—'} •{' '}
-                  {enc.patient ? `${enc.patient.first_name} ${enc.patient.last_name}` : 'Patient'}{' '}
-                  ({enc.status})
-                </option>
-              ))}
-            </select>
-          )}
-
-          <button
-            onClick={openPrescription}
-            disabled={!activeEncounter}
-            className="clinical-primary"
-          >
-            <Printer className="w-3.5 h-3.5" /> Open prescription
-          </button>
-        </div>
-      </header>
-
-      {/* Success Notification */}
-      {success && (
-        <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 flex items-center justify-between shadow-sm animate-fade-in">
-          <div className="flex items-center gap-3">
-            <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0" />
-            <div>
-              <div className="text-sm font-bold">Consultation Successfully Finalized & Electronically Signed!</div>
-              <div className="text-xs text-emerald-700">
-                The SOAP clinical note and vitals were saved.
-              </div>
-            </div>
-          </div>
-          <button
-            onClick={openPrescription}
-            className="py-1.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-xs"
-          >
-            <Printer className="w-3.5 h-3.5" /> Open prescription
-          </button>
-        </div>
-      )}
-
-      {error && (
-        <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-700 text-xs flex items-center gap-2">
-          <AlertCircle className="w-4 h-4 shrink-0" />
-          <span>{error}</span>
-        </div>
-      )}
-
-      {/* Patient Clinical Banner */}
-      {activeEncounter && (
-        <div className="clinical-surface flex flex-wrap items-center justify-between gap-4 border-l-4 border-l-sky-600 p-4">
-          <div className="flex items-center gap-4">
-            <div className="w-12 h-12 bg-brand-50 rounded-xl flex items-center justify-center text-brand-700 font-bold font-mono text-lg border border-brand-200">
-              #{activeEncounter.token_number ?? '—'}
-            </div>
-            <div>
-              <div className="text-base font-bold text-slate-900">
-                {activeEncounter.patient
-                  ? `${activeEncounter.patient.first_name} ${activeEncounter.patient.last_name}`
-                  : 'Patient Record'}
-                <span className="ml-2 font-normal text-xs text-slate-500">
-                  {activeEncounter.patient?.gender} • DOB: {activeEncounter.patient?.date_of_birth}
-                </span>
-              </div>
-              <div className="text-xs text-slate-500 font-mono mt-0.5">
-                UHID:{' '}
-                <span className="font-semibold text-brand-700">{activeEncounter.patient?.registration_number}</span> •{' '}
-                Chief Complaint:{' '}
-                <span className="text-slate-800 italic">
-                  &quot;{activeEncounter.chief_complaint || 'General Checkup'}&quot;
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <span className="px-2.5 py-1 bg-brand-50 text-brand-700 border border-brand-200 rounded-lg text-xs font-semibold">
-              {activeEncounter.department}
-            </span>
-            <span className="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-lg text-xs font-semibold">
-              Status: {activeEncounter.status}
-            </span>
-          </div>
-        </div>
-      )}
-
-      {/* View Switcher: Clinical Consultation vs Diagnostics */}
-      <div className="clinical-tabs" aria-label="Consultation views">
-        <button
-          aria-pressed={activeTab === 'soap'}
-          onClick={() => setActiveTab('soap')}
-          className={`pb-3 px-3 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
-            activeTab === 'soap'
-              ? 'border-brand-600 text-brand-700'
-              : 'border-transparent text-slate-500 hover:text-slate-800'
-          }`}
-        >
-          <FileText className="w-4 h-4" />
-          Clinical SOAP & Prescriptions
-        </button>
-        <button
-          aria-pressed={activeTab === 'labs'}
-          onClick={() => setActiveTab('labs')}
-          className={`pb-3 px-3 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
-            activeTab === 'labs'
-              ? 'border-brand-600 text-brand-700'
-              : 'border-transparent text-slate-500 hover:text-slate-800'
-          }`}
-        >
-          <Microscope className="w-4 h-4" />
-          Diagnostic reports
-        </button>
-        <button
-          aria-pressed={activeTab === 'hiu'}
-          onClick={() => setActiveTab('hiu')}
-          disabled={!abdmEnabled}
-          title={abdmEnabled ? undefined : ABHA_UNAVAILABLE}
-          className={`pb-3 px-3 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
-            activeTab === 'hiu'
-              ? 'border-brand-600 text-brand-700'
-              : 'border-transparent text-slate-500 hover:text-slate-800'
-          }`}
-        >
-          <ShieldCheck className="w-4 h-4 text-emerald-600" />
-          {abdmEnabled ? 'ABDM Longitudinal Record (M3 HIU)' : 'ABHA records unavailable'}
-        </button>
+  return <div className="space-y-4">
+    <section className="clinical-surface flex flex-wrap items-start justify-between gap-3 border-l-4 border-sky-600 p-4">
+      <div>
+        <h3 className="font-semibold">{patient.first_name} {patient.last_name}</h3>
+        <p className="text-sm text-slate-700 tabular-nums">{patient.registration_number} · {age} yr · {patient.gender} · {patient.blood_group || 'Blood group unavailable'}</p>
+        {abdmEnabled && patient.abha_masked && <p className="text-sm text-slate-600">ABHA {patient.abha_masked}</p>}
+        {patient.allergies.length > 0 && <div className="mt-2"><StatusPill tone="warning">Allergies · {patient.allergies.join(', ')}</StatusPill></div>}
       </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <ClinicalStatus value={status} />
+        {context.opd_tat_breached && <StatusPill tone="warning">OPD wait target exceeded</StatusPill>}
+        {canAdmit && <Link to={'/ipd?encounter=' + id} className="clinical-button">Admit to IPD</Link>}
+        {assignedDoctor && status === 'CHECKED_IN' && <button className="clinical-primary" type="button" disabled={busy} onClick={() => void start()}>Start consultation</button>}
+      </div>
+    </section>
 
-      {loading && <Skeleton label="Loading the consultation queue" />}
-      {!loading && !activeEncounter && <EmptyState title="No encounter selected">Select an encounter above or return to the OPD queue.</EmptyState>}
+    {error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
 
-      {/* TAB 1: CLINICAL SOAP & PRESCRIPTION */}
-      {activeEncounter && (
-        <div className="space-y-6" hidden={activeTab !== 'soap'}>
-          {panelFocus.selected && <div className="flex justify-end"><ClearSelection onClick={panelFocus.clear} /></div>}
-          {/* Vitals Recording Section */}
-          <div {...cardFocusState(panelFocus.selected,'vitals')} className="clinical-surface focus-surface space-y-4 p-4 sm:p-5">
-            <h3><FocusCard itemId="vitals" selectedId={panelFocus.selected} visual="trigger" onSelect={panelFocus.toggle}
-              className="flex w-full items-center gap-2 rounded-lg border-b border-slate-200 px-2 text-base font-semibold">
-              <Activity className="h-4 w-4 text-sky-800" aria-hidden="true" /> Patient vitals
-            </FocusCard></h3>
+    <section className="clinical-surface space-y-3 p-4">
+      {context.nursing_handover && <div className="rounded-xl bg-teal-50 p-3 text-sm text-teal-950">
+        <strong>Nurse handover · {new Date(context.nursing_handover.created_at!).toLocaleString('en-IN')}</strong>
+        {context.nursing_handover.objective && <p className="break-words">{context.nursing_handover.objective}</p>}
+      </div>}
+      {assignedDoctor && <VitalsHistory key={id+status} id={id} />}
+      <h3 className="font-semibold">Vitals</h3>
+      <fieldset disabled={!canEdit || busy} className="grid grid-cols-2 gap-3 md:grid-cols-4">
+        {vitalFields.map(field => {
+          const value = vitals[field.id];
+          const flagged = age >= 18 && field.adult && value !== undefined && (value < field.adult[0] || value > field.adult[1]);
+          return <label key={field.id} className="text-sm">{field.label}
+            <input type="number" min={field.min} max={field.max} step={'step' in field ? field.step : 1} value={value ?? ''}
+              className={'clinical-field block w-full tabular-nums ' + (flagged ? 'border-amber-500 bg-amber-50' : '')}
+              onChange={event => setVitals(current => ({ ...current, [field.id]: event.target.value ? event.target.valueAsNumber : undefined }))} />
+            {flagged && <span className="text-xs text-amber-900">Outside resting adult reference</span>}
+          </label>;
+        })}
+        <div className="text-sm">BMI<output className="clinical-field block tabular-nums">{bmi ?? '—'}</output></div>
+      </fieldset>
+    </section>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
-                <div className="text-[10px] font-semibold text-slate-500 uppercase">Temp (°F)</div>
-                <input
-                  type="number"
-                  step="0.1"
-                  value={vitals.temperature || ''}
-                  onChange={(e) => setVitals({ ...vitals, temperature: e.target.value ? e.target.valueAsNumber : undefined })}
-                  className="w-full bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 mt-1 focus:ring-1 focus:ring-brand-500 focus:outline-none"
-                />
-              </div>
+    <section className="clinical-surface p-4">
+      <h3 className="font-semibold">SOAP and diagnosis</h3>
+      <fieldset disabled={!canEdit || busy} className="mt-2 grid gap-3 md:grid-cols-2">
+        {(Object.keys(soapLabels) as (keyof typeof soapLabels)[]).map(field => <label key={field} className="text-sm font-medium">{soapLabels[field]} *
+          <textarea className="clinical-field block w-full" rows={3} maxLength={4000} value={soap[field]}
+            onChange={event => setSoap(current => ({ ...current, [field]: event.target.value }))} />
+        </label>)}
+        <label className="text-sm font-medium">ICD-10 code *
+          <input className="clinical-field block w-full uppercase" value={icdCode} maxLength={8}
+            onChange={event => setIcdCode(event.target.value.toUpperCase())} placeholder="Enter ICD-10 code" />
+        </label>
+        {canEdit && <button type="button" className="clinical-button self-end justify-self-start" onClick={() => {
+          setTab('Prescription');
+          window.setTimeout(() => document.getElementById('digital-prescription')?.scrollIntoView({ block: 'start' }), 0);
+        }}>Search saved ICD-10 diagnoses</button>}
+      </fieldset>
+    </section>
 
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
-                <div className="text-[10px] font-semibold text-slate-500 uppercase">BP (Sys / Dia)</div>
-                <div className="flex items-center gap-1 mt-1">
-                  <input
-                    type="number"
-                    value={vitals.systolic || ''}
-                    onChange={(e) => setVitals({ ...vitals, systolic: e.target.value ? e.target.valueAsNumber : undefined })}
-                    className="w-1/2 bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 focus:outline-none"
-                    placeholder="120"
-                  />
-                  <span className="text-slate-400">/</span>
-                  <input
-                    type="number"
-                    value={vitals.diastolic || ''}
-                    onChange={(e) => setVitals({ ...vitals, diastolic: e.target.value ? e.target.valueAsNumber : undefined })}
-                    className="w-1/2 bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 focus:outline-none"
-                    placeholder="80"
-                  />
-                </div>
-              </div>
-
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
-                <div className="text-[10px] font-semibold text-slate-500 uppercase">Pulse (bpm)</div>
-                <input
-                  type="number"
-                  value={vitals.pulse || ''}
-                  onChange={(e) => setVitals({ ...vitals, pulse: e.target.value ? e.target.valueAsNumber : undefined })}
-                  className="w-full bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 mt-1 focus:ring-1 focus:ring-brand-500 focus:outline-none"
-                />
-              </div>
-
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
-                <div className="text-[10px] font-semibold text-slate-500 uppercase">SpO2 (%)</div>
-                <input
-                  type="number"
-                  value={vitals.spo2 || ''}
-                  onChange={(e) => setVitals({ ...vitals, spo2: e.target.value ? e.target.valueAsNumber : undefined })}
-                  className="w-full bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 mt-1 focus:ring-1 focus:ring-brand-500 focus:outline-none"
-                />
-              </div>
-
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
-                <div className="text-[10px] font-semibold text-slate-500 uppercase">Weight & Height</div>
-                <div className="flex items-center gap-1 mt-1">
-                  <input
-                    type="number"
-                    value={vitals.weight || ''}
-                    onChange={(e) => setVitals({ ...vitals, weight: e.target.value ? e.target.valueAsNumber : undefined })}
-                    className="w-1/2 bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 focus:outline-none"
-                    placeholder="kg"
-                  />
-                  <span className="text-slate-400">kg</span>
-                  <input
-                    type="number"
-                    value={vitals.height || ''}
-                    onChange={(e) => setVitals({ ...vitals, height: e.target.value ? e.target.valueAsNumber : undefined })}
-                    className="w-1/2 bg-white text-sm font-bold text-slate-900 border border-slate-300 rounded p-1 focus:outline-none"
-                    placeholder="cm"
-                  />
-                </div>
-              </div>
-
-              <div className="p-3 bg-brand-50/60 rounded-lg border border-brand-200 text-center flex flex-col justify-center">
-                <div className="text-[10px] font-semibold text-brand-700 uppercase">Auto BMI</div>
-                <div className="text-lg font-bold text-brand-800 mt-0.5">{bmi}</div>
-              </div>
-            </div>
-          </div>
-
-          {/* SOAP Clinical Note Section */}
-          <div {...cardFocusState(panelFocus.selected,'soap')} className="clinical-surface focus-surface space-y-4 p-4 sm:p-5">
-            <h3><FocusCard itemId="soap" selectedId={panelFocus.selected} visual="trigger" onSelect={panelFocus.toggle}
-              className="flex w-full items-center gap-2 rounded-lg border-b border-slate-200 px-2 text-base font-semibold">
-              <FileText className="h-4 w-4 text-sky-800" aria-hidden="true" /> SOAP clinical note
-            </FocusCard></h3>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  [S] Subjective Symptoms & History
-                </label>
-                <textarea
-                  rows={3}
-                  value={soap.subjective}
-                  onChange={(e) => setSoap({ ...soap, subjective: e.target.value })}
-                  placeholder="Patient's reported complaints, symptoms onset, duration..."
-                  className="clinical-field leading-relaxed"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  [O] Objective Clinical Observations
-                </label>
-                <textarea
-                  rows={3}
-                  value={soap.objective}
-                  onChange={(e) => setSoap({ ...soap, objective: e.target.value })}
-                  placeholder="Physical exam findings, auscultation, systemic signs..."
-                  className="clinical-field leading-relaxed"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  [A] Clinical Assessment & ICD-10 Diagnosis
-                </label>
-                <textarea
-                  rows={3}
-                  value={soap.assessment}
-                  onChange={(e) => setSoap({ ...soap, assessment: e.target.value })}
-                  placeholder="Provisional or confirmed diagnostic impression..."
-                  className="clinical-field leading-relaxed font-medium text-slate-900"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  [P] Treatment Plan & Follow-up
-                </label>
-                <textarea
-                  rows={3}
-                  value={soap.plan}
-                  onChange={(e) => setSoap({ ...soap, plan: e.target.value })}
-                  placeholder="Management strategy, dietary instructions, review interval..."
-                  className="clinical-field leading-relaxed"
-                />
-              </div>
-            </div>
-          </div>
-
-          <PrescriptionEditor key={activeEncounter.id} encounterId={activeEncounter.id} patientId={activeEncounter.patient_id}
-            assessment={soap.assessment} doctorName={user?.full_name} department={activeEncounter.department}
-            canPrescribe={user?.role === 'DOCTOR'}
-            allowFavorites={user?.role === 'DOCTOR'} inhouse={!!user?.has_inhouse_pharmacy}
-            vitals={recordedVitals} defaultFollowUp={activeEncounter.follow_up_date}
-            focused={panelFocus.selected} onFocus={panelFocus.toggle} />
-
-          {/* Action Footer */}
-          <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col sm:flex-row justify-between items-center gap-3">
-            <div className="text-xs text-slate-500">
-              Clicking Finalize writes to the SHA-256 cryptographic audit chain and marks the encounter completed.
-            </div>
-            <div className="flex gap-3">
-              <button
-                onClick={handleSaveConsultation}
-                disabled={saving || !selectedEncounterId}
-                className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-colors flex items-center gap-2 shadow-md shadow-emerald-500/20 disabled:opacity-50"
-              >
-                {saving ? (
-                  'Signing & Committing...'
-                ) : (
-                  <>
-                    <CheckCircle2 className="w-4 h-4" />
-                    Save & Finalize Consultation
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 2: FHIR R4 DIAGNOSTIC & LAB REPORT VIEWER */}
-      {activeTab === 'labs' && (
-        <div className="space-y-6">
-          <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-4">
-              <div>
-                <div className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded uppercase">
-                  Central Pathology Laboratory • NABL Accredited
-                </div>
-                <h3 className="text-lg font-bold text-slate-900 mt-1">Diagnostic Laboratory Investigation Report</h3>
-                <p className="text-xs text-slate-500">
-                  FHIR R4 DiagnosticReport resource • Specimen: Venous Whole Blood & Serum
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => window.print()}
-                  className="py-1.5 px-3 border border-slate-300 hover:bg-slate-50 rounded-lg text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition-colors"
-                >
-                  <Printer className="w-3.5 h-3.5" /> Print Lab Report
-                </button>
-              </div>
-            </div>
-
-            {/* Grouped Test Results */}
-            {['Complete Blood Count (CBC)', 'Biochemistry & Renal Profile', 'Lipid Profile'].map((cat) => {
-              const tests = SAMPLE_LAB_RESULTS.filter((r) => r.category === cat);
-              return (
-                <div key={cat} className="space-y-2">
-                  <div className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center justify-between bg-slate-50 p-2.5 rounded-lg border border-slate-200">
-                    <span>{cat}</span>
-                    <span className="text-[11px] text-slate-500 font-normal">Method: Automated Spectrophotometry</span>
-                  </div>
-
-                  <div className="border border-slate-200 rounded-lg overflow-hidden">
-                    <table className="w-full text-left text-xs border-collapse">
-                      <thead>
-                        <tr className="bg-slate-100 text-slate-600 font-semibold border-b border-slate-200">
-                          <th className="py-2 px-3">Test Parameter</th>
-                          <th className="py-2 px-3">Measured Result</th>
-                          <th className="py-2 px-3">Unit</th>
-                          <th className="py-2 px-3">Biological Reference Interval</th>
-                          <th className="py-2 px-3 text-center">Status / Flag</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {tests.map((t) => {
-                          const isHigh = t.flag === 'HIGH';
-                          const isLow = t.flag === 'LOW';
-                          const isNormal = t.flag === 'NORMAL';
-
-                          return (
-                            <tr key={t.id} className="hover:bg-slate-50/60">
-                              <td className="py-2.5 px-3 font-medium text-slate-900">{t.parameter_name}</td>
-                              <td
-                                className={`py-2.5 px-3 font-mono font-bold ${
-                                  isHigh ? 'text-rose-600' : isLow ? 'text-amber-600' : 'text-slate-900'
-                                }`}
-                              >
-                                {t.value}
-                              </td>
-                              <td className="py-2.5 px-3 text-slate-500">{t.unit}</td>
-                              <td className="py-2.5 px-3 text-slate-600 font-mono text-[11px]">
-                                {t.reference_interval}
-                              </td>
-                              <td className="py-2.5 px-3 text-center">
-                                {isNormal && (
-                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
-                                    <CheckCircle2 className="w-3 h-3 text-emerald-600" /> NORMAL
-                                  </span>
-                                )}
-                                {isHigh && (
-                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800">
-                                    <ArrowUpRight className="w-3 h-3 text-rose-600" /> HIGH
-                                  </span>
-                                )}
-                                {isLow && (
-                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
-                                    <ArrowDownRight className="w-3 h-3 text-amber-600" /> LOW
-                                  </span>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              );
-            })}
-
-            {/* Lab Verification Footer */}
-            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between text-xs text-slate-600">
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                <span>Verified by Dr. Sneha Kulkarni, MD (Pathologist) • Lic: NABL-PATH-9021</span>
-              </div>
-              <span className="font-mono text-[11px] text-slate-400">Specimen Barcode: BAR-2026-94821</span>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 3: M3 ABDM HIU LONGITUDINAL HEALTH RECORD */}
-      {abdmEnabled && activeTab === 'hiu' && (
-        <HIULongitudinalPanel
-          defaultPatientAbha={
-            activeEncounter?.patient?.abha_id
-              ? activeEncounter.patient.abha_id
-              : 'arun.kumar@sbx'
-          }
-        />
-      )}
-
-
+    <nav className="clinical-tabs" aria-label="Consultation orders and history">
+      {[...orderTabs, ...(abdmEnabled ? ['ABDM History' as const] : [])].map(name =>
+        <FocusCard key={name} itemId={name} selectedId={focus.selected} onSelect={() => { focus.toggle(name); setTab(name); }}
+          className={tab === name ? 'clinical-primary' : 'clinical-button'}>{name}</FocusCard>)}
+    </nav>
+    <div hidden={tab !== 'Prescription'}>
+      <PrescriptionEditor encounterId={id} patientId={patient.id}
+        assessment={soap.assessment} doctorName={user?.full_name}
+        department={context.department} canPrescribe={canEdit && !busy} allowFavorites={assignedDoctor}
+        inhouse={!!user?.has_inhouse_pharmacy} vitals={{ ...vitals, bmi }} focused={focus.selected}
+        onFocus={focus.toggle} onConsultationDraft={setRxDraft} signedPrescription={signedRx} updatedReview={updatedReview}
+        consultationCode={icdCode} onConsultationCode={setIcdCode}
+        onConsultationDiagnosis={name => setSoap(current => ({ ...current, assessment: name }))} />
     </div>
-  );
-};
+    {tab === 'Lab Orders' && <ConsultationOrders key="lab" kind="lab" labs={labs} scans={scans} setLabs={setLabs} setScans={setScans} editable={canEdit && !busy} />}
+    {tab === 'Radiology Orders' && <ConsultationOrders key="radiology" kind="radiology" labs={labs} scans={scans} setLabs={setLabs} setScans={setScans} editable={canEdit && !busy} />}
+    {tab === 'History and Results' && <ConsultationResults encounterId={id} />}
+    {abdmEnabled && tab === 'ABDM History' && (canEdit
+      ? <HIULongitudinalPanel key={id} encounterId={id} />
+      : <p>Only the assigned doctor can request history during an active consultation.</p>)}
+
+    <footer className="clinical-surface sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-3 p-4">
+      <label className="text-sm font-semibold">Follow-up date
+        <input type="date" value={followUp} disabled={!canEdit || busy} className="clinical-field ml-2"
+          onChange={event => setFollowUp(event.target.value)} />
+      </label>
+      <div className="flex flex-wrap items-center gap-2">
+        {canEdit && <span className="text-xs text-slate-600">{rxDraft.items.length} Rx · {labs.length} lab · {scans.length} radiology</span>}
+        {canEdit && <button type="button" className="clinical-primary" disabled={busy} onClick={() => void complete()}>
+          {busy ? 'Signing…' : 'Complete & sign consultation'}
+        </button>}
+        {completed && <StatusPill tone="positive">{context.latest_note?.finalized_at ? 'Signed consultation' : 'Completed visit'}</StatusPill>}
+        {completed && signedRx && <button type="button" className="clinical-button" onClick={() => {
+          setTab('Prescription');
+          window.setTimeout(() => document.getElementById('digital-prescription')?.scrollIntoView({ block: 'start' }), 0);
+        }}>Open printable Rx</button>}
+        {completed && patient.whatsapp_available && <button type="button" className="clinical-button" disabled={busy} onClick={() => void openWhatsApp()}>Share via WhatsApp</button>}
+      </div>
+    </footer>
+  </div>;
+}

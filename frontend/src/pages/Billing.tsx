@@ -5,8 +5,10 @@ import { billingApi } from '../api';
 import { EmptyState, Skeleton, StatusPill, statusText } from '../components/ui/ClinicalUI';
 import { FocusCard, useFocusGroup } from '../components/ui/FocusCard';
 import { useAuth } from '../context/AuthContext';
+import { encountersApi, type AssignableDoctor } from '../services/api';
 
 const writable = ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'BILLING_CLERK'];
+const administrators = ['SUPER_ADMIN', 'HOSPITAL_ADMIN'];
 const visible = [...writable, 'FRONT_DESK', 'PHARMACIST'];
 const departments = ['OPD', 'IPD', 'LAB', 'PHARMACY', 'RADIOLOGY', 'PROCEDURE'];
 const statuses = ['PENDING', 'PARTIAL', 'PAID', 'REFUNDED', 'CANCELLED'];
@@ -42,6 +44,7 @@ interface Invoice {
   discount_amount: Amount;
   tax_amount: Amount;
   created_at: string;
+  visit_at?: string; visit_doctor?: string; visit_department?: string;
   payment_status: string;
   has_unpriced_items: boolean;
   items: Line[];
@@ -54,6 +57,7 @@ interface Receipt {
   receipt_number: string;
 }
 interface Credit {
+  payment_id: string;
   id: string;
   amount: Amount;
   credit_amount: Amount;
@@ -95,12 +99,24 @@ interface Tariff {
   hsn_sac_code: string | null;
   is_active: boolean;
 }
+interface ConsultationRate {
+  configured: Tariff | null;
+  effective: Tariff | null;
+  effective_scope: 'DOCTOR' | 'DEPARTMENT' | 'HOSPITAL' | null;
+}
 
 const moneyFormat = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
 const dateFormat = new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeZone: 'Asia/Kolkata' });
 const money = (value: Amount) => moneyFormat.format(Number(value));
 const inputClass = 'clinical-field w-full';
-const primary = 'clinical-button clinical-button-primary';
+const primary = 'clinical-primary';
+const paise = (value: Amount) => Math.round(Number(value)*100);
+function Visit({invoice}:{invoice:Invoice}) {
+  return invoice.visit_at ? <span className="block text-sm font-medium text-sky-900">
+    Visit · {new Date(invoice.visit_at).toLocaleString('en-IN',{dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Kolkata'})} IST
+    <span className="block text-slate-700">{[invoice.visit_doctor,invoice.visit_department].filter(Boolean).join(' · ')}</span>
+  </span> : null;
+}
 
 function errorMessage(error: unknown) {
   const detail: unknown = isAxiosError(error) ? error.response?.data?.detail : null;
@@ -127,6 +143,8 @@ function CurrencyInput({ name = 'amount', min = '0.01' }: { name?: string; min?:
 
 function InvoiceStatus({ invoice }: { invoice: Invoice }) {
   const status = invoice.payment_status;
+  if (invoice.bill_type==='IPD' && status==='PENDING' && !invoice.has_unpriced_items && !Number(invoice.balance_due))
+    return <StatusPill tone="info">No posted dues</StatusPill>;
   if (invoice.has_unpriced_items) return <StatusPill tone="warning">Pricing required</StatusPill>;
   return <StatusPill tone={status === 'PAID' ? 'positive' : status === 'PARTIAL' ? 'info' : status === 'PENDING' ? 'warning' : 'neutral'}>
     {statusText(status)}
@@ -138,10 +156,10 @@ export function Billing() {
   if (!user || !visible.includes(user.role)) {
     return <EmptyState title="Billing access is restricted">Sign in with a billing-enabled role.</EmptyState>;
   }
-  return <BillingWorkspace canUpdate={writable.includes(user.role)} />;
+  return <BillingWorkspace canUpdate={writable.includes(user.role)} isAdmin={administrators.includes(user.role)} />;
 }
 
-function BillingWorkspace({ canUpdate }: { canUpdate: boolean }) {
+function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin: boolean }) {
   const metrics = useFocusGroup();
   const invoices = useFocusGroup();
   const [params, setParams] = useSearchParams();
@@ -152,6 +170,7 @@ function BillingWorkspace({ canUpdate }: { canUpdate: boolean }) {
   const [revision, setRevision] = useState(0);
   const [error, setError] = useState('');
   const [view, setView] = useState<'queue' | 'tariffs'>('queue');
+  const [tariffRevision, setTariffRevision] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -196,11 +215,15 @@ function BillingWorkspace({ canUpdate }: { canUpdate: boolean }) {
         <p className="mt-1 text-sm text-slate-700">Find patient invoices, receive payments, and resolve unpriced charges.</p>
       </div>
       <div className="flex gap-2">
-        <button aria-pressed={view === 'queue'} type="button" className="clinical-button" onClick={() => setView('queue')}>Invoices</button>
-        <button aria-pressed={view === 'tariffs'} type="button" className="clinical-button" onClick={() => setView('tariffs')}>Service tariffs</button>
+        <button aria-pressed={view === 'queue'} type="button" className={view === 'queue' ? primary : 'clinical-button'} onClick={() => setView('queue')}>Invoices</button>
+        <button aria-pressed={view === 'tariffs'} type="button" className={view === 'tariffs' ? primary : 'clinical-button'} onClick={() => setView('tariffs')}>Service tariffs</button>
       </div>
     </header>
-    {view === 'tariffs' ? <TariffMaster canUpdate={canUpdate} /> : <>
+    {view === 'tariffs' ? <>
+      {isAdmin && <ConsultationRates onSaved={() => setTariffRevision(value => value + 1)} />}
+      {isAdmin && <UpiSettings />}
+      <TariffMaster canUpdate={isAdmin} revision={tariffRevision} />
+    </> : <>
       <section aria-label="Financial summary" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {metricCards.map(({ name, value }) => <FocusCard key={name} className="p-4 text-left"
           itemId={name} selectedId={metrics.selected} onSelect={metrics.toggle}>
@@ -242,7 +265,8 @@ function BillingWorkspace({ canUpdate }: { canUpdate: boolean }) {
             className="flex w-full flex-wrap items-center justify-between gap-2 p-3 text-left">
             <span className="min-w-0">
               <strong className="block break-words">{invoice.patient_name || 'Patient record'}</strong>
-              <span className="block text-sm text-slate-600">{invoice.uhid || 'UHID unavailable'} · {invoice.bill_type} · {dateFormat.format(new Date(invoice.created_at))}</span>
+              <span className="block text-sm text-slate-600">{invoice.uhid || 'UHID unavailable'} · {invoice.bill_type} · Issued {dateFormat.format(new Date(invoice.created_at))}</span>
+              <Visit invoice={invoice}/>
             </span>
             <span className="flex flex-wrap items-center justify-end gap-2">
               <InvoiceStatus invoice={invoice} />
@@ -258,22 +282,30 @@ function BillingWorkspace({ canUpdate }: { canUpdate: boolean }) {
           </nav>}
         </section>
         {invoices.selected
-          ? <InvoiceDrawer key={invoices.selected} billId={invoices.selected} canUpdate={canUpdate} close={invoices.clear} refreshQueue={refresh} />
+          ? <InvoiceDrawer key={invoices.selected} billId={invoices.selected} canUpdate={canUpdate} isAdmin={isAdmin} close={invoices.clear} refreshQueue={refresh} />
           : <EmptyState title="Select an invoice">See its charges, payer balances, receipts, and available actions here.</EmptyState>}
       </div>
     </>}
   </section>;
 }
 
-function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
-  billId: string; canUpdate: boolean; close: () => void; refreshQueue: () => void;
+function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
+  billId: string; canUpdate: boolean; isAdmin: boolean; close: () => void; refreshQueue: () => void;
 }) {
+  const { verifySession } = useAuth();
   const [ledger, setLedger] = useState<Ledger | null>(null);
+  const [refundReceipt,setRefundReceipt] = useState('');
+  const [refundAmount,setRefundAmount] = useState('');
   const [action, setAction] = useState<Action>('Pay');
   const [unpriced, setUnpriced] = useState<Line | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const [tariffs, setTariffs] = useState<Tariff[]>([]);
+  const [tariffId, setTariffId] = useState('');
+  const [showQr, setShowQr] = useState(false);
+  const [paymentMethod, setPaymentMethod] = useState('CASH');
+  const [paymentPayer, setPaymentPayer] = useState('SELF_PAY');
   const requestId = useRef(crypto.randomUUID());
   const base = '/bills/' + billId;
   const panel = useRef<HTMLElement>(null);
@@ -288,6 +320,14 @@ function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
     return () => controller.abort();
   }, [base]);
 
+  useEffect(() => {
+    if (action !== 'Charge') return;
+    const controller = new AbortController();
+    billingApi.read<Tariff[]>('/tariffs', undefined, controller.signal).then(setTariffs)
+      .catch((failure: unknown) => { if (!controller.signal.aborted) setError(errorMessage(failure)); });
+    return () => controller.abort();
+  }, [action]);
+
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -296,6 +336,7 @@ function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
     const optional = (name: string) => value(name).trim() || null;
     setBusy(true); setError(''); setNotice('');
     try {
+      if (!await verifySession()) return;
       if (unpriced) {
         await billingApi.write('put', base + '/items/' + unpriced.id + '/pricing', {
           unit_price: value('amount'), gst_percentage: value('gst'), hsn_sac_code: optional('hsn'),
@@ -304,10 +345,11 @@ function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
       } else if (action === 'Pay') {
         await billingApi.write('post', base + '/payments', {
           amount: value('amount'), payment_method: value('method'), payer: value('payer'),
-          transaction_reference: optional('reference'), payment_id: requestId.current,
-        });
+          transaction_reference: optional('reference'),
+        }, requestId.current);
       } else if (action === 'Refund') {
-        await billingApi.write('post', base + '/refunds', {
+        if (!validRefund) return;
+        await billingApi.write('post', base + '/refund', {
           amount: value('amount'), payment_id: value('payment'), reason: value('reason'),
           refund_method: value('method'), issue_credit: data.has('credit'), refund_id: requestId.current,
         });
@@ -317,15 +359,19 @@ function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
       } else if (action === 'Discount') {
         await billingApi.write('put', base + '/discount', { amount: value('amount') });
       } else {
+        const tariff = tariffs.find(item => item.id === tariffId);
         await billingApi.write('post', base + '/items', {
-          description: value('description'), department: value('department'), item_type: 'OTHER',
-          quantity: Number(value('quantity')), unit_price: value('amount'), tax_percent: value('gst'),
-          discount_percent: value('line_discount'), hsn_sac_code: optional('hsn'),
+          description: tariff?.service_name || value('description'), department: value('department'), item_type: 'OTHER',
+          quantity: Number(value('quantity')), discount_percent: value('line_discount'),
+          ...(tariff ? { catalog_type: 'TARIFF', catalog_id: tariff.id }
+            : { unit_price: value('amount'), tax_percent: value('gst'), hsn_sac_code: optional('hsn') }),
           reference_id: requestId.current,
         });
       }
       requestId.current = crypto.randomUUID();
       form.reset();
+      setShowQr(false);
+      setRefundAmount('');
       setNotice('Saved to the invoice.');
       refreshQueue();
       setLedger(await billingApi.read<Ledger>(base + '/ledger'));
@@ -359,8 +405,19 @@ function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
     (map[item.rcm_department || bill.bill_type] ??= []).push(item);
     return map;
   }, {});
+  const original = payments.find(p=>p.id===refundReceipt) ?? payments[0];
+  const remaining = original ? paise(original.amount)-refunds.filter(r=>r.payment_id===original.id)
+    .reduce((n,r)=>n+paise(r.amount),0) : 0;
+  const validRefund = /^\d+(?:\.\d{1,2})?$/.test(refundAmount) && paise(refundAmount)>0 && paise(refundAmount)<=remaining;
+  const credit = refunds.reduce((n,r)=>n+paise(r.credit_amount),0);
+  const returned = refunds.reduce((n,r)=>n+paise(r.amount),0);
+  const gross = payments.reduce((n,p)=>n+paise(p.amount),0);
+  const byMethod = payments.reduce<Record<string,number>>((totals,p)=>{
+    totals[p.payment_method]=(totals[p.payment_method]??0)+paise(p.amount);
+    return totals;
+  },{});
   const available = actions.filter(mode => mode === 'Pay' || (canUpdate && (
-    mode === 'Refund' ? payments.length > 0 : open && payments.length === 0
+    mode === 'Refund' ? isAdmin && payments.length > 0 : open && bill.payment_status !== 'PAID' && payments.length === 0
   )));
 
   return <aside ref={panel} className="clinical-panel space-y-4 p-4 xl:sticky xl:top-20 xl:max-h-[calc(100dvh-6rem)] xl:overflow-auto"
@@ -368,7 +425,8 @@ function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div className="min-w-0">
         <h2 id="billing-invoice-title" className="text-lg font-semibold">{bill.patient_name || 'Patient invoice'}</h2>
-        <p className="break-all text-sm text-slate-600">{bill.uhid} · {bill.bill_number}</p>
+        <p className="break-all text-sm text-slate-600">{bill.uhid} · {bill.bill_number}{bill.created_at && ' · Issued '+dateFormat.format(new Date(bill.created_at))}</p>
+        <Visit invoice={bill}/>
       </div>
       <button type="button" className="clinical-button" onClick={close}>Close invoice</button>
     </header>
@@ -389,7 +447,8 @@ function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
     <dl className="grid grid-cols-2 gap-2 text-sm tabular-nums sm:grid-cols-3">
       {[
         ['Subtotal', bill.subtotal], ['Discount', bill.discount_amount], ['GST', bill.tax_amount],
-        ['Total', bill.total_amount], ['Net received', bill.paid_amount],
+        ['Before credits', (paise(bill.total_amount)+credit)/100], ['Credit adjustment', credit ? -credit/100 : 0],
+        ['Adjusted total', bill.total_amount], ['Net received', bill.paid_amount],
       ].map(([name, value]) => <div key={name}><dt className="text-slate-600">{name}</dt><dd className="font-semibold">{money(value)}</dd></div>)}
     </dl>
     {Object.entries(groups).map(([department, items]) => <section className="space-y-2" key={department}>
@@ -415,6 +474,11 @@ function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
     </section>
     {payments.length > 0 && <section className="space-y-2">
       <h3 className="font-semibold">Receipts and credits</h3>
+      <div className="grid gap-1 rounded-lg bg-sky-50 p-3 text-sm tabular-nums sm:grid-cols-2">
+        {Object.entries(byMethod).map(([method,total])=><span key={method}>{statusText(method)} · {money(total/100)}</span>)}
+        <strong>Total received {money(gross/100)}</strong><span>Total refunded {money(returned/100)}</span>
+        <strong>Net received {money((gross-returned)/100)}</strong>
+      </div>
       <ul className="divide-y divide-slate-200 text-sm">
         {payments.map(payment => <li key={payment.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
           <span>{payment.receipt_number} · {payment.payment_method} · <strong>{money(payment.amount)}</strong></span>
@@ -427,8 +491,8 @@ function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
       </ul>
     </section>}
     <div className="flex flex-wrap gap-2" aria-label="Invoice actions">
-      {available.map(mode => <button key={mode} type="button" className="clinical-button" aria-pressed={!unpriced && action === mode}
-        disabled={busy} onClick={() => { setAction(mode); setUnpriced(null); setError(''); setNotice(''); }}>{mode}</button>)}
+      {available.map(mode => <button key={mode} type="button" className={!unpriced && action === mode ? primary : "clinical-button"} aria-pressed={!unpriced && action === mode}
+        disabled={busy} onClick={() => { setRefundAmount(''); setAction(mode); setUnpriced(null); setShowQr(false); setError(''); setNotice(''); }}>{mode}</button>)}
     </div>
     {error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
     {notice && <p role="status" className="rounded-lg bg-emerald-50 p-2 text-sm text-emerald-800">{notice}</p>}
@@ -446,25 +510,45 @@ function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
             defaultValue={(payers.find(payer => payer.payer === name)?.share_bps ?? 0) / 100} />
         </Field>) : action === 'Discount' ? <Field label="Invoice discount"><CurrencyInput min="0" /></Field>
           : action === 'Charge' ? <>
-            <Field label="Description"><input className={inputClass} name="description" required maxLength={500} /></Field>
+            <Field label="Price source"><select className={inputClass} value={tariffId} onChange={event => setTariffId(event.target.value)}>
+              <option value="">Ad-hoc charge</option>
+              {tariffs.filter(item => item.is_active).map(item => <option value={item.id} key={item.id}>{item.service_name} · {money(item.unit_price)}</option>)}
+            </select></Field>
+            {!tariffId && <Field label="Description"><input className={inputClass} name="description" required maxLength={500} /></Field>}
             <Field label="Department"><select className={inputClass} name="department" defaultValue={bill.bill_type}>
               <Options values={departments} />
             </select></Field>
             <Field label="Quantity"><input className={inputClass} name="quantity" type="number" min="1" defaultValue="1" required /></Field>
-            <Field label="Unit price"><CurrencyInput min="0" /></Field>
-            <Field label="Line discount (%)"><input className={inputClass} name="line_discount" type="number" min="0" max="100" step="0.01" defaultValue="0" required /></Field>
-            <TaxFields />
+            {!tariffId && <Field label="Unit price"><CurrencyInput min="0" /></Field>}
+            <Field label="Line discount (%)"><input className={inputClass} name="line_discount" type="number" min="0" max={isAdmin ? 100 : 10} step="0.01" defaultValue="0" required /></Field>
+            {!tariffId && <TaxFields />}
           </> : <>
-            <Field label={action === 'Refund' ? 'Refund amount' : 'Payment amount'}><CurrencyInput /></Field>
-            <Field label="Payment method"><select className={inputClass} name="method"><Options values={methods} /></select></Field>
+            {action==='Refund' ? <Field label="Refund amount">
+              <input required type="number" step="0.01" min="0.01" max={remaining/100} name="amount" className={inputClass}
+                value={refundAmount} onChange={e=>setRefundAmount(e.target.value)}/>
+              <span aria-live="polite">Refundable {money(remaining/100)}</span>
+              {refundAmount && !validRefund && <span role="alert" className="block text-rose-800">Enter a positive amount within the receipt balance.</span>}
+            </Field> : <Field label="Payment amount"><CurrencyInput /></Field>}
+            <Field label="Payment method"><select className={inputClass} name="method" value={action === 'Pay' ? paymentMethod : undefined}
+              onChange={event => { if (action === 'Pay') setPaymentMethod(event.target.value); setShowQr(false); }}><Options values={methods} /></select></Field>
             {action === 'Pay' ? <>
-              <Field label="Payer"><select className={inputClass} name="payer">
+              <Field label="Payer"><select className={inputClass} name="payer" value={payers.some(p => p.payer === paymentPayer && Number(p.balance_due) > 0)
+                ? paymentPayer : payers.find(p => Number(p.balance_due) > 0)?.payer} onChange={event => {
+                setPaymentPayer(event.target.value); setShowQr(false);
+              }}>
                 {payers.filter(payer => Number(payer.balance_due) > 0).map(payer =>
                   <option key={payer.payer} value={payer.payer}>{statusText(payer.payer)} · {money(payer.balance_due)} due</option>)}
               </select></Field>
               <Field label="Transaction reference (optional)"><input className={inputClass} name="reference" maxLength={96} /></Field>
+              {paymentMethod === 'UPI' && paymentPayer === 'SELF_PAY' && payers.some(p => p.payer === 'SELF_PAY' && Number(p.balance_due) > 0) &&
+                <div className="sm:col-span-2">
+                  <button type="button" className="clinical-button" onClick={() => setShowQr(value => !value)}>
+                    {showQr ? 'Hide UPI QR' : 'Scan & pay UPI'}
+                  </button>
+                  {showQr && <UpiQr billId={billId} due={payers.find(p => p.payer === 'SELF_PAY')!.balance_due} />}
+                </div>}
             </> : <>
-              <Field label="Original receipt"><select className={inputClass} name="payment" required>
+              <Field label="Original receipt"><select className={inputClass} name="payment" required value={original?.id} onChange={e=>{setRefundReceipt(e.target.value);setRefundAmount('');}}>
                 {payments.map(payment => <option key={payment.id} value={payment.id}>{payment.receipt_number}</option>)}
               </select></Field>
               <Field label="Reason"><input className={inputClass} name="reason" required minLength={3} maxLength={500} /></Field>
@@ -473,11 +557,66 @@ function InvoiceDrawer({ billId, canUpdate, close, refreshQueue }: {
               </label>
             </>}
           </>}
-        <button type="submit" className={primary + ' sm:col-span-2'} disabled={busy}>
+        <button type="submit" className={primary + ' sm:col-span-2'} disabled={busy || (!unpriced && action==='Refund' && !validRefund)}>
           {busy ? 'Saving…' : unpriced ? 'Save price' : action === 'Pay' ? 'Record payment' : action === 'Refund' ? 'Record refund' : 'Save ' + action.toLowerCase()}
         </button>
       </form>}
   </aside>;
+}
+
+function UpiQr({ billId, due }: { billId: string; due: Amount }) {
+  const [image, setImage] = useState('');
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    billingApi.upiQr(billId, controller.signal).then(setImage)
+      .catch((failure: unknown) => { if (!controller.signal.aborted) setError(errorMessage(failure)); });
+    return () => controller.abort();
+  }, [billId, due]);
+  if (error) return <p className="mt-2 text-sm text-slate-700">{error}</p>;
+  if (!image) return <Skeleton label="Generating UPI QR" />;
+  return <div className="mt-2 space-y-2 text-sm">
+    <img alt={'Scan to pay the patient balance of ' + money(due)} width={200} height={200} src={image} />
+    <p>Confirm the payee and {money(due)} in the UPI app. Record the payment here after verifying the transfer.</p>
+  </div>;
+}
+
+function UpiSettings() {
+  const { verifySession } = useAuth();
+  const [vpa, setVpa] = useState('');
+  const [busy, setBusy] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    billingApi.read<{ upi_vpa: string | null }>('/upi-settings', undefined, controller.signal)
+      .then(result => { setVpa(result.upi_vpa ?? ''); setLoaded(true); })
+      .catch((failure: unknown) => { if (!controller.signal.aborted) setError(errorMessage(failure)); })
+      .finally(() => { if (!controller.signal.aborted) setBusy(false); });
+    return () => controller.abort();
+  }, []);
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true); setNotice(''); setError('');
+    try {
+      if (!await verifySession()) return;
+      await billingApi.write('put', '/upi-settings', { upi_vpa: vpa.trim() || null });
+      setNotice(vpa.trim() ? 'UPI address saved for this hospital.' : 'UPI QR payments disabled for this hospital.');
+    } catch (failure) { setError(errorMessage(failure)); }
+    finally { setBusy(false); }
+  }
+  return <form onSubmit={save} className="clinical-surface space-y-3 p-4">
+    <h3 className="font-semibold">UPI payment address</h3>
+    <div className="flex flex-wrap items-end gap-3">
+      <Field label="Hospital UPI address"><input className={inputClass} maxLength={128} value={vpa}
+        autoComplete="off" spellCheck={false} disabled={!loaded || busy} onChange={event => setVpa(event.target.value)} /></Field>
+      <button type="submit" className={primary} disabled={!loaded || busy}>Save UPI settings</button>
+    </div>
+    <p className="text-sm text-slate-600">Use the hospital’s verified payment address. Leave it blank to disable QR payments.</p>
+    {notice && <p role="status" className="text-sm text-emerald-800">{notice}</p>}
+    {error && <p role="alert" className="text-sm text-rose-700">{error}</p>}
+  </form>;
 }
 
 function TaxFields() {
@@ -487,7 +626,99 @@ function TaxFields() {
   </>;
 }
 
-function TariffMaster({ canUpdate }: { canUpdate: boolean }) {
+function ConsultationRates({ onSaved }: { onSaved: () => void }) {
+  const { verifySession } = useAuth();
+  const [doctors, setDoctors] = useState<AssignableDoctor[]>([]);
+  const [doctorError, setDoctorError] = useState('');
+  const [doctorId, setDoctorId] = useState('');
+  const [rate, setRate] = useState<ConsultationRate | null>(null);
+  const [amount, setAmount] = useState('');
+  const [gst, setGst] = useState('0');
+  const [hsn, setHsn] = useState('');
+  const [active, setActive] = useState(true);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let current = true;
+    encountersApi.listAssignableDoctors().then(items => { if (current) setDoctors(items); })
+      .catch((failure: unknown) => { if (current) setDoctorError(errorMessage(failure)); });
+    return () => { current = false; };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    billingApi.read<ConsultationRate>('/consultation-rate', doctorId ? { doctor_id: doctorId } : undefined, controller.signal)
+      .then(result => {
+        const initial = result.configured ?? result.effective;
+        setAmount(initial ? String(initial.unit_price) : '');
+        setGst(initial ? String(initial.gst_percentage) : '0');
+        setHsn(initial?.hsn_sac_code ?? '');
+        setActive(result.configured?.is_active ?? true);
+        setRate(result);
+      })
+      .catch((failure: unknown) => { if (!controller.signal.aborted) setError(errorMessage(failure)); });
+    return () => controller.abort();
+  }, [doctorId]);
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(''); setNotice(''); setSaving(true);
+    try {
+      if (!await verifySession()) return;
+      const result = await billingApi.write<ConsultationRate>('put', '/consultation-rate', {
+        doctor_id: doctorId || null, unit_price: amount, gst_percentage: gst, hsn_sac_code: hsn || null, is_active: active,
+      });
+      setRate(result);
+      onSaved();
+      setNotice('Consultation rate saved for future walk-in charges.');
+    } catch (failure) { setError(errorMessage(failure)); }
+    finally { setSaving(false); }
+  }
+
+  return <form onSubmit={save} className="clinical-surface space-y-3 p-4">
+    <h2 className="font-semibold">Walk-in consultation rates</h2>
+    <p className="text-sm text-slate-600">Set the hospital default or choose a doctor by name. Doctor and department rates take precedence over the hospital default.</p>
+    <Field label="Rate applies to">
+      <select value={doctorId} className={inputClass} disabled={saving} onChange={event => {
+        setDoctorId(event.target.value); setRate(null); setError(''); setNotice('');
+      }}>
+        <option value="">Hospital default</option>
+        {doctors.map(doctor => <option key={doctor.id} value={doctor.id}>
+          {doctor.full_name}{doctor.department ? ' · ' + doctor.department : ''}
+        </option>)}
+      </select>
+    </Field>
+    {doctorError && <p role="alert" className="text-sm text-rose-700">{doctorError}</p>}
+    {!rate && !error && <Skeleton label="Loading consultation rate" />}
+    {rate && <>
+      <p className="text-sm text-slate-700">Current rate for this selection{' '}
+        {rate.effective ? <strong>{money(rate.effective.unit_price)} · {statusText(rate.effective_scope!)} rate · {rate.effective.gst_percentage}% GST</strong>
+          : <strong>Pricing required</strong>}
+      </p>
+      <fieldset disabled={saving} className="grid gap-3 sm:grid-cols-3">
+        <Field label="Unit price"><input className={inputClass} type="number" min="0" max="99999999.99" step="0.01" required
+          value={amount} onChange={event => setAmount(event.target.value)} /></Field>
+        <Field label="GST (%)"><input className={inputClass} type="number" min="0" max="100" step="0.01" required
+          value={gst} onChange={event => setGst(event.target.value)} /></Field>
+        <Field label="HSN / SAC (optional)"><input className={inputClass} inputMode="numeric" pattern="[0-9]+" maxLength={20}
+          value={hsn} onChange={event => setHsn(event.target.value)} /></Field>
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={active}
+          onChange={event => setActive(event.target.checked)} /> Active</label>
+      </fieldset>
+      {active && amount !== '' && <p className="text-sm text-slate-700">
+        Rate to save <strong>{money(amount)} plus {gst || '0'}% GST</strong>.
+      </p>}
+      <button type="submit" className={primary} disabled={saving}>Save consultation rate</button>
+    </>}
+    {notice && <p role="status" className="text-sm text-emerald-800">{notice}</p>}
+    {error && <p role="alert" className="text-sm text-rose-700">{error}</p>}
+  </form>;
+}
+
+function TariffMaster({ canUpdate, revision }: { canUpdate: boolean; revision: number }) {
+  const { verifySession } = useAuth();
   const [tariffs, setTariffs] = useState<Tariff[] | null>(null);
   const [selected, setSelected] = useState<Tariff | null>(null);
   const [error, setError] = useState('');
@@ -499,13 +730,14 @@ function TariffMaster({ canUpdate }: { canUpdate: boolean }) {
       if (!controller.signal.aborted) setError(errorMessage(failure));
     });
     return () => controller.abort();
-  }, []);
+  }, [revision]);
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
     const value = (name: string) => String(data.get(name) || '');
     setBusy(true); setError(''); setNotice('');
     try {
+      if (!await verifySession()) return;
       const tariff = await billingApi.write<Tariff>('put', '/tariffs', {
         service_code: value('code'), service_name: value('name'), category: value('category'),
         unit_price: value('amount'), gst_percentage: value('gst'), hsn_sac_code: value('hsn') || null,

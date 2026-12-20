@@ -1,6 +1,6 @@
 import { isAxiosError } from 'axios';
 import api, { clinicalApi as existingClinicalApi } from './services/api';
-import type { AllergyReview, Prescription, PrescriptionItem } from './types';
+import type { AllergyReview, ClinicalNote, Encounter, Prescription, PrescriptionItem, RecordedVitals } from './types';
 import type { Patient } from './types';
 
 export type RegistrationValues = Record<string, unknown>;
@@ -70,8 +70,13 @@ export const billingApi = {
   async read<T>(path: string, params?: object, signal?: AbortSignal): Promise<T> {
     return (await api.get<T>('/billing' + path, { params, signal })).data;
   },
-  async write<T>(method: 'post' | 'put', path: string, data: object): Promise<T> {
-    return (await api.request<T>({ method, url: '/billing' + path, data })).data;
+  async write<T>(method: 'post' | 'put', path: string, data: object, idempotencyKey?: string): Promise<T> {
+    return (await api.request<T>({ method, url: '/billing' + path, data,
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined })).data;
+  },
+  async upiQr(billId: string, signal: AbortSignal) {
+    const { data } = await api.get<string>(`/billing/bills/${billId}/upi-qr`, { responseType: 'text', signal });
+    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data);
   },
   async pdf(billId: string, params?: { receipt_id: string } | { credit_id: string }): Promise<Blob> {
     return (await api.get<Blob>('/billing/bills/' + billId + '/pdf', {
@@ -192,8 +197,68 @@ export const pharmacyApi = {
   },
 };
 
+export type ConsultationNote = ClinicalNote & {
+  finalized_at: string | null; digital_signature: string | null; icd_codes?: string[]; is_amendment: boolean;
+};
+export type ConsultationContext = Encounter & {
+  patient: Pick<Patient, 'id' | 'first_name' | 'last_name' | 'registration_number' | 'gender' | 'date_of_birth'> & {
+    blood_group?: string; allergies: string[]; abha_masked?: string; whatsapp_available: boolean;
+  };
+  latest_note?: ConsultationNote;
+  nursing_handover?: ConsultationNote | null;
+  last_prescription?: Prescription;
+  signed_prescriptions: Prescription[];
+  past_visits: Encounter[];
+};
+export type ConsultationHistory = {
+  notes: ConsultationNote[];
+  labs: { id: string; name: string; status: string; tat_breached: boolean;
+    results: { id: string; parameter_name: string; value: string; unit?: string; reference_range?: string; is_abnormal: boolean; flag?: string }[] }[];
+  radiology: { id: string; modality: string; body_part: string; status: string;
+    report?: { findings: string; impression: string; recommendation?: string; is_critical: boolean } }[];
+};
+export type ConsultationLabOrder = { test_id: string; priority: string };
+export type ConsultationRadiologyOrder = { modality: string; body_part: string; priority: string };
+export type ConsultationCompletion = {
+  request_id: string; subjective: string; objective: string; assessment: string; plan: string; icd_codes: string[];
+  vitals: RecordedVitals; follow_up_date: string | null; prescription: PrescriptionItem[]; allergy_review: string | null;
+  labs: ConsultationLabOrder[]; radiology: ConsultationRadiologyOrder[];
+};
+
+export type TriageVisit = {
+  id:string; patient_id:string; name:string; uhid:string; doctor_id:string; doctor:string;
+  department:string; token:number|null; arrived:string; priority:string; ready:boolean; handover_at?:string|null; started_at?:string|null;
+};
+export const triageApi = {
+  queue: async (signal?:AbortSignal) => (await api.get<TriageVisit[]>('/clinical/triage',{signal})).data,
+  history: async (id:string,signal:AbortSignal) => (await api.get<{at:string;source:string;vitals:RecordedVitals}[]>(
+    '/clinical/encounters/'+id+'/vitals-history',{signal})).data,
+  send: (visit:TriageVisit,vitals:RecordedVitals,observation:string) => api.post('/clinical/encounters/'+visit.id+'/handover',{
+    patient_id:visit.patient_id,doctor_id:visit.doctor_id,vitals,observation,
+  }),
+};
 export const clinicalApi = {
   ...existingClinicalApi,
+  async startConsultation(id: string) {
+    return (await api.post<ConsultationContext>(`/encounters/${id}/start`)).data;
+  },
+  async consultationContext(id: string, signal: AbortSignal) {
+    return (await api.get<ConsultationContext>(`/clinical/encounters/${id}/context`, { signal })).data;
+  },
+  async consultationHistory(id: string, signal: AbortSignal) {
+    return (await api.get<ConsultationHistory>(`/clinical/encounters/${id}/history`, { signal })).data;
+  },
+  async completeConsultation(id: string, payload: ConsultationCompletion) {
+    return (await api.post<{ encounter: Encounter; note: ConsultationNote; prescriptions: Prescription[];
+      prescription_pdf_urls: string[]; lab_order_ids: string[]; radiology_order_ids: string[] }>(
+        `/clinical/encounters/${id}/complete`, payload)).data;
+  },
+  async consultationLabTests(signal: AbortSignal) {
+    return (await api.get<{ id: string; name: string; code: string }[]>('/lab/tests', { signal })).data;
+  },
+  async consultationWhatsApp(id: string) {
+    return (await api.get<{ url: string }>(`/clinical/encounters/${id}/whatsapp-link`)).data;
+  },
   async getDiagnosisSuggestions(params: { icd10_code?: string; q?: string }, signal?: AbortSignal): Promise<DiagnosisSuggestion[]> {
     return (await api.get<DiagnosisSuggestion[]>('/clinical/diagnosis-suggestions', { params, signal })).data;
   },

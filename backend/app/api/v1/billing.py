@@ -1,14 +1,29 @@
 """Billing and collections endpoints sharing the clinical ledger."""
 
 from typing import Any, Literal
+from urllib.parse import urlencode
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Response,
+    status,
+)
+from reportlab.graphics import renderSVG
+from reportlab.graphics.barcode.qr import QrCodeWidget
+from reportlab.graphics.shapes import Drawing
+from sqlalchemy import text
 
 from app.core.audit import AuditAction
 from app.core.database import get_db
 from app.core.dependencies import PaginationParams, get_pagination
-from app.core.rbac import Permission
+from app.core.rbac import Permission, Role
+from app.core.redis_state import put_json
 from app.core.security import get_current_user, require_permissions
 from app.models.billing import BillType, PaymentStatus
 from app.schemas.billing import (
@@ -18,6 +33,8 @@ from app.schemas.billing import (
     BillResponse,
     BillSummary,
     ChargePricing,
+    ConsultationRateInput,
+    ConsultationRateResponse,
     PaymentCreate,
     PaymentInput,
     PaymentResponse,
@@ -25,6 +42,7 @@ from app.schemas.billing import (
     RefundResponse,
     TariffInput,
     TariffResponse,
+    UPISettings,
 )
 from app.schemas.ipd import SplitUpdate
 from app.services.billing_pdf import render_invoice
@@ -36,13 +54,21 @@ can_create = Depends(require_permissions(Permission.BILLING_CREATE.value))
 can_update = Depends(require_permissions(Permission.BILLING_UPDATE.value))
 can_pay = Depends(require_permissions(Permission.PAYMENT_RECEIVE.value))
 can_refund = Depends(require_permissions(Permission.BILLING_UPDATE.value, Permission.PAYMENT_RECEIVE.value))
+ADMIN_ROLES = {Role.HOSPITAL_ADMIN, Role.SUPER_ADMIN}
+
+
+def require_billing_admin(user: dict) -> None:
+    if user["role"] not in ADMIN_ROLES:
+        raise HTTPException(403, "An administrator is required for this billing action")
 
 
 @router.post("/bills", response_model=BillResponse, status_code=201, dependencies=[can_create])
 async def generate_bill(
     data: BillCreate, user=Depends(get_current_user), db=Depends(get_db),
 ) -> BillResponse:
-    bill = await billing_service.create_bill(db, data, created_by=user["user_id"])
+    bill = await billing_service.create_bill(
+        db, data, created_by=user["user_id"], elevated=user["role"] in ADMIN_ROLES,
+    )
     return (await billing_service.present_bills(db, [bill]))[0]
 
 
@@ -86,18 +112,43 @@ async def record_payment(
     dependencies=[can_pay],
 )
 async def record_bill_payment(
-    bill_id: UUID, data: PaymentInput, user=Depends(get_current_user), db=Depends(get_db),
+    bill_id: UUID, data: PaymentInput, background: BackgroundTasks,
+    user=Depends(get_current_user), db=Depends(get_db),
+    idempotency_key: str | None = Header(None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$"),
 ) -> PaymentResponse:
-    return await record_payment(PaymentCreate(**data.model_dump(), bill_id=bill_id), user, db)
+    payment = await billing_service.record_payment(
+        db, PaymentCreate(**data.model_dump(), bill_id=bill_id), received_by=user["user_id"],
+        idempotency_key=idempotency_key,
+    )
+    if idempotency_key:
+        # The receipt is always revalidated against PostgreSQL under the bill lock.
+        background.add_task(cache_payment_receipt, payment.id, payment.receipt_number)
+    return billing_service.present_payment(payment)
+
+
+async def cache_payment_receipt(payment_id: str, receipt: str) -> None:
+    from logging import getLogger
+
+    from redis.exceptions import RedisError
+
+    try:
+        await put_json(f"bill:pay:idem:{payment_id}", {"receipt": receipt}, ttl=86400)
+    except RedisError:
+        getLogger(__name__).warning("Billing receipt cache is unavailable")
 
 
 @router.post(
     "/bills/{bill_id}/refunds", response_model=RefundResponse, status_code=201,
     dependencies=[can_refund],
 )
+@router.post(
+    "/bills/{bill_id}/refund", response_model=RefundResponse, status_code=201,
+    dependencies=[can_refund],
+)
 async def refund_payment(
     bill_id: UUID, data: RefundInput, user=Depends(get_current_user), db=Depends(get_db),
 ) -> dict:
+    require_billing_admin(user)
     return await billing_service.refund(db, str(bill_id), data, user["user_id"])
 
 
@@ -105,7 +156,9 @@ async def refund_payment(
 async def add_bill_item(
     bill_id: UUID, data: BillItemCreate, user=Depends(get_current_user), db=Depends(get_db),
 ) -> BillResponse:
-    bill = await billing_service.add_item(db, str(bill_id), data, user["user_id"])
+    bill = await billing_service.add_item(
+        db, str(bill_id), data, user["user_id"], elevated=user["role"] in ADMIN_ROLES,
+    )
     return (await billing_service.present_bills(db, [bill]))[0]
 
 
@@ -122,7 +175,9 @@ async def price_bill_item(
 async def update_discount(
     bill_id: UUID, data: BillDiscount, user=Depends(get_current_user), db=Depends(get_db),
 ) -> BillResponse:
-    bill = await billing_service.set_discount(db, str(bill_id), data.amount, user["user_id"])
+    bill = await billing_service.set_discount(
+        db, str(bill_id), data.amount, user["user_id"], elevated=user["role"] in ADMIN_ROLES,
+    )
     return (await billing_service.present_bills(db, [bill]))[0]
 
 
@@ -156,7 +211,61 @@ async def get_tariffs(db=Depends(get_db)) -> list[dict]:
 
 @router.put("/tariffs", response_model=TariffResponse, dependencies=[can_update])
 async def update_tariff(data: TariffInput, user=Depends(get_current_user), db=Depends(get_db)) -> dict:
+    require_billing_admin(user)
     return await billing_service.upsert_tariff(db, data, user["user_id"])
+
+
+@router.get("/consultation-rate", response_model=ConsultationRateResponse, dependencies=[can_read])
+async def get_consultation_rate(
+    doctor_id: UUID | None = None, user=Depends(get_current_user), db=Depends(get_db),
+) -> ConsultationRateResponse:
+    require_billing_admin(user)
+    return await billing_service.consultation_rate(db, doctor_id)
+
+
+@router.put("/consultation-rate", response_model=ConsultationRateResponse, dependencies=[can_update])
+async def update_consultation_rate(
+    data: ConsultationRateInput, user=Depends(get_current_user), db=Depends(get_db),
+) -> ConsultationRateResponse:
+    require_billing_admin(user)
+    return await billing_service.set_consultation_rate(db, data, user["user_id"])
+
+
+@router.get("/upi-settings", response_model=UPISettings, dependencies=[can_read])
+async def get_upi_settings(db=Depends(get_db)) -> UPISettings:
+    vpa = await db.scalar(text("SELECT upi_vpa FROM public.hospitals WHERE id=public.hms_current_hospital_id()"))
+    return UPISettings(upi_vpa=vpa)
+
+
+@router.put("/upi-settings", response_model=UPISettings, dependencies=[can_update])
+async def set_upi_settings(data: UPISettings, user=Depends(get_current_user), db=Depends(get_db)) -> UPISettings:
+    require_billing_admin(user)
+    hospital = await db.scalar(text("""
+        UPDATE public.hospitals SET upi_vpa=:vpa
+        WHERE id=public.hms_current_hospital_id() RETURNING id
+    """), {"vpa": data.upi_vpa})
+    if hospital is None:
+        raise HTTPException(404, "Hospital not found")
+    await billing_audit(db, user["user_id"], "HospitalUPI", hospital, {"configured": bool(data.upi_vpa)})
+    return data
+
+
+@router.get("/bills/{bill_id}/upi-qr", dependencies=[can_read], response_class=Response)
+async def upi_qr(bill_id: UUID, db=Depends(get_db)) -> Response:
+    bill = await billing_service.get_bill(db, str(bill_id))
+    vpa = (await get_upi_settings(db)).upi_vpa
+    if not vpa or bill.payment_status not in {PaymentStatus.PENDING, PaymentStatus.PARTIAL}:
+        raise HTTPException(404, "UPI QR is unavailable")
+    balances = await billing_service.payer_balances(db, bill.id, bill.total_amount)
+    due = next((row["balance_due"] for row in balances if row["payer"] == "SELF_PAY"), 0)
+    if due <= 0 or any(item.ipd_unpriced for item in bill.items):
+        raise HTTPException(404, "UPI QR is unavailable")
+    query = urlencode({"pa": vpa, "am": f"{due:.2f}", "tn": bill.bill_number, "cu": "INR"})
+    drawing = Drawing(200, 200)
+    drawing.add(QrCodeWidget("upi://pay?" + query, barWidth=200, barHeight=200))
+    return Response(renderSVG.drawToString(drawing), media_type="image/svg+xml", headers={
+        "Cache-Control": "private, no-store", "Content-Security-Policy": "default-src 'none'",
+    })
 
 
 @router.get("/bills/{bill_id}/pdf", dependencies=[can_read], response_class=Response)

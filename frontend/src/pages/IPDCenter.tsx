@@ -6,12 +6,12 @@ import { ClinicalStatus, ClearSelection, EmptyState, Skeleton, StatusPill } from
 import { cardFocusState, FocusCard, useFocusGroup, useSelectionEscape } from '../components/ui/FocusCard';
 import { useAuth } from '../context/AuthContext';
 
-type Bed = { id: string; bed_number: string; ward: string; floor: number; bed_type: string; status: string; admission_id: string | null; daily_charge: number };
+type Bed = { id: string; bed_number: string; ward: string; floor: number; bed_type: string; status: string; admission_id: string | null; daily_charge: number; nursing_daily?: number|null; started_at?: string; admission_date?:string; stay_bed?:number; stay_nursing?:number };
 type Entry = { id: string; name: string; price: number; registration_number: string; department: string; full_name: string };
 type Bill = {
   bill_number: string; total_amount: number; estimated_unposted_stay: number; billing_stopped_at: string | null;
   items: { id: string; description: string; total: number; ipd_charge_code: string; is_package_included: boolean; ipd_unpriced: boolean }[];
-  payers: { payer: string; share_bps: number; paid: number; allocated: number }[];
+  payers: { payer: string; share_bps: number; paid: number; allocated: number; balance_due:number }[];
 };
 type Info = Record<string, string | number | null>;
 type Identity = { id: string; full_name: string; registration_number: string };
@@ -29,6 +29,20 @@ const primary = 'clinical-primary';
 const input = 'clinical-field';
 const human = (value: string) => value.toLowerCase().replace(/_/g,' ').replace(/^./,c=>c.toUpperCase());
 const money = (amount: number) => new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR'}).format(amount);
+const dateIST = (date:string) => new Date(date).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST';
+function BedRates({bed, destination=false}:{bed:Bed; destination?:boolean}) {
+  const active = !!bed.started_at && !destination;
+  const daily = active ? bed.stay_bed : bed.daily_charge;
+  const nursing = active ? bed.stay_nursing : bed.nursing_daily;
+  const rate = (v?:number|null) => v == null ? 'Not configured' : money(v)+'/day · '+money(Number(v)/24)+'/hr';
+  return <div className="rounded-xl bg-sky-50 p-3 text-sm tabular-nums text-sky-950">
+    <strong>{destination?'Destination':active?'Current stay':'Configured rates'} · {bed.ward} · {bed.bed_number}</strong>
+    <p>Bed {rate(daily)}</p><p>Nursing {rate(nursing)}</p>
+    {daily!=null && nursing!=null && <p>Total {money(Number(daily)+Number(nursing))}/day</p>}
+    {active && bed.admission_date && <p>Admitted {dateIST(bed.admission_date)}</p>}
+    {active && bed.started_at && <p>Stay since {dateIST(bed.started_at)}</p>}
+  </div>;
+}
 const options = (items: string[]): [string,string][] => items.map(v=>[v,human(v)]);
 const payers = ['SELF_PAY','INSURANCE_TPA','CORPORATE'];
 const showTime = (value: string | number | null) => value ? new Date(value).toLocaleString() : '—';
@@ -54,6 +68,8 @@ function message(err: unknown) {
   const detail=(err as { response?: { data?: { detail?: unknown } } }).response?.data?.detail;
   return typeof detail==='string' ? detail : 'Request failed. Check the entered values and try again.';
 }
+
+import { VitalsQueue } from './NursingVitals';
 
 export function IPDCenter() {
   const { user } = useAuth();
@@ -105,7 +121,7 @@ export function IPDCenter() {
   const mutationPending = useRef(false);
   const aid = selected?.admission_id;
   const patientInsurance = coverage?.aid === aid ? coverage?.policy : null;
-  const verified = identity?.id === aid;
+  const verified = Boolean(aid) && identity?.id === aid;
   const path = '/admissions/'+aid;
 
   async function refresh() {
@@ -213,16 +229,16 @@ export function IPDCenter() {
   }
   const visible = beds.filter(b=>Object.entries(filter).every(([key,value])=>!value || String(b[key as keyof Bed])===value));
   const bedChoices: [string,string][] = beds.filter(b=>b.status==='AVAILABLE').map(b=>[b.id,b.ward+' · '+b.bed_number]);
-  const tabs = ['Census',...(finance?['Billing']:[]),...(clinical?['Medication','OT & ICU','Discharge']:[])];
+  const tabs = [...(nurse?['OPD vitals']:[]),'Census',...(finance?['Billing']:[]),...(clinical?['Medication','OT & ICU','Discharge']:[])];
 
   return <div className="space-y-5 text-slate-900 tabular-nums">
     <header className="clinical-pagebar">
       <div className="flex min-w-0 items-start gap-3">
         <div className="rounded-xl bg-sky-100 p-3 text-sky-800"><BedDouble size={24} aria-hidden="true" /></div>
         <div className="min-w-0">
-          <h1>IPD Command Center</h1>
-          <p className="mt-1 text-sm text-slate-600">{selected ? selected.ward+' · '+selected.bed_number : 'Select a bed to open its inpatient workflow.'}</p>
-          {aid && verified && identity && <p className="mt-2 text-sm font-semibold">{identity.full_name} <span className="ml-1 text-sky-800">UHID {identity.registration_number}</span></p>}
+          <h1>{nurse ? 'Nursing Console' : 'IPD Command Center'}</h1>
+          <p className="mt-1 text-sm text-slate-600">{tab==='OPD vitals' ? 'Outpatient assessment and doctor handover' : selected ? selected.ward+' · '+selected.bed_number : 'Select a bed to open its inpatient workflow.'}</p>
+          {tab!=='OPD vitals' && aid && verified && identity && <p className="mt-2 text-sm font-semibold">{identity.full_name} <span className="ml-1 text-sky-800">{identity.registration_number.replace(/^(UHID[- ]?)+/i, 'UHID-')}</span></p>}
         </div>
       </div>
       <div className="flex flex-wrap gap-2">
@@ -231,9 +247,22 @@ export function IPDCenter() {
         <button className={button} disabled={busy} onClick={()=>void refresh().catch(e=>setError(message(e)))}><RefreshCw size={16} aria-hidden="true"/> Refresh</button>
       </div>
     </header>
+    {nurse && tab!=='OPD vitals' && <section aria-label="Bedside tasks" className="grid gap-3 sm:grid-cols-3">
+      {[
+        ['Census','Beds & supplies','Select an occupied bed to log supplies or manage turnover.'],
+        ['Medication','Medication rounds','Review due doses and record administration.'],
+        ['OT & ICU','ICU observations','Review trends and enter bedside observations.'],
+      ].map(([view,title,help]) => <button key={view} disabled={busy || (view!=='Census' && !verified)}
+        className="rounded-xl border border-sky-200 bg-sky-50 p-4 text-left enabled:hover:border-sky-600 focus-visible:ring-2 disabled:bg-slate-50"
+        onClick={()=>setTab(view)}>
+        <strong className="block text-sky-900">{title}</strong>
+        <span className="text-sm text-slate-600">{view!=='Census' && !verified ? 'Select an occupied bed first.' : help}</span>
+      </button>)}
+    </section>}
     <nav className="clinical-tabs" aria-label="Inpatient workflows">
       {tabs.map(t=><button key={t} aria-pressed={tab===t} disabled={busy} onClick={()=>setTab(t)}>{t}</button>)}
     </nav>
+    {nurse && tab==='OPD vitals' && <VitalsQueue />}
     {error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-900">{error}</p>}
     {notice && <p role="status" className="rounded-lg bg-emerald-50 p-3 text-sm text-emerald-900">{notice}</p>}
     {tab==='Census' && <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.7fr)_minmax(19rem,1fr)]">
@@ -289,7 +318,7 @@ export function IPDCenter() {
         </div>
         <div id="ipd-inspection-panel" hidden={Boolean(selected) && !drawerOpen} className="space-y-4 p-4 xl:max-h-[calc(100vh-9rem)] xl:overflow-y-auto">
         {!selected && <EmptyState title="Select a bed">Admission, transfer, and turnaround controls appear here.</EmptyState>}
-        {selected && <ClinicalStatus value={selected.status} />}
+        {selected && <><ClinicalStatus value={selected.status} /><BedRates bed={selected}/></>}
         {selected?.status==='AVAILABLE' && intake && <>
           {packages.length>0 && <section className="space-y-2" aria-label="Care package selection">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -311,6 +340,7 @@ export function IPDCenter() {
         </>}
         {aid && verified && transfer && <form className="space-y-2" onSubmit={e=>{e.preventDefault();post(path+'/transfers',{bed_id:target,reason},'Transfer recorded.');}}>
           <label className="block text-sm">Destination bed<select className={input} required value={target} onChange={e=>setTarget(e.target.value)}><option value="">Choose a bed</option>{bedChoices.map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
+          {beds.filter(b=>b.id===target).map(b=><BedRates key={b.id} bed={b} destination />)}
           <label className="block text-sm">Transfer reason<input className={input} required value={reason} onChange={e=>setReason(e.target.value)}/></label>
           <button className={primary} disabled={busy}>Confirm transfer</button>
         </form>}
@@ -318,15 +348,15 @@ export function IPDCenter() {
           {(selected.status==='HOUSEKEEPING'?['CLEANING']:selected.status==='CLEANING'?['COMPLETE']:['AVAILABLE','RESERVED','MAINTENANCE'].filter(s=>s!==selected.status)).map(s=>
             <button key={s} className={button} disabled={busy} onClick={()=>put('/beds/'+selected.id+'/status',{status:s},'Bed status updated.')}>{s==='CLEANING'?'Start cleaning':s==='COMPLETE'?'Mark clean':'Set '+human(s).toLowerCase()}</button>)}
         </div>}
-        {billing && selected && <Form key={selected.id} caption="Save daily rates" busy={busy}
-          fields={[{key:'bed_daily',label:'Bed per day (₹)',type:'number',initial:String(selected.daily_charge)},{key:'nursing_daily',label:'Nursing per day (₹)',type:'number'}]}
+        {billing && selected && <Form key={selected.id} caption="Save daily rates for future stays" busy={busy}
+          fields={[{key:'bed_daily',label:'Bed per day (₹)',type:'number',initial:String(selected.daily_charge)},{key:'nursing_daily',label:'Nursing per day (₹)',type:'number',initial:String(selected.nursing_daily??'')}]}
           onSubmit={v=>put('/beds/'+selected.id+'/tariff',v,'Tariff saved for future bed stays.')}/>}
         {aid && verified && supply && <Form caption="Log supply usage" busy={busy} fields={[{key:'code',label:'Supply code'},{key:'quantity',label:'Quantity',type:'number'}]}
           onSubmit={v=>post(path+'/supplies',{...v,event_id:crypto.randomUUID()},'Supply usage recorded.')}/>}
         </div>
       </aside>
     </div>}
-    {tab!=='Census' && !aid && <EmptyState title="Select an occupied bed in Census">Verify the patient's name and UHID before using the bedside tools.</EmptyState>}
+    {tab!=='Census' && tab!=='OPD vitals' && !aid && <EmptyState title="Select an occupied bed in Census">Verify the patient's name and UHID before using the bedside tools.</EmptyState>}
     {tab!=='Census' && aid && !verified && !error && <Skeleton label="Loading the admission" />}
 
 {tab==='Billing' && <div className="space-y-4">
@@ -340,6 +370,9 @@ export function IPDCenter() {
         <StatusPill tone={Number(a.threshold)>=100?'danger':'warning'}>{a.threshold===100?'Approved cap exceeded':a.threshold+'% of approved cap reached'}</StatusPill>
       </li>)}</ul></Panel>}
       {aid && verified && bill && <><Panel title="Running bill">
+        {selected && <BedRates bed={selected}/>}
+        <p className="font-semibold tabular-nums">Due now {money(bill.payers.reduce((sum,p)=>sum+Number(p.balance_due),0))} · Projected charges {money(Number(bill.total_amount)+Number(bill.estimated_unposted_stay))}</p>
+        <p className="text-sm">Estimates post on transfer or billing closure. Refresh for the latest estimate.</p>
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="rounded-xl bg-sky-50 p-4"><p className="text-sm text-sky-900">Posted charges</p><strong className="text-2xl">{money(bill.total_amount)}</strong></div>
           <div className="rounded-xl bg-slate-100 p-4"><p className="text-sm text-slate-700">Current stay estimate</p><strong className="text-2xl">{money(bill.estimated_unposted_stay)}</strong></div>
@@ -355,6 +388,7 @@ export function IPDCenter() {
         <div className="grid gap-2 sm:grid-cols-3">{bill.payers.map(p=><div key={p.payer} className="rounded-xl border border-slate-200 p-3 text-sm">
           <h4 className="mb-2 font-semibold">{human(p.payer)}</h4>
           <p className="flex justify-between gap-2">Allocated <strong>{money(p.allocated)}</strong></p>
+          <p className="flex justify-between gap-2">Due <strong>{money(p.balance_due)}</strong></p>
           <p className="flex justify-between gap-2">Received <strong>{money(p.paid)}</strong></p>
         </div>)}</div>
         {billing && <details><summary>Set payer percentages</summary>

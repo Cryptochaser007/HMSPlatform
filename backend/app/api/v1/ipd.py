@@ -10,7 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.abdm.availability import require_abdm_enabled
+from app.abdm.client import ABDMError
 from app.abdm.hip_service import hip_service
+from app.abdm.m2_linking import cached_token, verified_patient
 from app.core.audit import AuditAction
 from app.core.database import get_db
 from app.core.dependencies import RateLimiter
@@ -303,14 +305,17 @@ async def link_discharge(
     ],
 ):
     patient, reference = await discharge_reference(db, user["hospital_id"], aid)
-    result = await hip_service.hip_add_care_contexts(
-        db,
-        patient_id=str(patient.id),
-        abha_address=patient.abha_address,
-        care_contexts=[{"referenceNumber": reference, "display": "Inpatient discharge summary"}],
-        link_access_token=data.link_token.get_secret_value(),
-        user_id=user["user_id"],
-        hi_type="DischargeSummary",
-    )
+    try:
+        await verified_patient(db, str(patient.id), patient.abha_address)
+        result = await hip_service.hip_add_care_contexts(
+            patient_id=str(patient.id),
+            abha_address=patient.abha_address,
+            care_contexts=[{"referenceNumber": reference, "display": "Inpatient discharge summary"}],
+            link_access_token=await cached_token(patient),
+            user_id=user["user_id"],
+            hi_type="DischargeSummary",
+        )
+    except ABDMError as exc:
+        raise HTTPException(status_code=exc.http_status or 400, detail=exc.message) from exc
     await service.audit(db, user, "IPDDischargeLink", aid, AuditAction.EXPORT)
     return {"request_id": result["request_id"], "status": result["status"]}

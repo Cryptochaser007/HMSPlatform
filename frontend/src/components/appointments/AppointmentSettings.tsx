@@ -57,7 +57,7 @@ export function AppointmentSettings() {
   return <details className="space-y-4 rounded-xl border border-slate-200 bg-white p-4"
     onToggle={event => { if (event.currentTarget.open && !data && !busy) void run(); }}>
     <summary className="cursor-pointer text-base font-semibold">Appointment eligibility &amp; schedules</summary>
-    {message && <p role={error ? 'alert' : 'status'} className={error ? 'text-sm text-rose-700' : 'text-sm text-emerald-800'}>{message}</p>}
+    {message && <p className="sticky top-16 z-10 rounded-xl bg-white p-3 shadow" role={error ? 'alert' : 'status'}><span className={error ? 'text-sm text-rose-700' : 'text-sm text-emerald-800'}>{message}</span></p>}
     {busy && !data && <Skeleton label="Loading appointment settings" rows={2} />}
     {data && <div className="space-y-4">
       <button type="button" className="clinical-button" disabled={busy} onClick={() => void run()}>Refresh appointment settings</button>

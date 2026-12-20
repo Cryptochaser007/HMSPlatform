@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import Date, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, query_expression, relationship
 
 from app.core.database import Base, TenantOwned
 
@@ -38,6 +38,8 @@ class Encounter(TenantOwned, Base):
 
     patient_id: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("patients.id"), nullable=False, index=True)
     doctor_id: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("users.id"), nullable=False, index=True)
+    # Read-only projection for queue queries. Never persist a second copy of the doctor's name.
+    doctor_name: Mapped[str | None] = query_expression()
     encounter_type: Mapped[Any] = mapped_column(SAEnum(EncounterType, name="encounter_type_enum"), nullable=False)
     status: Mapped[Any] = mapped_column(
         SAEnum(EncounterStatus, name="encounter_status_enum"),

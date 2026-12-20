@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import AuditAction
 from app.core.encryption import decrypt_field, encrypt_field
-from app.core.rbac import Permission
+from app.core.rbac import Permission, Role
 from app.core.redis_state import get_redis
 from app.models.appointment import AppointmentActor, VisitType, appointments
 from app.models.billing import Payment, PaymentMethod
@@ -23,7 +23,7 @@ from app.models.patient import Patient
 from app.schemas.appointment import AppointmentBooking
 from app.schemas.billing import PaymentCreate
 from app.schemas.patient import PatientSearchParams
-from app.services.billing_service import ZERO, billing_audit, billing_service
+from app.services.billing_service import ZERO, billing_audit, billing_service, enforce_discount
 from app.services.encounter_service import OPD_TIMEZONE, encounter_service
 from app.services.patient_registration_share import register_with_consent
 from app.services.patient_service import patient_service
@@ -316,6 +316,9 @@ class AppointmentService:
             free = configured_free or data.free_visit
             if (data.free_visit and not configured_free) or data.discount_percent is not None or data.discount_amount is not None:
                 require(actor, Permission.BILLING_UPDATE)
+            elevated = actor["role"] in {Role.HOSPITAL_ADMIN, Role.SUPER_ADMIN}
+            if data.free_visit and not configured_free:
+                enforce_discount(Decimal(100), elevated)
             if data.payment_method is not None:
                 require(actor, Permission.PAYMENT_RECEIVE)
             if eligible and profile["followup_tariff_id"]:
@@ -364,9 +367,14 @@ class AppointmentService:
                     if data.discount_amount > price:
                         raise HTTPException(422, "Discount exceeds the consultation fee")
                     discount = (data.discount_amount * 100 / price).quantize(Decimal("0.000000000001")) if price else ZERO
+                if data.discount_percent is not None or data.discount_amount is not None:
+                    enforce_discount(discount, elevated)
             bill = await billing_service.capture_opd_consultation(
                 db, encounter, profile, price, discount, actor["user_id"],
             )
+            if discount or free:
+                await billing_audit(db, actor["user_id"], "BillDiscount", bill.id,
+                                    {"percent": str(100 if free else discount), "free_visit": free})
             await db.execute(text("UPDATE public.appointments SET bill_id=:bill WHERE hospital_id=:hospital AND id=:id"),
                              {"id": identifier, "hospital": hospital, "bill": bill.id})
             change = ZERO

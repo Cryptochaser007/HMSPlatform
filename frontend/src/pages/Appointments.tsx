@@ -7,7 +7,7 @@ import {
   type AppointmentTariff, type BookableDoctor, type Referrer, type RegisteredPatient,
 } from '../api';
 import { BookingPatient, PatientLookup, SelectedPatient, blankPatient } from '../components/appointments/BookingPatient';
-import { ClinicalStatus, EmptyState, Skeleton, StatusPill, statusText } from '../components/ui/ClinicalUI';
+import { EmptyState, Skeleton, StatusPill, statusText } from '../components/ui/ClinicalUI';
 import { FocusCard, useFocusGroup } from '../components/ui/FocusCard';
 import { useAbdmEnabled } from '../context/AbdmAvailability';
 import { useAuth } from '../context/AuthContext';
@@ -253,17 +253,19 @@ function Workspace({ role }: { role: string }) {
           {items.map(item => <article key={item.id} className="rounded-xl border border-slate-200 bg-white p-4">
             <div className="flex flex-wrap justify-between gap-2">
               <div><h2 className="font-semibold text-slate-900">{item.patient_name}</h2>
-                <p className="text-sm tabular-nums text-slate-600">{item.uhid} · {item.preferred_date}</p></div>
+                <p className="text-sm tabular-nums text-slate-600">{item.uhid} · {new Date(item.preferred_date+'T00:00:00+05:30').toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'Asia/Kolkata'})}</p></div>
               <div className="flex flex-wrap items-start gap-1">
-                <ClinicalStatus value={item.status} />
-                {item.payment_status && <StatusPill tone={item.payment_status === 'PAID' ? 'positive' : 'neutral'}>{statusText(item.payment_status)}</StatusPill>}
+                <StatusPill tone={item.status==='CANCELLED'?'neutral':'info'}>Appointment · {statusText(item.status)}</StatusPill>
+                {item.payment_status && <StatusPill tone={item.payment_status === 'PAID' ? 'positive' : item.payment_status==='PENDING'?'warning':'neutral'}>Payment · {statusText(item.payment_status)}</StatusPill>}
               </div>
             </div>
             {item.slot_start && <p className="mt-2 text-sm text-slate-700 tabular-nums"><Clock3 className="mr-1 inline h-4 w-4" aria-hidden />
-              {slotTime(item.slot_start)}{item.slot_end && '–' + slotTime(item.slot_end)} · {item.doctor_name} · {item.department}</p>}
+              {slotTime(item.slot_start)}{item.slot_end && '–' + slotTime(item.slot_end)} IST</p>}
+            <p className="text-sm font-medium">{item.doctor_name} · {item.department}</p>
+            {item.status==='BOOKED' && item.preferred_date>opdDate() && <p className="text-sm text-sky-800">Check-in opens on the visit date.</p>}
             {item.request_note && <p className="mt-2 whitespace-pre-wrap break-words text-sm text-slate-700">{item.request_note}</p>}
             <div className="mt-2 flex flex-wrap gap-2">
-              <StatusPill>{statusText(item.visit_type)}</StatusPill>
+              <StatusPill>Visit type · {item.visit_type==='FOLLOW_UP'?'Follow-up':statusText(item.visit_type)}</StatusPill>
               {item.followup_eligible && item.visit_type !== 'FOLLOW_UP' && <StatusPill tone="info">Follow-up eligible</StatusPill>}
               {item.free_visit && <StatusPill tone="positive">Free visit</StatusPill>}
               {item.token_number != null && <StatusPill tone="info">Token {item.token_number}</StatusPill>}
@@ -501,6 +503,8 @@ function BookingForm({ doctors, source, requested, role, onBooked }: {
         <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <h2 className="text-lg font-bold">Visit information</h2>
+            {existingId && doctor && day && !followup && <span role="status">{error?'Eligibility unavailable':'Checking follow-up…'}</span>}
+            {followup && !followup.eligible && <StatusPill>New visit</StatusPill>}
             {followup?.eligible && <StatusPill tone="info">{followup.free ? 'Free follow-up eligible' : 'Follow-up eligible'}</StatusPill>}
           </div>
           {!doctors.length && <EmptyState title="No eligible doctors">

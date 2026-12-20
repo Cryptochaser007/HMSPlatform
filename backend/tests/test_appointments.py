@@ -195,6 +195,9 @@ async def test_check_in_ledger_cash_change_free_followup_and_encrypted_registrat
         await call(admin, "PUT", APPT + "/settings", {
             "appointment_followup_days": 7, "appointment_free_followup": True,
         })
+        preview = await call(admin, "GET", APPT + "/follow-up"
+                             + f"?patient_id={visit['patient_id']}&doctor_id={doctor}&visit_date={day}")
+        assert preview["eligible"] and preview["free"]
         followup = await call(admin, "POST", APPT + "/", booking(
             doctor, department, start(day, 10, 15), patient_id=visit["patient_id"],
         ), 201)

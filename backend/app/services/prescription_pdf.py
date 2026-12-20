@@ -7,9 +7,20 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_RIGHT
 from reportlab.lib.pagesizes import A4, A5
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Table, TableStyle
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.pdfgen.canvas import Canvas
+from reportlab.platypus import (
+    Flowable,
+    HRFlowable,
+    PageBreak,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -20,12 +31,20 @@ from app.core.wasa_security import mask_identifier
 from app.models.clinical import ClinicalNote, Prescription, PrescriptionItem, PrescriptionStatus
 from app.models.encounter import Encounter
 from app.models.patient import Patient
-from app.models.registry import HPRPractitioner
 from app.models.tenant import Hospital
 from app.models.user import User
 from app.services.rx_allergy import TENANT
 
 PageSize = Literal["A4", "A5"]
+
+
+class _MedicineTable(Table):
+    def split(self, availWidth: float, availHeight: float) -> list[Flowable]:
+        parts = super().split(availWidth, availHeight)
+        if len(parts) == 2:
+            # The continuation repeats its header. Keep it off the current sheet.
+            return [parts[0], PageBreak(), parts[1]]
+        return parts
 
 
 async def render_prescription(db: AsyncSession, rx_id: str, page_size: PageSize) -> bytes:
@@ -54,12 +73,15 @@ async def render_prescription(db: AsyncSession, rx_id: str, page_size: PageSize)
             "vitals": (note.vitals or {}) if note else {}, "follow_up_date": visit.follow_up_date,
         }
     registry = None
-    if await db.scalar(text("SELECT has_table_privilege(to_regclass('public.hpr_practitioners'), 'SELECT')")):
-        registry = await db.scalar(select(HPRPractitioner).where(
-            HPRPractitioner.user_id == doctor.id, HPRPractitioner.hospital_id == TENANT,
-            HPRPractitioner.is_deleted.is_(False),
-        ).order_by(HPRPractitioner.synced_at.desc().nullslast(), HPRPractitioner.id).limit(1))
-    registration = doctor.registration_number or (registry.registration_number if registry else None)
+    if get_settings().ABDM_ENABLED and hospital.abdm_env != "MOCK":
+        from app.abdm.m4_evidence import binding, professional
+        try:
+            adapter = binding()
+        except HTTPException:
+            adapter = None
+        if adapter and await db.scalar(text("SELECT has_table_privilege(to_regclass('public.hpr_practitioners'), 'SELECT')")):
+            registry = await professional(db, adapter, doctor.id)
+    registration = doctor.registration_number
     abha = mask_identifier(patient.abha_id) if get_settings().ABDM_ENABLED and patient.abha_id else None
     return await run_in_threadpool(
         _render, page_size, str(hospital.name), doctor.full_name, registration, registry.hpr_id if registry else None,
@@ -74,46 +96,132 @@ def _render(
     notes: str | None,
 ) -> bytes:
     buffer = BytesIO()
-    document = SimpleDocTemplate(buffer, pagesize=A4 if page_size == "A4" else A5, title="Clinical prescription",
-                                 leftMargin=28, rightMargin=28, topMargin=30, bottomMargin=30)
-    styles = getSampleStyleSheet()
+    compact = page_size == "A5"
+    margin = 22 if compact else 34
+    document = SimpleDocTemplate(
+        buffer, pagesize=A5 if compact else A4, title="Clinical prescription",
+        leftMargin=margin, rightMargin=margin, topMargin=margin, bottomMargin=36,
+    )
+    # SimpleDocTemplate gives its frame 6 pt of padding on each side.
+    content_width = document.width - 12
+    ink = colors.HexColor("#14283A")
+    muted = colors.HexColor("#43566A")
+    accent = colors.HexColor("#10637C")
+    line = colors.HexColor("#CBD7E0")
+    light = colors.HexColor("#EDF4F7")
+    body_size = 9 if compact else 10
+    body = ParagraphStyle("Rx body", fontName="Helvetica", fontSize=body_size,
+                          leading=body_size + 3, textColor=ink)
+    bold = ParagraphStyle("Rx emphasis", parent=body, fontName="Helvetica-Bold")
+    label = ParagraphStyle("Rx label", parent=bold, textColor=muted, fontSize=8, leading=11)
+    title = ParagraphStyle("Rx title", parent=bold, fontSize=20 if compact else 24,
+                           leading=24 if compact else 29)
+    heading = ParagraphStyle("Rx section", parent=bold, fontSize=11 if compact else 12,
+                             leading=15, spaceBefore=8 if compact else 12, spaceAfter=4, keepWithNext=True)
+    issued_label = ParagraphStyle("Rx issue label", parent=label, alignment=TA_RIGHT)
+    issued_date = ParagraphStyle("Rx issue date", parent=bold, alignment=TA_RIGHT)
 
-    def para(value: object, style: str = "Normal") -> Paragraph:
-        return Paragraph(escape(str(value)).replace("\\n", "<br/>"), styles[style])
+    def para(value: object, style: ParagraphStyle = body) -> Paragraph:
+        value_text = str(value).replace("\r\n", "\n").replace("\r", "\n").replace("\\n", "\n")
+        return Paragraph(escape(value_text).replace("\n", "<br/>"), style)
 
-    content: list[Any] = [
-        para(hospital, "Title"), para("Clinical prescription", "Heading1"), para(f"Issued: {issue_date}"),
-        para(f"Prescriber: {doctor}"), para(f"Patient: {patient} | UHID: {uhid}"),
+    # Generated IDs carry their own label. Keep legacy registration numbers identifiable.
+    registration_id = uhid.strip()
+    display_uhid = registration_id if registration_id.upper().startswith("UHID") else f"UHID {registration_id}"
+    identity_patient = [para("Patient", label), para(patient, bold), para(display_uhid)]
+    if abha:
+        identity_patient.append(para(f"ABHA {abha}"))
+    identity_prescriber = [para("Prescriber", label), para(doctor, bold)]
+    if registration:
+        identity_prescriber.append(para(f"Medical registration {registration}"))
+    if hpr:
+        identity_prescriber.append(para(f"HPR ID {hpr}"))
+
+    content: list[Flowable] = [
+        Table([[[para(hospital, bold), para("Clinical prescription", title)],
+                [para("Issued", issued_label), para(issue_date, issued_date)]]],
+              colWidths=[content_width * .72, content_width * .28], hAlign="LEFT", style=TableStyle([
+                  ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                  ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                  ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                  ("TOPPADDING", (0, 0), (-1, -1), 0),
+                  ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+              ])),
+        HRFlowable(width="100%", thickness=1.1, color=accent, spaceAfter=7 if compact else 9),
+        Table([[identity_patient, identity_prescriber]], colWidths=[content_width / 2] * 2,
+              hAlign="LEFT", style=TableStyle([
+                  ("BACKGROUND", (0, 0), (-1, -1), light),
+                  ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                  ("LEFTPADDING", (0, 0), (-1, -1), 9),
+                  ("RIGHTPADDING", (0, 0), (-1, -1), 9),
+                  ("TOPPADDING", (0, 0), (-1, -1), 7),
+                  ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                  ("LINEBEFORE", (1, 0), (1, 0), .45, line),
+              ])),
     ]
-    for label, detail in (
-        ("Medical registration", registration), ("HPR ID", hpr), ("ABHA", abha),
-        ("Diagnosis", clinical.get("diagnosis")), ("ICD-10", ", ".join(clinical.get("icd10_codes") or [])),
-    ):
-        if detail:
-            content.append(para(f"{label}: {detail}"))
+
     vitals = clinical.get("vitals") or {}
     readings = [f"{label} {vitals[key]}{unit}" for key, label, unit in (
         ("temperature", "Temp", " °C"), ("bp_systolic", "Systolic", " mmHg"),
         ("bp_diastolic", "Diastolic", " mmHg"), ("pulse", "Pulse", " bpm"), ("spo2", "SpO2", "%"),
         ("respiratory_rate", "Resp. rate", "/min"), ("weight", "Weight", " kg"), ("height", "Height", " cm"),
     ) if vitals.get(key) is not None]
+    diagnosis = clinical.get("diagnosis")
+    codes = ", ".join(clinical.get("icd10_codes") or [])
+    if diagnosis or codes or readings:
+        content.append(para("Clinical details", heading))
+    if diagnosis:
+        content.extend([para("Diagnosis", label), para(diagnosis)])
+    if codes:
+        content.append(para(f"ICD-10 {codes}"))
     if readings:
-        content.append(para("Vitals: " + " | ".join(readings)))
-    content.append(para("Medicines", "Heading2"))
-    rows = [[para(label) for label in ("Drug", "Dosage", "Frequency / timing", "Days", "Instructions")]]
+        content.extend([Spacer(1, 3), para("Vitals", label), para("  |  ".join(readings))])
+
+    content.append(Spacer(1, 8 if compact else 12))
+    rows = [[para("Medicines", bold), "", "", "", ""], [para(column, label) for column in (
+        "Medicine", "Dosage / Route", "Frequency / Timing", "Duration\nQty", "Instructions",
+    )]]
     for item in items:
-        rows.append([para(item.drug_name), para(f"{item.dosage} / {item.route}"),
-                     para(" / ".join((item.frequency, *item.meal_timing))), para(item.duration_days),
+        duration = f"{item.duration_days} day" + ("" if item.duration_days == 1 else "s")
+        rows.append([para(item.drug_name, bold), para(f"{item.dosage}\n{item.route}"),
+                     para("\n".join((item.frequency, *item.meal_timing))), para(f"{duration}\nQty {item.quantity}"),
                      para(item.instructions or "-")])
-    content.append(Table(rows, colWidths=[document.width * fraction for fraction in (.26, .18, .22, .10, .24)],
-                         repeatRows=1, splitInRow=1, style=TableStyle([
-                             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e0f2fe")),
-                             ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                             ("LINEBELOW", (0, 0), (-1, -1), .35, colors.HexColor("#cbd5e1")),
-                         ])))
+    cell_padding = 4 if compact else 6
+    content.append(_MedicineTable(
+        rows, colWidths=[content_width * frac for frac in (.235, .16, .225, .13, .25)],
+        hAlign="LEFT", repeatRows=2, splitInRow=1, style=TableStyle([
+            ("SPAN", (0, 0), (-1, 0)),
+            ("LEFTPADDING", (0, 0), (-1, 0), 0),
+            ("BACKGROUND", (0, 1), (-1, 1), light),
+            ("ROWBACKGROUNDS", (0, 2), (-1, -1), [colors.white, colors.HexColor("#F6F8FA")]),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 1), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (-1, -1), cell_padding),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), cell_padding),
+            ("LINEBELOW", (0, 1), (-1, -1), .4, line),
+        ]),
+    ))
     if notes:
-        content.append(para(f"Notes: {notes}"))
+        content.extend([para("Notes", heading), para(notes)])
     if clinical.get("follow_up_date"):
-        content.append(para(f"Follow-up: {clinical['follow_up_date']}"))
-    document.build(content)
+        content.extend([Spacer(1, 7), para(f"Follow-up  {clinical['follow_up_date']}", bold)])
+
+    def page_footer(canvas: Canvas, doc: SimpleDocTemplate) -> None:
+        canvas.saveState()
+        left = margin + 6
+        right = left + content_width
+        canvas.setStrokeColor(line)
+        canvas.setLineWidth(.45)
+        canvas.line(left, 28, right, 28)
+        page = f"Page {doc.page}"
+        footer = para(display_uhid, label)
+        _, height = footer.wrap(content_width - 60, 24)
+        footer.drawOn(canvas, left, 24 - height)
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(muted)
+        canvas.drawRightString(right, 15, page)
+        canvas.restoreState()
+
+    document.build(content, onFirstPage=page_footer, onLaterPages=page_footer)
     return buffer.getvalue()

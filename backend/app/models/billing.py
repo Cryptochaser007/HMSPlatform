@@ -118,6 +118,7 @@ class Payment(TenantOwned, Base):
     received_by: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("users.id"), nullable=False)
     receipt_number: Mapped[Any] = mapped_column(String(50), unique=True, nullable=False, index=True)
     ipd_payer: Mapped[str | None] = mapped_column(String)
+    idempotency_digest: Mapped[str | None] = mapped_column(String(64))
     notes: Mapped[Any] = mapped_column(Text, nullable=True)
 
     # Relationships

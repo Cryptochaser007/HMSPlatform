@@ -1,6 +1,7 @@
 """Printable billing statements and individual receipts."""
 
 from collections import defaultdict
+from datetime import timedelta, timezone
 from decimal import Decimal
 from html import escape
 from io import BytesIO
@@ -42,11 +43,30 @@ def render_invoice(
             ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
         ]))
 
+    ist = timezone(timedelta(hours=5, minutes=30))
+    cancelled = bill.payment_status == "CANCELLED" and not (receipt or credit)
+
+    def page(canvas, doc):
+        canvas.saveState()
+        canvas.setFillColor(colors.HexColor("#334155"))
+        canvas.setFont("Helvetica", 9)
+        canvas.drawRightString(A4[0]-42, 22, f"Page {doc.page}")
+        if cancelled:
+            canvas.setFillColor(colors.HexColor("#e2e2e2"))
+            canvas.setFont("Helvetica-Bold", 62)
+            canvas.translate(A4[0]/2, A4[1]/2)
+            canvas.rotate(35)
+            canvas.drawCentredString(0, 0, "CANCELLED")
+        canvas.restoreState()
+
     content = [
         para(context["hospital"], "Title"), para(title, "Heading1"),
-        para(f"{bill.bill_number} | {bill.created_at:%d %b %Y} | {bill.payment_status}"),
+        para(f"{bill.bill_number} | Issued {bill.created_at.astimezone(ist):%d %b %Y} | {bill.payment_status}"),
         para(f"Patient: {bill.patient_name or 'Unavailable'} | UHID: {bill.uhid or 'Unavailable'}"),
     ]
+    if bill.visit_at:
+        content.append(para(f"Visit: {bill.visit_at.astimezone(ist):%d %b %Y %I:%M %p} IST"))
+        content.append(para(f"{bill.visit_doctor or ''} | {bill.visit_department or ''}"))
     if context["abha"]:
         content.append(para(f"ABHA: {context['abha']}"))
     if credit:
@@ -109,5 +129,7 @@ def render_invoice(
             for r in refunds
         ]))
 
-    document.build(content)
+    if cancelled:
+        content.append(para("Cancelled - No payment due", "Heading2"))
+    document.build(content, onFirstPage=page, onLaterPages=page)
     return buffer.getvalue()

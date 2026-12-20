@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAbdmEnabled } from '../../context/AbdmAvailability';
+import { useAuth } from '../../context/AuthContext';
 import {
   Search,
   LayoutDashboard,
@@ -31,6 +32,7 @@ export const CommandPalette: React.FC<{ isOpen: boolean; onClose: () => void }> 
 }) => {
   const navigate = useNavigate();
   const abdmEnabled = useAbdmEnabled();
+  const { user } = useAuth();
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
@@ -149,6 +151,8 @@ export const CommandPalette: React.FC<{ isOpen: boolean; onClose: () => void }> 
   ];
 
   const filtered = commands.filter((c) => {
+    if (c.id === 'nav-emr' && user?.role === 'NURSE') return false;
+    if (c.id === 'nav-rbac' && user?.role !== 'SUPER_ADMIN') return false;
     if (!abdmEnabled && c.id === 'act-create-abha') return false;
     const q = query.toLowerCase().trim();
     if (!q) return true;

@@ -1,0 +1,131 @@
+# OCI Pilot functional testing
+
+## Demo release status · v1.0.0-demo
+
+Scope below records the original requests. This table supersedes their original queue labels. P0 covers wrong-patient and financial safety. P1 covers the client walkthrough. Remaining enhancements are explicitly deferred.
+
+| Section | Completed for demo | Deferred |
+| --- | --- | --- |
+| 1–2 | P0 · Patient details, edit and assigned doctor verified by reviewer | None |
+| 3, 10 | P1 · Distinct appointment, payment and visit labels, visit date, doctor, check-in hint, eligibility feedback and visible session save message. Added preview vs booked follow-up regression. | P2 · Reproduce missing badge in original account, outstanding balance, calendar counts and cancellation reasons. P3 · Weekly grid and icons |
+| 4 | UUID links and existing numbers preserved | P2 · Tenant-specific sequential numbers require concurrency testing and migration review |
+| 5–6 | P0 · Gross by method, credit adjustment, received, refunded and net, receipt-specific limit and invalid refund guard. Existing server limit remains authoritative. | P2 · Extra mobile and split-refund visual checks |
+| 7 | P1 · Cancelled watermark on each page, no-payment message, distinct issue and appointment dates. Four status variants covered in PDF tests. | P2 · Full visual redesign and grayscale print review |
+| 8 | P1 · Single UHID prefix, active rate snapshot and destination rates, hourly costs, unset nursing indication, future rate editor, projected charges and payer dues | P2 · Stay interval history, transfer/elapsed clocks, estimate timestamp, five-minute ICU fixture, GST/package reconciliation |
+| 9 | P1 · Visit date and clinician on appointments, active payment action, zero posted IPD dues distinguished, previous cancellation fix retained | P2 · Filters, receipt search, Pay full, keyboard shortcuts, timeline and queue contrast |
+| 11 | P1 · Assigned patient, persistent nursing status, IST handover and elapsed consultation timer. Backend and narrow-screen refresh checks added. | None |
+
+Remaining release risk · budget 300 ms for end-to-end medicine search. Record actual timings separately from correct stock ranking. Avoid stale cached stock.
+
+## 1. Patient search → View Details → Edit
+
+**Verified on OCI Pilot**
+
+Pilot frontend `4b5fabca3954` extended candidate `125f5d3a201b` with no backend or database changes. The previous site configuration is in `/opt/hms-pilot/rollback/patients-4b5fabca3954/nginx.conf`.
+
+### Workflow
+
+- Replace the row-level Edit button with **View Details**. Keep the existing visit, appointment, admission and billing shortcuts subject to their current permissions.
+- Open a read-only page at `/patients/:patientId` using the selected patient's UUID. Show name and UHID prominently, followed by permitted demographics, contact details, blood group and recorded allergies. Distinguish missing information from a confirmed negative. Keep ABHA hidden while disabled.
+- Show **Edit** in the page header only with `PATIENT_UPDATE`. Reuse the registration form. Cancel returns to the unchanged record. Save returns to the refreshed details for the same patient.
+- **Back to results** restores the search, page and selection in memory. Keep names, UHIDs, phone numbers and search text out of URLs and persistent browser storage.
+
+### Verification
+
+- Local backend regression passed 170 tests, including hospital isolation and read and edit permissions for the mounted patient routes. Ruff and mypy passed.
+- Local frontend passed 19 tests, TypeScript and the production build. Chrome tests with synthetic responses passed for desktop editing and narrow-screen read-only access, including keyboard selection, cancel, save, return navigation, refresh and rejected or mismatched responses.
+- Pilot HTTPS served all 13 matching files, the registry and the direct detail route. Unauthenticated requests to both patient summary and registration returned HTTP 401. Health was healthy and ABDM remained disabled.
+- The reviewer confirmed View Details and Edit on Pilot.
+
+## 2. OPD Live Queue → Assigned doctor
+
+**Verified on OCI Pilot**
+
+The reviewer confirmed department filtering and issued a synthetic walk-in token. Release `d649e9001ac1` shows the encounter's assigned doctor above the department on desktop and mobile. A missing doctor name leaves the token visible. No migration or token reissue is required.
+
+- Local checks passed for 171 backend tests, 19 frontend tests, Ruff, mypy, TypeScript and the build. Synthetic Chrome checks covered queue refresh, assignment mismatches, missing names and Patient Details.
+- Pilot HTTPS served all 13 matching files. The signed-out encounter list returned HTTP 401. Health passed and ABDM remained disabled. Rollback files are in `/opt/hms-pilot/rollback/queue-d649e9001ac1`.
+- Reviewer confirmed the doctor and department on the existing Waiting token.
+
+## 3. Appointment booking and status clarity
+
+**Queued for a later Pilot update**
+
+- Investigate why the booking form did not show follow-up eligibility although the saved visit shows Follow up. Compare the pre-booking eligibility response with the final visit type for the same synthetic patient, doctor and date. Check loading, errors, eligibility window and paid versus free follow-ups. Add regression coverage before releasing any fix.
+- Label the booking card statuses independently. Use “Appointment booked”, “Payment pending” and “Visit type · Follow-up” with distinct icons, accessible contrast and narrow-screen wrapping. Verify paid, cancelled and pending states as well. Keep billing rules unchanged.
+
+## 4. Sequential invoice numbers
+
+**Queued for a later Pilot update**
+
+- Retain UUIDs internally and assign new invoices a human-readable number such as `INV-202612-00001`. Keep sequences independent per hospital. Preserve existing invoice numbers and links.
+- Show the same number in Billing, invoice search, PDFs and related payment records. Verify concurrent issuance, retries, hospital isolation and historical lookups. Never reuse a cancelled invoice number.
+
+## 5. Receipts and credits payment summary
+
+**Queued for the next Billing UI upgrade**
+
+- Add a **Credit adjustment** line to the invoice summary. Show ₹500 original charges, −₹100 applied credit and ₹400 adjusted total in the pilot example. Keep the refund separate and verify ₹0 due after refresh. A refund without a matching credit must leave this adjustment unchanged.
+
+- Show gross receipts by payment method, total received, total refunded and net received under Receipts and credits. Keep individual receipts visible. Subtract refunds once, keeping invoice credits separate from money returned.
+- Verify with ₹200 Cash plus ₹300 UPI. A ₹100 partial cash refund with a matching credit should show ₹500 received, ₹100 refunded, ₹400 net received and ₹0 due after refresh. Check partial payments, multiple refunds and mobile layout.
+
+## 6. Refund form safeguards
+
+**Queued for the next Billing UI upgrade**
+
+- Show the remaining refundable amount for the selected receipt. Recalculate when the receipt changes or a refund succeeds.
+- Show an inline warning when the amount exceeds that limit. Disable **Record refund** for empty, invalid, non-positive or excessive amounts.
+- Verify that after ₹100 is refunded from a ₹200 Cash receipt, ₹150 is blocked before submission and ₹100 is allowed. Switching to the untouched ₹300 UPI receipt should show ₹300 available. Preserve the backend 409 check and verify rejected requests leave the ledger unchanged.
+
+## 7. Invoice PDF layout and cancellation watermark
+
+**Queued for the next Billing PDF upgrade after Pilot check 6.39**
+
+- Add a prominent CANCELLED watermark on every page of cancelled invoices only. Keep the printed status and show “No payment due” beside the zero balance. Verify grayscale printing, multi-page output and unobscured line items.
+- Redesign the invoice with a hospital header, clear status badge, separate patient and invoice details, and distinct issue and scheduled visit dates when applicable. Align monetary columns, improve spacing and group GST, credits, payments and refunds in a readable summary with the balance due emphasized.
+- Check paid, partial, pending and cancelled samples. Preserve original amounts, identifiers and ledger calculations. Verify the cancelled ₹500 OPD example shows ₹0 due.
+
+## 8. IPD Bed Inspector and running bill
+
+**Queued for the next IPD UI upgrade**
+
+- Show the UHID prefix exactly once. Keep the selected ward, bed and patient visible when switching between Census and Billing.
+- Show admission date and time, total length of stay, last transfer time (or no transfer), current stay start and elapsed billable duration. Label the time zone.
+- Show the bed and nursing rates used for this stay, both daily and hourly. Distinguish unconfigured rates from explicit ₹0 and explain zero nursing charges when the reason is known. Keep editable rates separate from historical charges.
+- In the inspector and billing views, distinguish posted charges, current unposted estimate, projected total and amount currently due. Show the estimate timestamp and when charges will post. Use readable charge names and show each payer's remaining balance.
+- Verify ₹0.29 posted plus ₹167.78 estimated gives ₹168.07 projected and ₹0.29 due with no payments. Verify refresh, transfer and closing billing never double-count estimates.
+
+### Transfers and ICU billing (Pilot checks 6.46–6.50)
+
+- Before **Confirm transfer**, show the destination ward and bed, daily bed and nursing rates and combined estimated daily cost alongside the current rates. Flag missing rates and refresh the preview when the destination changes.
+- Return the configured nursing rate in the hospital-scoped beds API. Pre-fill the authorized rate editor with both saved rates, preserving the difference between unset and ₹0. Label edits as applying to future stays.
+- Show the rates captured at transfer in the running bill as well as the Bed Inspector, independent of permission to edit tariffs. Break down each stay by ward, bed, time interval, bed charge, nursing, GST and package adjustments.
+- Add a timed regression check with a ₹500/day ICU bed, zero nursing, no GST and no package. After exactly five minutes the estimate should rise by ₹1.73–₹1.74 due to rounding. Posted charges and self-pay allocation should remain ₹169.82 with no additional lines.
+
+## 9. Billing queue and payment controls
+
+**Queued for the next Billing UI upgrade**
+
+- Label invoice issue date and scheduled consultation date/time separately in the queue and detail panel. Show doctor and department. Rescheduling must update only the visit time.
+- Improve contrast of unselected invoices. Clearly highlight the selected Pay, Charge, Discount or Payers action and provide keyboard shortcuts and visible focus. Make the active Invoices view obvious.
+- Add invoice date range and doctor filters, invoice and receipt number search, a payment/refund timeline and a Pay full balance shortcut scoped to the selected payer.
+- Investigate Pending invoices showing ₹0 due. Distinguish ongoing stays without posted dues from collectible balances and preserve the cancelled payer balance fix.
+
+## 10. Appointment list and schedule feedback
+
+**Queued for a later Pilot update alongside section 3**
+
+- Separate doctor, department and time, use consistent dates such as 25 Dec 2026, and show outstanding amounts beside payment status. Explain when check-in becomes available.
+- Add counts for total, waiting, checked-in, completed and cancelled visits, optional daily and weekly doctor calendars, and structured cancellation reasons.
+- Show an accessible save confirmation after a consultation session is successfully saved. Verify error feedback and persistence after refresh.
+
+## 11. Doctor Console visit cards and nursing handover
+
+**Queued after Pilot check 7.6**
+
+- Show patient name and UHID alongside the token for each visit assigned to the signed-in doctor.
+- For visits with a nursing handover, show **Vitals ready** while waiting and **Vitals recorded** throughout the consultation. Use the saved handover even after the visit leaves the nursing queue.
+- Display the nursing handover timestamp in IST.
+- Show elapsed consultation time from the recorded start time. Refreshing or resuming must not reset the timer.
+- Verify the same patient, badge and handover time after starting, refreshing and resuming a synthetic visit. Confirm visits without a nursing handover remain accessible without a misleading badge or timestamp.

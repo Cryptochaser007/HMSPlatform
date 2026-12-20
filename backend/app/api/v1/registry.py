@@ -2,22 +2,22 @@
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.abdm import m4_evidence as evidence
+from app.abdm import m4_onboarding as onboarding
 from app.abdm.availability import require_abdm_enabled
-from app.abdm.hfr_service import hfr_service
-from app.abdm.hpr_service import hpr_service
+from app.abdm.m4_registry import Code
 from app.core.database import get_db
 from app.core.encryption import encrypt_field
 from app.core.rbac import Permission
-from app.core.security import require_permissions
+from app.core.security import get_current_user, require_permissions
 from app.models.registry import (
-    HFRFacility,
-    HPRPractitioner,
     InsuranceClaim,
     InsurancePolicy,
     Referral,
@@ -64,38 +64,77 @@ def _base(row) -> dict[str, Any]:
     return {"id": str(row.id), "created_at": row.created_at.isoformat(), "updated_at": row.updated_at.isoformat()}
 
 
-@router.post("/registry/hfr/sync", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_abdm_enabled), Depends(require_permissions(Permission.ADMIN_PANEL.value))])
-async def sync_hfr_facility(facility_id: str = Query(..., min_length=2, max_length=100), db: AsyncSession = Depends(get_db)):
-    profile = await hfr_service.get_facility_profile(facility_id)
-    row = (await db.execute(select(HFRFacility).where(HFRFacility.hfr_id == facility_id))).scalar_one_or_none()
-    if row is None:
-        row = HFRFacility(hfr_id=facility_id, facility_name=profile.name)
-        db.add(row)
-    row.facility_name = profile.name
-    row.facility_type = profile.facility_type
-    row.address = {"address": profile.address, "ownership": profile.ownership, "specialities": profile.specialities, "services": profile.services}
-    row.registry_status = "ACTIVE" if profile.is_active else "INACTIVE"
-    row.synced_at = datetime.now(UTC)
-    row.source_payload = profile.model_dump(mode="json")
-    await db.flush()
-    return {**_base(row), "hfr_id": row.hfr_id, "facility_name": row.facility_name, "registry_status": row.registry_status, "synced_at": row.synced_at.isoformat()}
+registry_admin = [Depends(require_abdm_enabled), Depends(require_permissions(Permission.ADMIN_PANEL.value))]
+registry_staff = [Depends(require_abdm_enabled), Depends(require_permissions(Permission.USER_MANAGE.value))]
 
 
-@router.post("/registry/hpr/sync", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_abdm_enabled), Depends(require_permissions(Permission.USER_MANAGE.value))])
-async def sync_hpr_practitioner(registration_number: str = Query(..., min_length=2, max_length=100), council: str = Query(..., min_length=2, max_length=150), db: AsyncSession = Depends(get_db)):
-    profile = await hpr_service.verify_doctor(registration_number, council)
-    row = (await db.execute(select(HPRPractitioner).where(HPRPractitioner.hpr_id == profile.hpr_id))).scalar_one_or_none()
-    if row is None:
-        row = HPRPractitioner(hpr_id=profile.hpr_id, practitioner_name=profile.name)
-        db.add(row)
-    row.practitioner_name = profile.name
-    row.registration_number = profile.registration_number
-    row.specialties = [profile.speciality]
-    row.registry_status = "VERIFIED" if profile.is_verified else "UNVERIFIED"
-    row.synced_at = datetime.now(UTC)
-    row.source_payload = profile.model_dump(mode="json")
-    await db.flush()
-    return {**_base(row), "hpr_id": row.hpr_id, "practitioner_name": row.practitioner_name, "registry_status": row.registry_status}
+class ProfessionalCheck(BaseModel):
+    model_config = {"extra": "forbid"}
+    registration_number: Code
+    council: Code
+
+
+class BridgeAction(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    service_type: evidence.Service
+    active: bool | None = None
+    confirm: bool = False
+
+
+@router.post("/registry/hfr/sync", status_code=202, dependencies=registry_admin)
+async def sync_hfr_facility(facility_id: str = Query(..., min_length=2, max_length=100),
+                            actor: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    return await evidence.sync_facility(db, facility_id, actor["user_id"])
+
+
+@router.post("/registry/hpr/sync", status_code=202, dependencies=registry_staff)
+async def sync_hpr_practitioner(
+    data: ProfessionalCheck | None = None, registration_number: Code | None = None, council: Code | None = None,
+    actor: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    if data is not None:
+        if registration_number or council:
+            raise HTTPException(422, "Supply one professional identity")
+        registration_number, council = data.registration_number, data.council
+    if not registration_number or not council:
+        raise HTTPException(422, "Registration and council code required")
+    return await evidence.sync_doctor(db, registration_number, council, actor["user_id"])
+
+
+@router.post("/registry/bridge", dependencies=registry_admin)
+async def reconcile_registry_bridge(data: BridgeAction, actor: dict = Depends(get_current_user),
+                                    db: AsyncSession = Depends(get_db)):
+    if data.active is not None and not data.confirm:
+        raise HTTPException(422, "Explicit confirmation required to change a bridge")
+    return await evidence.reconcile_link(db, data.service_type, actor["user_id"], data.active)
+
+
+@router.post("/registry/applications", dependencies=registry_admin, status_code=201)
+async def save_application(form: onboarding.Form, actor: dict = Depends(get_current_user),
+                           db: AsyncSession = Depends(get_db)):
+    return await onboarding.draft(db, actor["user_id"], form)
+
+
+@router.get("/registry/applications/{key}", dependencies=registry_admin)
+async def review_application(key: UUID, actor: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    return await onboarding.review(db, actor["user_id"], key)
+
+
+@router.put("/registry/applications/{key}", dependencies=registry_admin)
+async def correct_application(key: UUID, data: onboarding.Correction, actor: dict = Depends(get_current_user),
+                              db: AsyncSession = Depends(get_db)):
+    return await onboarding.correct(db, actor["user_id"], key, data)
+
+
+@router.post("/registry/applications/{key}/submit", dependencies=registry_admin)
+async def submit_application(key: UUID, data: onboarding.Submission, actor: dict = Depends(get_current_user),
+                             db: AsyncSession = Depends(get_db)):
+    return await onboarding.advance(db, actor["user_id"], key, data)
+
+
+@router.post("/registry/applications/{key}/refresh", dependencies=registry_admin)
+async def refresh_application(key: UUID, actor: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    return await onboarding.advance(db, actor["user_id"], key, None)
 
 
 @router.get("/referrals", dependencies=[Depends(require_permissions(Permission.PATIENT_READ.value))])

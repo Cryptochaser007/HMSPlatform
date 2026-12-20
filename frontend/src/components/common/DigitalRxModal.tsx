@@ -109,8 +109,8 @@ export const DigitalRxModal = ({
                   <tr>
                     <th className="p-2">Drug &amp; Formulation</th>
                     <th className="p-2">Dosage</th>
-                    <th className="p-2">Frequency</th>
-                    <th className="p-2">Duration</th>
+                    <th className="p-2">Frequency / Timing</th>
+                    <th className="p-2">Duration / Qty</th>
                     <th className="p-2">Instructions</th>
                   </tr>
                 </thead>
@@ -122,7 +122,10 @@ export const DigitalRxModal = ({
                       </td>
                       <td className="p-2">{item.dosage}</td>
                       <td className="p-2">{[item.frequency, ...(item.meal_timing ?? [])].join(' · ')}</td>
-                      <td className="p-2">{item.duration_days} days</td>
+                      <td className="p-2 tabular-nums">
+                        {item.duration_days} {item.duration_days === 1 ? 'day' : 'days'}
+                        {item.quantity != null && <span className="block">Qty {item.quantity}</span>}
+                      </td>
                       <td className="p-2">{item.instructions}</td>
                     </tr>
                   ))}
