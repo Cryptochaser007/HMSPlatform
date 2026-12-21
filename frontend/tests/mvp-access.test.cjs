@@ -7,7 +7,7 @@ const { compileFunction } = require('node:vm');
 const ts = require('typescript');
 const React = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
-const { StaticRouter } = require('react-router-dom/server');
+const { StaticRouter } = require('react-router-dom');
 
 const Session = React.createContext(null);
 const fixtures = {
