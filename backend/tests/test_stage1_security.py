@@ -692,3 +692,43 @@ async def test_portal_role_matrix(role, portal):
                 assert (await actor.post("/api/v1/auth/logout")).status_code == 200
             else:
                 assert "access_token" not in attempt.cookies
+
+@DATABASE_TEST
+@pytest.mark.asyncio
+async def test_front_desk_directory_login():
+    path = "/api/v1/staff"
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="https://test") as admin,
+        AsyncClient(transport=transport, base_url="https://test") as other,
+        AsyncClient(transport=transport, base_url="https://test") as desk,
+    ):
+        await signup(admin, "desk-a")
+        await signup(other, "desk-b")
+        details = {"staff_code": "FD-01", "full_name": "Synthetic Reception"}
+        create = {**details, "category": "FRONT_DESK"}
+        login = {"email": f"{uuid4().hex}@example.org", "password": "TestStrongPassword1!"}
+        assert (await admin.post(path, json={**create, "email": login["email"]})).status_code == 422
+        assert (await admin.post(path, json={**create, **login, "password": "weak"})).status_code == 422
+        created = await admin.post(path, json={**create, **login})
+        assert created.status_code == 201, created.text
+        for portal in ("doctor", "hospital-admin"):
+            assert (await desk.post("/api/v1/auth/login", json={**login, "portal": portal})).status_code == 401
+        assert (await desk.post("/api/v1/auth/login", json={**login, "portal": "staff"})).status_code == 200
+        assert (await desk.get("/api/v1/auth/me")).json()["role"] == "FRONT_DESK"
+        assert (await desk.get(path)).status_code == 403
+        assert (await other.get(path)).json() == []
+        details["staff_code"] = "FD-02"
+        saved = await admin.post(path, json={**details, "category": "FRONT_DESK"})
+        assert saved.status_code == 201
+        member_id = saved.json()["id"]
+        target = f"{path}/{member_id}"
+        assert (await admin.put(target, json={**details, **login})).status_code == 409
+        login["email"] = f"{uuid4().hex}@example.org"
+        assert (await other.put(target, json={**details, **login})).status_code == 404
+        assert (await admin.put(target, json={**details, **login})).status_code == 200
+        assert (await admin.put(target, json={**details, **login})).status_code == 409
+        rows = (await admin.get(path)).json()
+        assert len(rows) == 2 and all(row["has_account"] for row in rows)
+        assert any(row["id"] == member_id and row["staff_code"] == "FD-02" for row in rows)
+        assert (await desk.post("/api/v1/auth/login", json={**login, "portal": "staff"})).status_code == 200

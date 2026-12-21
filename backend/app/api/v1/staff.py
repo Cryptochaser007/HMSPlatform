@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import AuditAction, get_audit_logger
+from app.core.credential_route import CredentialRoute
 from app.core.database import get_db
 from app.core.dependencies import RateLimiter
 from app.core.security import require_roles
@@ -25,7 +26,7 @@ from app.schemas.user import UserCreate
 from app.services.auth_service import auth_service
 from app.services.departments import canonical, doctor_department
 
-router = APIRouter(prefix="/staff", tags=["Staff directory"])
+router = APIRouter(prefix="/staff", tags=["Staff directory"], route_class=CredentialRoute)
 admin = require_roles("HOSPITAL_ADMIN")
 Category = Literal[
     "DOCTOR",
@@ -51,17 +52,26 @@ class StaffDetails(BaseModel):
     department: Department | None = None
 
 
-class StaffCreate(StaffDetails):
-    category: Category
+class StaffEdit(StaffDetails):
     email: EmailStr | None = None
     password: SecretStr | None = Field(default=None, repr=False)
+
+    @model_validator(mode="after")
+    def check_pair(self):
+        if (self.email is None) != (self.password is None):
+            raise ValueError("Enter both the sign-in email and initial password")
+        return self
+
+
+class StaffCreate(StaffEdit):
+    category: Category
 
     @model_validator(mode="after")
     def check_credentials(self):
         if self.category == "DOCTOR":
             if not self.email or not self.password:
                 raise ValueError("Doctor account credentials are required")
-        elif self.email is not None or self.password is not None:
+        elif self.category != "FRONT_DESK" and self.email is not None:
             raise ValueError("Directory-only entries do not accept credentials")
         return self
 
@@ -131,7 +141,8 @@ async def add_staff(
 ):
     member_id = str(uuid4())
     try:
-        if data.category == "DOCTOR" and data.email and data.password:
+        linked = data.email is not None
+        if data.email is not None and data.password is not None:
             account = await auth_service.register_user(
                 db,
                 UserCreate(
@@ -139,12 +150,12 @@ async def add_staff(
                     department=data.department,
                     email=str(data.email),
                     password=data.password.get_secret_value(),
-                    role="DOCTOR",
+                    role=data.category,
                 ),
             )
             member_id = str(account.id)
         return await save_profile(
-            db, data, user, member_id, data.category, data.category == "DOCTOR", AuditAction.CREATE
+            db, data, user, member_id, data.category, linked, AuditAction.CREATE
         )
     except IntegrityError as exc:
         if getattr(exc.orig, "sqlstate", None) != "23505":
@@ -155,11 +166,13 @@ async def add_staff(
 @router.put("/{member_id}")
 async def edit_staff(
     member_id: UUID,
-    data: StaffDetails,
+    data: StaffEdit,
     user: dict = Depends(admin),
     db: AsyncSession = Depends(get_db),
 ):
     params = {"hid": user["hospital_id"], "id": str(member_id)}
+    # Serialize directory edits with account activation, preserving the staff UUID.
+    await db.execute(text("SELECT id FROM public.staff_directory WHERE hospital_id=:hid AND id=:id FOR UPDATE"), params)
     member = (
         (await db.execute(text(f"SELECT * FROM ({DIRECTORY}) AS roster WHERE id=:id"), params))
         .mappings()
@@ -170,6 +183,19 @@ async def edit_staff(
     if member["category"] == "DOCTOR":
         data.department = await doctor_department(db, user["hospital_id"], data.department)
     try:
+        if data.email is not None and data.password is not None:
+            if member["has_account"] or member["category"] != "FRONT_DESK":
+                raise HTTPException(409, "Only a directory-only Front Desk entry can be activated here.")
+            await auth_service.register_user(
+                db, UserCreate(full_name=data.full_name, department=data.department, email=str(data.email),
+                               password=data.password.get_secret_value(), role="FRONT_DESK"),
+                directory_id=str(member_id),
+            )
+            await db.execute(text("""
+                UPDATE public.staff_directory SET user_id=id, full_name=NULL, department=NULL
+                WHERE hospital_id=:hid AND id=:id AND category='FRONT_DESK' AND user_id IS NULL
+            """), params)
+            return await save_profile(db, data, user, str(member_id), "FRONT_DESK", True, AuditAction.UPDATE)
         if member["has_account"]:
             await db.execute(
                 text("""UPDATE public.users SET full_name=:full_name, department=:department
@@ -188,4 +214,4 @@ async def edit_staff(
     except IntegrityError as exc:
         if getattr(exc.orig, "sqlstate", None) != "23505":
             raise
-        raise HTTPException(409, "Staff ID already in use in this category") from exc
+        raise HTTPException(409, "Staff ID or account already in use") from exc

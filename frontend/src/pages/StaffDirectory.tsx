@@ -43,8 +43,12 @@ function Roster() {
   }
   useEffect(() => { void load(); }, []);
 
+  const [enableLogin, setEnableLogin] = useState(true);
   const editing = editor && editor !== 'new' ? editor : null;
+  const frontDesk = category === 'FRONT_DESK' && !editing?.has_account;
+  const showCredentials = (!editing && category === 'DOCTOR') || (frontDesk && enableLogin);
   function open(member: Member | 'new') {
+    setEnableLogin(member === 'new');
     setCategory(member === 'new' ? (filter || 'DOCTOR') as Category : member.category);
     setEditor(member);
     setMessage('');
@@ -52,7 +56,7 @@ function Roster() {
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
-    if (!editing && category === 'DOCTOR' && !passwordPolicy(String(fields.get('password') || '')).valid) {
+    if (showCredentials && !passwordPolicy(String(fields.get('password') || '')).valid) {
       setMessage('Check the initial password requirements.');
       return;
     }
@@ -63,11 +67,12 @@ function Roster() {
     setBusy(true);
     setMessage('');
     try {
-      if (editing) await api.put('/staff/' + editing.id, details);
-      else await api.post('/staff', { ...details, category, ...(category === 'DOCTOR'
-        ? { email: fields.get('email'), password: fields.get('password') } : {}) });
+      const payload = { ...details, ...(showCredentials
+        ? { email: fields.get('email'), password: fields.get('password') } : {}) };
+      if (editing) await api.put('/staff/' + editing.id, payload);
+      else await api.post('/staff', { ...payload, category });
       setEditor(null);
-      setMessage('Staff details saved.');
+      setMessage(frontDesk && enableLogin ? 'Front Desk account created. Use Staff sign-in.' : 'Staff details saved.');
       await load();
     } catch (error: any) {
       const detail = error.response?.data?.detail;
@@ -86,18 +91,30 @@ function Roster() {
     <AppointmentSettings />
     {message && <p role="status">{message}</p>}
     {editor && <form key={editing?.id || 'new'} onSubmit={save} className="clinical-surface grid gap-3 p-4 sm:grid-cols-2">
-      <label>Category<select className={input} disabled={!!editing} value={category} onChange={e => setCategory(e.target.value as Category)}>{options}</select></label>
+      <label>Category<select className={input} disabled={!!editing} value={category} onChange={e => { setCategory(e.target.value as Category); setEnableLogin(true); setMessage(''); }}>{options}</select></label>
       <label>Hospital staff ID<input className={input} name="staff_code" required maxLength={64} defaultValue={editing?.staff_code ?? ''} /></label>
       <label>Full name<input className={input} name="full_name" required minLength={2} maxLength={255} defaultValue={editing?.full_name} /></label>
       {category === 'DOCTOR' ? <label>Department (required)<select key={editing?.id || 'doctor'} className={input} name="department" required
         defaultValue={departments.includes(editing?.department ?? '') ? editing?.department ?? '' : ''}>
         <option value="">Choose a department</option>{departments.map(name => <option key={name}>{name}</option>)}
       </select></label> : <label>Department (optional)<input className={input} name="department" maxLength={100} defaultValue={editing?.department ?? ''} /></label>}
-      {category === 'DOCTOR' && !editing && <>
-        <label>Doctor sign-in email<input className={input} type="email" name="email" required /></label>
+      {frontDesk && <div className="rounded-xl border border-sky-200 bg-sky-50 p-4 sm:col-span-2">
+        <label className="flex items-center gap-2 font-semibold text-sky-900">
+          <input type="checkbox" className="h-5 w-5 accent-sky-700" checked={enableLogin}
+            onChange={e=>{setEnableLogin(e.target.checked);setMessage('');}}/>
+          Enable Front Desk login
+        </label>
+        <p className="mt-1 text-sm text-slate-700">{enableLogin
+          ? 'This person will use Staff sign-in with Front Desk permissions.'
+          : 'Directory only. You can enable sign-in later by editing this entry.'}</p>
+      </div>}
+      {showCredentials && <fieldset key={category} className="min-w-0 space-y-3 sm:col-span-2">
+        <label className="block">{frontDesk ? 'Staff' : 'Doctor'} sign-in email
+          <input className={input} type="email" name="email" autoComplete="off" required />
+        </label>
         <InitialPassword />
-      </>}
-      <div className="flex gap-4"><button className="clinical-primary" disabled={busy}>Save</button>
+      </fieldset>}
+      <div className="flex gap-4"><button className="clinical-primary" disabled={busy}>{frontDesk && enableLogin ? 'Save & create account' : 'Save'}</button>
         <button type="button" disabled={busy} onClick={() => setEditor(null)}>Cancel</button></div>
     </form>}
     <label className="block max-w-xs">View category<select className={input} value={filter} onChange={e => setFilter(e.target.value)}>

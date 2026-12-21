@@ -151,7 +151,9 @@ class AuthService:
             raise HTTPException(401, "Session expired or replaced")
         return tokens
 
-    async def register_user(self, db: AsyncSession, data: UserCreate) -> User:
+    async def register_user(
+        self, db: AsyncSession, data: UserCreate, *, directory_id: str | None = None
+    ) -> User:
         validate_new_password(data.password)
         if is_demo_identity(data.email):
             raise HTTPException(422, "Use an individual work email address")
@@ -176,6 +178,8 @@ class AuthService:
             registration_number=data.registration_number,
             phone=data.phone,
         )
+        if directory_id is not None:
+            user.id = directory_id
         db.add(user)
         await db.flush()
         await db.refresh(user)
