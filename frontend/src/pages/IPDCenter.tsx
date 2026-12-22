@@ -80,7 +80,7 @@ export function IPDCenter() {
   const admin = ['HOSPITAL_ADMIN','SUPER_ADMIN'].includes(role);
   const doctor = role==='DOCTOR';
   const nurse = role==='NURSE';
-  const finance = admin || doctor || ['BILLING_CLERK','FRONT_DESK','PHARMACIST'].includes(role);
+  const finance = admin || role==='BILLING_CLERK';
   const billing = admin || role==='BILLING_CLERK';
   const supply = nurse || role==='LAB_TECHNICIAN' || role==='SUPER_ADMIN';
   const clinical = admin || doctor || nurse;

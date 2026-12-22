@@ -186,7 +186,7 @@ async def test_outpatient_sources_payments_refunds_and_pdf():
             second = await call(admin, "POST", BILLING + "/payments", {
                 "bill_id": bill["id"], "amount": "198.50", "payer": "INSURANCE_TPA", "payment_method": "NEFT",
             }, 201)
-            assert re.fullmatch(r"RCP-\d{6}-\d{4,}", receipt["receipt_number"])
+            assert re.fullmatch(r"RCP-\d{8}-\d{4,}", receipt["receipt_number"])
             assert int(second["receipt_number"].split("-")[-1]) == int(receipt["receipt_number"].split("-")[-1]) + 1
             assert (await call(admin, "GET", url))["payment_status"] == "PAID"
 

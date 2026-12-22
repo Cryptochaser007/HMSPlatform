@@ -1,12 +1,12 @@
 """The tenant-scoped invoice, receipt, and credit ledger."""
 
 import json
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import HTTPException
-from sqlalchemy import exists, func, or_, select, text
+from sqlalchemy import Select, exists, func, literal_column, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -15,7 +15,15 @@ from app.core.config import get_settings
 from app.core.encryption import decrypt_field, encrypt_field, hash_field
 from app.core.rbac import Role
 from app.core.wasa_security import mask_identifier, mask_pii_text
-from app.models.billing import Bill, BillItem, BillItemType, BillType, Payment, PaymentStatus
+from app.models.billing import (
+    Bill,
+    BillItem,
+    BillItemType,
+    BillType,
+    Payment,
+    PaymentMethod,
+    PaymentStatus,
+)
 from app.models.encounter import Encounter
 from app.models.ipd import Payer
 from app.models.patient import Patient
@@ -34,6 +42,7 @@ from app.schemas.billing import (
     TariffInput,
 )
 from app.services.departments import canonical
+from app.services.finance import bounds, document_label
 
 TENANT = text("public.hms_current_hospital_id()")
 ZERO = Decimal("0.00")
@@ -85,7 +94,7 @@ class BillingService:
     ) -> Bill:
         identifier = str(uuid4())
         bill = Bill(
-            id=identifier, bill_number=f"BILL-{identifier}", encounter_id=encounter.id,
+            id=identifier, bill_number=await self.next_document(db, "INV"), encounter_id=encounter.id,
             reference_id=encounter.id, patient_id=encounter.patient_id, bill_type=BillType.OPD,
             created_by=actor,
         )
@@ -139,7 +148,7 @@ class BillingService:
                 return await self.get_bill(db, prior.id)
         identifier = str(uuid4())
         bill = Bill(
-            id=identifier, bill_number=f"BILL-{identifier}", encounter_id=encounter_id,
+            id=identifier, bill_number=await self.next_document(db, "INV"), encounter_id=encounter_id,
             reference_id=str(data.reference_id) if data.reference_id else None,
             patient_id=patient_id, bill_type=data.bill_type, notes=data.notes,
             created_by=created_by,
@@ -180,8 +189,22 @@ class BillingService:
         self, db: AsyncSession, page: int = 1, page_size: int = 20,
         patient_id: str | None = None, payment_status: PaymentStatus | None = None,
         department: BillType | None = None, search: str | None = None,
+        date_from: date | None = None, date_to: date | None = None,
+        payment_method: PaymentMethod | None = None, receipts: bool = False,
     ) -> dict:
-        query = select(Bill).where(Bill.hospital_id == TENANT, Bill.is_deleted.is_(False))
+        query: Select = select(Bill).where(Bill.hospital_id == TENANT, Bill.is_deleted.is_(False))
+        start,stop=bounds(date_from,date_to)
+        if receipts:
+            query=select(Bill,Payment).join(Payment,Payment.bill_id==Bill.id).where(
+                Bill.hospital_id==TENANT, Payment.hospital_id==TENANT,
+                Bill.is_deleted.is_(False),Payment.is_deleted.is_(False))
+        stamp=Payment.payment_date if receipts else Bill.created_at
+        if start: query=query.where(stamp>=start)
+        if stop: query=query.where(stamp<stop)
+        payment_match=[Payment.bill_id==Bill.id,Payment.hospital_id==TENANT,Payment.is_deleted.is_(False)]
+        if payment_method:
+            payment_match.append(Payment.payment_method==payment_method)
+            query=query.where(Payment.payment_method==payment_method if receipts else exists().where(*payment_match))
         if patient_id:
             query = query.where(Bill.patient_id == patient_id)
         if payment_status:
@@ -197,13 +220,24 @@ class BillingService:
         if search:
             search = search.strip()
             uh_search = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            query = query.where(exists().where(
+            number_match=Payment.receipt_number.icontains(search,autoescape=True)
+            query = query.where(or_(Bill.bill_number.icontains(search,autoescape=True),
+                ("Legacy-"+func.left(func.md5(Bill.bill_number),12)).ilike("%"+uh_search+"%") & Bill.bill_number.op("~")("^(BILL|IPD)-[a-fA-F0-9-]{36}$"),
+                number_match if receipts else exists().where(*payment_match,number_match),
+                exists().correlate(Bill).where(
                 Patient.id == Bill.patient_id, Patient.hospital_id == Bill.hospital_id,
                 Patient.is_deleted.is_(False),
                 or_(Patient.registration_number.ilike(f"%{uh_search}%", escape="\\"),
                     Patient.name_search_hash == hash_field(search)),
-            ))
+            )))
         total = await db.scalar(select(func.count()).select_from(query.subquery()))
+        if receipts:
+            rows=(await db.execute(query.add_columns(Patient.registration_number).join_from(Bill,Patient,
+                (Patient.id==Bill.patient_id)&(Patient.hospital_id==Bill.hospital_id))
+                .order_by(Payment.payment_date.desc(),Payment.id.desc())
+                .offset((page-1)*page_size).limit(page_size))).all()
+            return {"items": [dict(**self.present_payment(p).model_dump(),bill_number=document_label(b.bill_number),
+                uhid=uhid,bill_type=b.bill_type.value) for b,p,uhid in rows],"total": total or 0,"page": page,"page_size": page_size}
         result = await db.scalars(
             query.options(
                 selectinload(Bill.items.and_(BillItem.hospital_id == TENANT, BillItem.is_deleted.is_(False))),
@@ -240,6 +274,7 @@ class BillingService:
             patient = patients.get(bill.patient_id)
             paid = sum((Decimal(p.amount) for p in bill.payments), ZERO) - refunded.get(bill.id, ZERO)
             result.append(BillResponse.model_validate(bill).model_copy(update={
+                "bill_number":document_label(bill.bill_number),
                 **visits.get(str(bill.id), {}),
                 "paid_amount": paid,
                 "balance_due": ZERO if bill.payment_status == PaymentStatus.CANCELLED
@@ -303,7 +338,7 @@ class BillingService:
         return PaymentResponse(
             id=UUID(payment.id), bill_id=payment.bill_id, amount=payment.amount,
             payment_method=payment.payment_method, payment_date=payment.payment_date,
-            receipt_number=payment.receipt_number,
+            receipt_number=document_label(payment.receipt_number),
             transaction_reference=mask_identifier(reference) if reference else None,
             notes=mask_pii_text(payment.notes) if payment.notes else None,
             payer=Payer(payment.ipd_payer) if payment.ipd_payer else None,
@@ -404,6 +439,8 @@ class BillingService:
 
     @staticmethod
     async def next_document(db: AsyncSession, prefix: str) -> str:
+        if prefix in ("INV","RCP"):
+            return str(await db.scalar(text("SELECT public.hms_billing_number(:prefix)"), {"prefix": prefix}))
         return str(await db.scalar(text("SELECT public.rcm_next_document(:prefix)"), {"prefix": prefix}))
 
     @staticmethod
@@ -641,11 +678,14 @@ class BillingService:
         })
         return dict(row)
 
-    async def get_billing_summary(self, db: AsyncSession, period: str = "today") -> dict:
+    async def get_billing_summary(self, db: AsyncSession, period: str = "today", date_from:date|None=None,date_to:date|None=None) -> dict:
         moment = datetime.now(timezone(timedelta(hours=5, minutes=30)))
         start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
         if period == "monthly":
             start = start.replace(day=1)
+        lower,upper=bounds(date_from,date_to)
+        start=lower or start
+        end=upper or moment+timedelta(days=1)
         row = (await db.execute(text("""
             WITH ledger AS (
               SELECT b.*, coalesce(p.amount,0)-coalesce(r.amount,0) AS paid,
@@ -679,6 +719,7 @@ class BillingService:
                 WHERE s.bill_id=b.id AND s.hospital_id=b.hospital_id AND s.payer='INSURANCE_TPA'
               ) t ON true
               WHERE b.hospital_id=public.hms_current_hospital_id() AND NOT b.is_deleted
+                AND (NOT :bounded OR (b.created_at>=:start AND b.created_at<:end))
             )
             SELECT count(*) AS total_bills,coalesce(sum(total_amount),0) AS total_amount,
               coalesce(sum(greatest(total_amount-paid,0)) FILTER (WHERE payment_status IN ('PENDING','PARTIAL')),0)
@@ -686,10 +727,10 @@ class BillingService:
               coalesce(sum(total_amount) FILTER (WHERE payment_status='CANCELLED'),0) AS total_cancelled,
               (
                 SELECT coalesce(sum(amount),0) FROM public.payments
-                WHERE hospital_id=public.hms_current_hospital_id() AND payment_date>=:start AND NOT is_deleted
+                WHERE hospital_id=public.hms_current_hospital_id() AND payment_date>=:start AND payment_date<:end AND NOT is_deleted
               ) - (
                 SELECT coalesce(sum(amount),0) FROM public.bill_refunds
-                WHERE hospital_id=public.hms_current_hospital_id() AND refunded_at>=:start
+                WHERE hospital_id=public.hms_current_hospital_id() AND refunded_at>=:start AND refunded_at<:end
               ) AS total_collected,
               count(*) FILTER (WHERE EXISTS (
                 SELECT FROM public.ipd_cases c JOIN public.admissions a ON (c.hospital_id,c.admission_id)=(a.hospital_id,a.id)
@@ -697,15 +738,21 @@ class BillingService:
               )) AS active_ipd_bills,
               coalesce(sum(tpa_due) FILTER (WHERE payment_status IN ('PENDING','PARTIAL')),0) AS insurance_pending
             FROM ledger
-        """), {"start": start})).mappings().one()
+        """), {"start":start,"end":end,"bounded":bool(lower or upper)})).mappings().one()
         return dict(row, period=period)
 
     async def invoice_context(self, db: AsyncSession, bill: Bill) -> dict:
         identity = (await db.execute(select(
-            Hospital.name, Patient.abha_id,
+            Hospital.name, Patient.abha_id,Patient.date_of_birth,Patient.gender,
+            literal_column("hospitals.invoice_address").label("invoice_address"),literal_column("hospitals.invoice_phone").label("invoice_phone"),literal_column("hospitals.invoice_email").label("invoice_email"),literal_column("hospitals.invoice_gstin").label("invoice_gstin"),
         ).join(Patient, Patient.hospital_id == Hospital.id).where(
             Hospital.id == TENANT, Patient.id == bill.patient_id
         ))).one()
+        visit=(await db.execute(select(Encounter.department,User.full_name).outerjoin(User,
+            (User.id==Encounter.doctor_id)&(User.hospital_id==Encounter.hospital_id))
+            .where(Encounter.hospital_id==TENANT,Encounter.id==bill.encounter_id))).first() if bill.encounter_id else None
+        dob=identity.date_of_birth
+        issued=bill.created_at.astimezone(timezone(timedelta(hours=5,minutes=30))).date()
         raw_tax = await db.execute(text("""
             SELECT i.tax_percent AS rate,sum(v.base-v.discount) AS taxable,sum(v.tax) AS tax
             FROM public.bill_items i CROSS JOIN LATERAL public.rcm_line_amounts(
@@ -715,7 +762,12 @@ class BillingService:
             GROUP BY i.tax_percent ORDER BY i.tax_percent
         """), {"bid": bill.id})
         return {
-            "hospital": identity.name,
+            "hospital":identity.name,
+            "address":identity.invoice_address,"phone":identity.invoice_phone,
+            "email":identity.invoice_email,"gstin":identity.invoice_gstin,
+            "age":issued.year-dob.year-((issued.month,issued.day)<(dob.month,dob.day)) if dob else None,
+            "gender":identity.gender.value if identity.gender else None,
+            "doctor":visit.full_name if visit else None,"department":visit.department if visit else None,
             "abha": mask_identifier(identity.abha_id)
             if identity.abha_id and get_settings().ABDM_ENABLED else None,
             "tax_breakdown": [dict(row) for row in raw_tax.mappings()],

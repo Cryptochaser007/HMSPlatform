@@ -245,10 +245,9 @@ async def admit(db: AsyncSession, user: dict, data: ipd.Admit) -> dict:
             db,
             """
             INSERT INTO public.bills(id,bill_number,encounter_id,patient_id,bill_type,created_by)
-            VALUES (:bill,:number,:eid,:pid,'IPD',:uid)
+            VALUES (:bill,public.hms_billing_number('INV'),:eid,:pid,'IPD',:uid)
             """,
             bill=bill_id,
-            number=f"IPD-{bill_id}",
             eid=encounter["id"],
             pid=encounter["patient_id"],
             uid=user["user_id"],
@@ -405,6 +404,8 @@ async def ledger(db: AsyncSession, hid: str, aid: Any) -> dict:
         hid=hid,
         bid=bid,
     )
+    from app.services.finance import document_label
+    header["bill_number"]=document_label(header["bill_number"])
     header["estimated_unposted_stay"] = await billing_service.estimate_open_stay(db, bid)
     header["payers"] = await payer_balances(db, header["id"], header["total_amount"])
     return header

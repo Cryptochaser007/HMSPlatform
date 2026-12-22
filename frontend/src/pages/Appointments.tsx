@@ -283,7 +283,7 @@ function Workspace({ role }: { role: string }) {
               </>}
               {['PENDING','BOOKED'].includes(item.status) && <button className="clinical-button" type="button"
                 onClick={() => setConfirmAction({ item, action: 'cancel' })}>Cancel</button>}
-              {item.bill_id && canBook && <button className="clinical-button" type="button" onClick={() => {
+              {item.bill_id && ['SUPER_ADMIN','HOSPITAL_ADMIN'].includes(role) && <button className="clinical-button" type="button" onClick={() => {
                 const popup = invoiceWindow();
                 void openInvoice(item.bill_id!, popup).catch(() => {
                   popup?.close(); setNoticeError(true); setNotice('Could not open the invoice.');
@@ -395,7 +395,7 @@ function BookingForm({ doctors, source, requested, role, onBooked }: {
   const item = doctors.find(value => value.id === doctor);
   const state = useSlots(doctor, day);
   const canDiscount = ['HOSPITAL_ADMIN','SUPER_ADMIN'].includes(role);
-  const canPay = ['HOSPITAL_ADMIN','SUPER_ADMIN','FRONT_DESK'].includes(role);
+  const canPay = canDiscount;
   const departments = [...new Map(doctors.map(value => [value.department_id, value.department]))];
   const existingId = source?.patient_id || patient?.id;
   useEffect(() => {
@@ -604,9 +604,9 @@ function BookingForm({ doctors, source, requested, role, onBooked }: {
     </div>
     <footer className="sticky bottom-2 z-20 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-slate-200 bg-white p-3 shadow-lg">
       {error && <p role="alert" className="mr-auto text-sm font-medium text-rose-700">{error}</p>}
-      <button type="submit" className="clinical-button" value="print" disabled={saving || !focus.selected}>
+      {canPay && <button type="submit" className="clinical-button" value="print" disabled={saving || !focus.selected}>
         <Printer className="h-4 w-4" aria-hidden /> Book &amp; print invoice
-      </button>
+      </button>}
       <button type="submit" className="clinical-primary" disabled={saving || !focus.selected}>
         <Check className="h-4 w-4" aria-hidden /> {saving ? 'Booking…' : 'Book appointment'}
       </button>

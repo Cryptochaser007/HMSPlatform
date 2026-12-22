@@ -68,6 +68,9 @@ export const ipdApi = {
 
 
 export const billingApi = {
+  async exportCsv(params:object){
+    return (await api.get<Blob>('/billing/export/csv',{params,responseType:'blob'})).data;
+  },
   async read<T>(path: string, params?: object, signal?: AbortSignal): Promise<T> {
     return (await api.get<T>('/billing' + path, { params, signal })).data;
   },

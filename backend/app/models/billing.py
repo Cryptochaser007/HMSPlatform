@@ -4,7 +4,16 @@ import enum
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -51,8 +60,9 @@ class PaymentMethod(str, enum.Enum):
 
 class Bill(TenantOwned, Base):
     __tablename__ = "bills"
+    __table_args__ = (UniqueConstraint("hospital_id","bill_number"),)
 
-    bill_number: Mapped[Any] = mapped_column(String(50), unique=True, nullable=False, index=True)
+    bill_number: Mapped[Any] = mapped_column(String(50), nullable=False, index=True)
     encounter_id: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("encounters.id"), nullable=True)
     reference_id: Mapped[str | None] = mapped_column(UUID(as_uuid=False), nullable=True)
     rcm_adjustment: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal(0))
@@ -109,6 +119,7 @@ class BillItem(TenantOwned, Base):
 
 class Payment(TenantOwned, Base):
     __tablename__ = "payments"
+    __table_args__ = (UniqueConstraint("hospital_id","receipt_number"),)
 
     bill_id: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("bills.id"), nullable=False, index=True)
     amount: Mapped[Any] = mapped_column(Numeric(12, 2), nullable=False)
@@ -116,7 +127,7 @@ class Payment(TenantOwned, Base):
     transaction_reference: Mapped[Any] = mapped_column(Text, nullable=True)
     payment_date: Mapped[Any] = mapped_column(DateTime(timezone=True), nullable=False)
     received_by: Mapped[Any] = mapped_column(UUID(as_uuid=False), ForeignKey("users.id"), nullable=False)
-    receipt_number: Mapped[Any] = mapped_column(String(50), unique=True, nullable=False, index=True)
+    receipt_number: Mapped[Any] = mapped_column(String(50), nullable=False, index=True)
     ipd_payer: Mapped[str | None] = mapped_column(String)
     idempotency_digest: Mapped[str | None] = mapped_column(String(64))
     notes: Mapped[Any] = mapped_column(Text, nullable=True)

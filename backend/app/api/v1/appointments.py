@@ -51,6 +51,13 @@ def caller(user: Annotated[dict, Depends(get_current_user)]) -> AppointmentActor
 Actor = Annotated[AppointmentActor, Depends(caller)]
 
 
+def visit_view(user: AppointmentActor, item: dict) -> dict:
+    if user["role"] in {Role.SUPER_ADMIN, Role.HOSPITAL_ADMIN, Role.BILLING_CLERK}:
+        return item
+    return {k: v for k, v in item.items() if k not in {"bill_id", "total_amount", "cash_change"}}
+
+
+
 @router.get("/eligible-doctors", dependencies=[Read])
 async def eligible_doctors(user: Actor, db: Db) -> list[dict]:
     return await appointment_service.eligible(db, user["hospital_id"])
@@ -98,7 +105,7 @@ async def list_appointments(
     items = await appointment_service.list(
         db, user["hospital_id"], day, department_id, doctor_id, status, None, page, visits_only,
     )
-    return {"items": items[:50], "has_more": len(items) > 50}
+    return {"items": [visit_view(user, item) for item in items[:50]], "has_more": len(items) > 50}
 
 
 @router.post("/search", dependencies=[Read])
@@ -110,13 +117,13 @@ async def search_appointments(
     items = await appointment_service.list(
         db, user["hospital_id"], day, department_id, doctor_id, status, data.query, page, visits_only,
     )
-    return {"items": items[:50], "has_more": len(items) > 50}
+    return {"items": [visit_view(user, item) for item in items[:50]], "has_more": len(items) > 50}
 
 
 @router.post("/", status_code=201, dependencies=[Book])
 async def book(data: AppointmentBooking, user: Actor, db: Db) -> dict:
     try:
-        return await appointment_service.book(db, user, data)
+        return visit_view(user, await appointment_service.book(db, user, data))
     except IntegrityError as exc:
         if getattr(exc.orig, "sqlstate", None) in {"23505", "23503"}:
             raise HTTPException(409, "The booking conflicts with another change. Refresh and try again") from None
@@ -125,22 +132,22 @@ async def book(data: AppointmentBooking, user: Actor, db: Db) -> dict:
 
 @router.post("/{appointment_id}/check-in", dependencies=[Update])
 async def check_in(appointment_id: UUID, user: Actor, db: Db) -> dict:
-    return await appointment_service.act(db, user, appointment_id, "check-in")
+    return visit_view(user, await appointment_service.act(db, user, appointment_id, "check-in"))
 
 
 @router.post("/{appointment_id}/reschedule", dependencies=[Update, Book])
 async def reschedule(appointment_id: UUID, data: SlotSelection, user: Actor, db: Db) -> dict:
-    return await appointment_service.act(db, user, appointment_id, "reschedule", data.slot_start)
+    return visit_view(user, await appointment_service.act(db, user, appointment_id, "reschedule", data.slot_start))
 
 
 @router.post("/{appointment_id}/cancel", dependencies=[Update])
 async def cancel(appointment_id: UUID, user: Actor, db: Db) -> dict:
-    return await appointment_service.act(db, user, appointment_id, "cancel")
+    return visit_view(user, await appointment_service.act(db, user, appointment_id, "cancel"))
 
 
 @router.post("/{appointment_id}/no-show", dependencies=[Update])
 async def no_show(appointment_id: UUID, user: Actor, db: Db) -> dict:
-    return await appointment_service.act(db, user, appointment_id, "no-show")
+    return visit_view(user, await appointment_service.act(db, user, appointment_id, "no-show"))
 
 
 @router.get("/referrers", dependencies=[Book])

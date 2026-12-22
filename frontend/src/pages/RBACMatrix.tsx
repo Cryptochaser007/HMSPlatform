@@ -54,7 +54,7 @@ const ROLES_INFO: RoleDetail[] = [
     summary: 'Primary care provider with full clinical autonomy: diagnoses, SOAP notes, prescriptions, and lab orders.',
     piiAccess: 'Full access to clinical demographic data for patients under consultation.',
     emrAccess: 'Complete clinical authority (Read/Write SOAP, Diagnoses, Vitals, Discharge summaries).',
-    financialAccess: 'Read-only view of consultation charge items; no payment processing.',
+    financialAccess: 'No access to invoices, receipts or finance reports.',
   },
   {
     role: 'NURSE',
@@ -74,7 +74,7 @@ const ROLES_INFO: RoleDetail[] = [
     summary: 'Validates doctor prescriptions, dispenses medicines, logs batch lot numbers, and monitors drug inventory.',
     piiAccess: 'Limited to patient name, UHID, age, and prescribed medication regimen.',
     emrAccess: 'Read-only access to active prescriptions (sensitive psychiatric/HIV notes redacted).',
-    financialAccess: 'Create medication invoices and receive counter payments.',
+    financialAccess: 'No access to invoices, receipts or finance reports.',
   },
   {
     role: 'LAB_TECHNICIAN',
@@ -104,7 +104,7 @@ const ROLES_INFO: RoleDetail[] = [
     summary: 'Calculates procedure and bed charges, handles insurance pre-authorization, and issues receipts.',
     piiAccess: 'Patient billing demographic info, insurance policy numbers, and emergency contact.',
     emrAccess: 'Restricted from clinical SOAP notes (can only view billable procedure codes).',
-    financialAccess: 'Full read/write on invoices, payments, insurance claims, and tariff sheets.',
+    financialAccess: 'Invoices, payments, receipts and shift reconciliation. No finance dashboard.',
   },
   {
     role: 'FRONT_DESK',
@@ -114,7 +114,7 @@ const ROLES_INFO: RoleDetail[] = [
     summary: 'Patient registration, UHID issuance, ABHA Aadhaar creation, token generation, and bed booking.',
     piiAccess: 'Full read/write for basic demographic data, phone numbers, and emergency contacts.',
     emrAccess: 'Strictly Restricted (Zero access to diagnoses, clinical notes, or doctor investigations).',
-    financialAccess: 'Collect initial consultation OPD token fees and bed advance deposits.',
+    financialAccess: 'No access to invoices, receipts or finance reports.',
   },
 ];
 
@@ -306,11 +306,11 @@ const PERMISSION_MATRIX: MatrixRow[] = [
       HOSPITAL_ADMIN: 'FULL',
       DOCTOR: 'RESTRICTED',
       NURSE: 'RESTRICTED',
-      PHARMACIST: 'FULL',
+      PHARMACIST: 'RESTRICTED',
       LAB_TECHNICIAN: 'RESTRICTED',
       RADIOLOGIST: 'RESTRICTED',
       BILLING_CLERK: 'FULL',
-      FRONT_DESK: 'FULL',
+      FRONT_DESK: 'RESTRICTED',
     },
   },
 

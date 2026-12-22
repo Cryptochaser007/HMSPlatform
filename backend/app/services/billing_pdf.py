@@ -12,6 +12,63 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from app.schemas.billing import PaymentResponse
+from app.services.finance import document_label
+
+
+def in_words(value):
+    small = [
+        "Zero",
+        "One",
+        "Two",
+        "Three",
+        "Four",
+        "Five",
+        "Six",
+        "Seven",
+        "Eight",
+        "Nine",
+        "Ten",
+        "Eleven",
+        "Twelve",
+        "Thirteen",
+        "Fourteen",
+        "Fifteen",
+        "Sixteen",
+        "Seventeen",
+        "Eighteen",
+        "Nineteen",
+    ]
+    tens = [
+        "Zero",
+        "Ten",
+        "Twenty",
+        "Thirty",
+        "Forty",
+        "Fifty",
+        "Sixty",
+        "Seventy",
+        "Eighty",
+        "Ninety",
+    ]
+
+    def say(n: int) -> str:
+        if n < 20:
+            return small[n]
+        if n < 100:
+            return tens[n // 10] + (" " + say(n % 10) if n % 10 else "")
+        for divisor, label in [
+            (10000000, "Crore"),
+            (100000, "Lakh"),
+            (1000, "Thousand"),
+            (100, "Hundred"),
+        ]:
+            if n >= divisor:
+                q, r = divmod(n, divisor)
+                return say(q) + " " + label + (" " + say(r) if r else "")
+        raise ValueError()
+
+    rupees, paise = divmod(int(Decimal(value) * 100), 100)
+    return "Rupees " + say(rupees) + (" and " + say(paise) + " Paise" if paise else "") + " Only"
 
 
 def currency(number: Decimal) -> str:
@@ -19,7 +76,10 @@ def currency(number: Decimal) -> str:
 
 
 def render_invoice(
-    ledger: dict, context: dict, receipt: PaymentResponse | None = None, credit: dict | None = None,
+    ledger: dict,
+    context: dict,
+    receipt: PaymentResponse | None = None,
+    credit: dict | None = None,
 ) -> bytes:
     bill = ledger["bill"]
     buffer = BytesIO()
@@ -28,20 +88,45 @@ def render_invoice(
     if credit:
         title = "Invoice credit note" if credit["credit_amount"] else "Refund receipt"
     document = SimpleDocTemplate(
-        buffer, pagesize=A4, title=title, leftMargin=42, rightMargin=42,
-        topMargin=40, bottomMargin=40,
+        buffer,
+        pagesize=A4,
+        title=title,
+        leftMargin=42,
+        rightMargin=42,
+        topMargin=40,
+        bottomMargin=40,
     )
 
     def para(value, style="Normal"):
         return Paragraph(escape(str(value)), styles[style])
 
     def table(rows, widths=None):
-        return Table(rows, colWidths=widths, repeatRows=1, hAlign="LEFT", style=TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e2e8f0")),
-            ("LINEBELOW", (0, 0), (-1, 0), 0.5, colors.HexColor("#64748b")),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-        ]))
+        return Table(
+            rows,
+            colWidths=widths,
+            repeatRows=1,
+            hAlign="LEFT",
+            style=TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0c4a6e")),
+                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                    (
+                        "ROWBACKGROUNDS",
+                        (0, 1),
+                        (-1, -1),
+                        [colors.white, colors.HexColor("#f1f5f9")],
+                    ),
+                    ("ALIGN", (-1, 0), (-1, -1), "RIGHT"),
+                    ("ALIGN", (3 if len(rows[0]) == 8 else len(rows[0]) - 1, 0), (-1, -1), "RIGHT"),
+                    ("FONTSIZE", (0, 0), (-1, -1), 8),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                    ("LINEBELOW", (0, 0), (-1, 0), 0.5, colors.HexColor("#64748b")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ]
+            ),
+        )
 
     ist = timezone(timedelta(hours=5, minutes=30))
     cancelled = bill.payment_status == "CANCELLED" and not (receipt or credit)
@@ -50,40 +135,81 @@ def render_invoice(
         canvas.saveState()
         canvas.setFillColor(colors.HexColor("#334155"))
         canvas.setFont("Helvetica", 9)
-        canvas.drawRightString(A4[0]-42, 22, f"Page {doc.page}")
+        canvas.drawRightString(A4[0] - 42, 22, f"Page {doc.page}")
         if cancelled:
             canvas.setFillColor(colors.HexColor("#e2e2e2"))
             canvas.setFont("Helvetica-Bold", 62)
-            canvas.translate(A4[0]/2, A4[1]/2)
+            canvas.translate(A4[0] / 2, A4[1] / 2)
             canvas.rotate(35)
             canvas.drawCentredString(0, 0, "CANCELLED")
         canvas.restoreState()
 
+    styles["Normal"].fontSize = 9
+    styles["Heading2"].textColor = colors.HexColor("#075985")
+    label = "RECEIPT" if receipt else "TAX INVOICE" if not credit else title.upper()
+    contact = " | ".join(str(context[k]) for k in ("address", "phone", "email") if context.get(k))
+    if context.get("gstin"):
+        contact += " GSTIN " + context["gstin"]
+    demo = " | ".join(
+        str(v)
+        for v in (
+            str(context["age"]) + " yrs" if context.get("age") is not None else "",
+            context.get("gender"),
+            bill.visit_department or context.get("department") or getattr(bill, "bill_type", ""),
+            bill.visit_doctor or context.get("doctor"),
+        )
+        if v
+    )
     content = [
-        para(context["hospital"], "Title"), para(title, "Heading1"),
-        para(f"{bill.bill_number} | Issued {bill.created_at.astimezone(ist):%d %b %Y} | {bill.payment_status}"),
+        Table(
+            [
+                [para(context["hospital"], "Heading2"), label],
+                [para(contact), "Status: " + str(bill.payment_status)],
+            ],
+            colWidths=[330, 180],
+            style=TableStyle(
+                [
+                    ("ALIGN", (1, 0), (1, -1), "RIGHT"),
+                    ("BACKGROUND", (1, 0), (1, 0), colors.HexColor("#075985")),
+                    ("TEXTCOLOR", (1, 0), (1, 0), colors.white),
+                    ("FONTNAME", (1, 0), (1, -1), "Helvetica-Bold"),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ]
+            ),
+        ),
+        Spacer(1, 10),
+        para(
+            f"Invoice No. {document_label(bill.bill_number)} | Issued {bill.created_at.astimezone(ist):%d %b %Y %I:%M %p} IST"
+        ),
         para(f"Patient: {bill.patient_name or 'Unavailable'} | UHID: {bill.uhid or 'Unavailable'}"),
+        para(demo),
     ]
     if bill.visit_at:
         content.append(para(f"Visit: {bill.visit_at.astimezone(ist):%d %b %Y %I:%M %p} IST"))
-        content.append(para(f"{bill.visit_doctor or ''} | {bill.visit_department or ''}"))
+
     if context["abha"]:
         content.append(para(f"ABHA: {context['abha']}"))
     if credit:
         original = next((p for p in ledger["payments"] if p.id == credit["payment_id"]), None)
-        content.extend([
-            para(credit["credit_note_number"], "Heading2"),
-            para(f"Refund method: {credit['refund_method']}"),
-            para(f"Returned: {currency(credit['amount'])}"),
-            para(f"Applied credit: {currency(credit['credit_amount'])}"),
-        ])
+        content.extend(
+            [
+                para(credit["credit_note_number"], "Heading2"),
+                para(f"Refund method: {credit['refund_method']}"),
+                para(f"Returned: {currency(credit['amount'])}"),
+                para(f"Applied credit: {currency(credit['credit_amount'])}"),
+            ]
+        )
         if original:
             content.append(para(f"Original receipt: {original.receipt_number}"))
     elif receipt:
-        content.extend([
-            para(f"Receipt {receipt.receipt_number}", "Heading2"),
-            para(f"{receipt.payment_date:%d %b %Y} | {receipt.payment_method.value} | {currency(receipt.amount)}"),
-        ])
+        content.extend(
+            [
+                para(f"Receipt {receipt.receipt_number}", "Heading2"),
+                para(
+                    f"{receipt.payment_date.astimezone(ist):%d %b %Y %I:%M %p IST} | {receipt.payment_method.value} | {currency(receipt.amount)}"
+                ),
+            ]
+        )
     else:
         if bill.has_unpriced_items:
             content.append(para("Draft: one or more captured charges require pricing."))
@@ -92,44 +218,122 @@ def render_invoice(
             grouped[item.rcm_department or bill.bill_type].append(item)
         for department, items in grouped.items():
             content.append(para(department, "Heading2"))
-            lines = [["Description", "HSN/SAC", "Qty", "Unit price", "GST", "Amount"]]
-            for item in items:
-                amount = "Included" if item.is_package_included else (
-                    "Unpriced" if item.ipd_unpriced else currency(item.total)
+            lines = [
+                ["#", "Service / HSN", "Dept", "Qty", "Rate (INR)", "Disc", "GST", "Amount (INR)"]
+            ]
+            for idx, item in enumerate(items, 1):
+                amount = (
+                    "Included"
+                    if item.is_package_included
+                    else ("Unpriced" if item.ipd_unpriced else currency(item.total))
                 )
-                lines.append([
-                    para(item.description), item.hsn_sac_code or "—", str(item.quantity),
-                    currency(item.unit_price), f"{item.tax_percent:g}%", amount,
-                ])
-            content.append(table(lines, [191, 55, 32, 86, 54, 92]))
+                lines.append(
+                    [
+                        str(idx),
+                        para(
+                            item.description
+                            + (" [Package Included]" if item.is_package_included else "")
+                            + (" / " + item.hsn_sac_code if item.hsn_sac_code else "")
+                        ),
+                        para(department),
+                        str(item.quantity),
+                        f"{item.unit_price:,.2f}",
+                        f"{getattr(item, 'discount_percent', 0):.2f}%",
+                        f"{item.tax_percent:g}%",
+                        amount,
+                    ]
+                )
+            content.append(table(lines, [20, 155, 75, 30, 65, 42, 38, 85]))
         if context["tax_breakdown"]:
             content.append(para("GST on original charges", "Heading2"))
-            content.append(table([["Rate", "Taxable or exempt value", "GST amount"]] + [
-                [f"{row['rate']:g}%", currency(row["taxable"]), currency(row["tax"])]
-                for row in context["tax_breakdown"]
-            ]))
+            content.append(
+                table(
+                    [["Rate", "Taxable or exempt value", "GST amount"]]
+                    + [
+                        [f"{row['rate']:g}%", currency(row["taxable"]), currency(row["tax"])]
+                        for row in context["tax_breakdown"]
+                    ]
+                )
+            )
         content.append(Spacer(1, 12))
-        content.extend(para(f"{label}: {currency(value)}") for label, value in (
-            ("Subtotal", bill.subtotal), ("Discount", bill.discount_amount),
-            ("Original GST", bill.tax_amount), ("Invoice balance before payments", bill.total_amount),
-            ("Net received", bill.paid_amount), ("Balance due", bill.balance_due),
-        ))
+        cgst = Decimal(bill.tax_amount) // Decimal("0.02") / 100
+        waived = sum(i.quantity * i.unit_price for i in bill.items if i.is_package_included)
+        summary = [
+            ("Subtotal", bill.subtotal),
+            ("Discount", bill.discount_amount),
+            ("Original GST", bill.tax_amount),
+            ("CGST (intra-state)", cgst),
+            (
+                "SGST (intra-state)",
+                Decimal(bill.tax_amount) - cgst,
+            ),
+            ("Package waiver (already excluded)", waived),
+            ("Credit adjustments", sum(r["credit_amount"] for r in ledger["refunds"])),
+            ("Grand total", bill.total_amount),
+            ("Amount paid (net)", bill.paid_amount),
+            ("Balance due", bill.balance_due),
+        ]
+        content.append(
+            Table(
+                [[label, currency(amount)] for label, amount in summary],
+                colWidths=[210, 110],
+                hAlign="RIGHT",
+                style=TableStyle(
+                    [
+                        ("ALIGN", (1, 0), (1, -1), "RIGHT"),
+                        ("FONTSIZE", (0, 0), (-1, -1), 9),
+                        ("FONTNAME", (0, -3), (-1, -1), "Helvetica-Bold"),
+                        ("BACKGROUND", (0, -3), (-1, -1), colors.HexColor("#e0f2fe")),
+                    ]
+                ),
+            )
+        )
     if ledger["payments"] and not receipt and not credit:
         content.append(para("Payment history", "Heading2"))
-        content.append(table([["Receipt", "Date", "Mode", "Payer", "Amount"]] + [
-            [p.receipt_number, p.payment_date.strftime("%d %b %Y"), p.payment_method.value,
-             p.payer.value if p.payer else "SELF_PAY", currency(p.amount)]
-            for p in ledger["payments"]
-        ]))
+        content.append(
+            table(
+                [["Receipt", "Date", "Mode", "Reference", "Amount"]]
+                + [
+                    [
+                        p.receipt_number,
+                        p.payment_date.astimezone(ist).strftime("%d %b %Y"),
+                        p.payment_method.value,
+                        p.transaction_reference or "-",
+                        currency(p.amount),
+                    ]
+                    for p in ledger["payments"]
+                ]
+            )
+        )
     refunds = [r for r in ledger["refunds"] if not receipt or r["payment_id"] == receipt.id]
     if refunds and not credit:
         content.append(para("Refunds and invoice credits", "Heading2"))
-        content.append(table([["Reference", "Mode", "Returned", "Invoice credit"]] + [
-            [r["credit_note_number"], r["refund_method"], currency(r["amount"]), currency(r["credit_amount"])]
-            for r in refunds
-        ]))
+        content.append(
+            table(
+                [["Reference", "Mode", "Returned", "Invoice credit"]]
+                + [
+                    [
+                        r["credit_note_number"],
+                        r["refund_method"],
+                        currency(r["amount"]),
+                        currency(r["credit_amount"]),
+                    ]
+                    for r in refunds
+                ]
+            )
+        )
 
     if cancelled:
         content.append(para("Cancelled - No payment due", "Heading2"))
+    value = receipt.amount if receipt else credit["amount"] if credit else bill.total_amount
+    content.extend(
+        [
+            Spacer(1, 14),
+            para(in_words(value), "Heading2"),
+            para("Computer-generated document. Please quote the invoice number for enquiries."),
+            Spacer(1, 20),
+            para("________________________   Authorised signatory"),
+        ]
+    )
     document.build(content, onFirstPage=page, onLaterPages=page)
     return buffer.getvalue()

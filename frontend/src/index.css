@@ -230,3 +230,13 @@
 .focus-trigger { min-height: 2.75rem; text-align: left; }
 .focus-trigger:not(:disabled) { cursor: pointer; }
 .focus-trigger:hover:not(:disabled) { background: #eff6fa; }
+
+.billing-ui h2{font-weight:650;color:#0f3656}
+.billing-ui td,.billing-ui th{padding:.75rem;border-bottom:1px solid #e2e8f0}
+.billing-ui button:focus-visible{outline:3px solid #0284c7;outline-offset:3px}
+@media(prefers-reduced-motion:no-preference){
+.billing-ui button,.billing-ui .recharts-sector,.billing-ui .recharts-rectangle{transition:transform 180ms ease,opacity 180ms ease;transform-origin:center;transform-box:fill-box}
+.billing-ui button:active,.billing-ui .recharts-sector:active,.billing-ui .recharts-rectangle:active{transform:scale(.98)}
+.billing-ui .invoice-panel{animation:billing-enter 190ms cubic-bezier(.2,.7,.3,1)}
+}
+@keyframes billing-enter{from{opacity:.45;transform:translateX(16px)}to{opacity:1;transform:none}}

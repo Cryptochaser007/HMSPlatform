@@ -77,6 +77,13 @@ function WorkspaceHome() {
   return <WardSetupOnboarding><Dashboard /></WardSetupOnboarding>;
 }
 
+const FinanceDashboard = React.lazy(()=>import('./pages/FinanceDashboard'));
+function FinancialRoute({analytics=false}:{analytics?:boolean}) {
+ const {user}=useAuth();
+ if(!user || !(['HOSPITAL_ADMIN','SUPER_ADMIN'].includes(user.role)||(!analytics&&user.role==='BILLING_CLERK'))) return <Navigate to="/" replace/>;
+ return <React.Suspense fallback={<Skeleton label="Loading financial workspace"/>}>{analytics?<FinanceDashboard key={user.id}/>:<Billing key={user.id}/>}</React.Suspense>
+}
+
 function AccessMatrixRoute() {
   const { user } = useAuth();
   if (user?.role !== 'SUPER_ADMIN') return <Navigate to="/" replace />;
@@ -122,7 +129,8 @@ export const App: React.FC = () => {
             <Route path="rbac" element={<AccessMatrixRoute />} />
             <Route path="patient-portal" element={<ModulePortal title="Patient Portal" description="Patient appointments, records, consent and care updates." />} />
             <Route path="admin" element={<ModulePortal title="Administration" description="Hospital configuration, staff access and registry management." />} />
-            <Route path="billing" element={<React.Suspense fallback={<Skeleton label="Loading billing" />}><Billing /></React.Suspense>} />
+            <Route path="billing" element={<FinancialRoute/>} />
+            <Route path="finance-dashboard" element={<FinancialRoute analytics/>} />
             <Route path="pharmacy" element={<React.Suspense fallback={<Skeleton label="Loading pharmacy" />}><Pharmacy /></React.Suspense>} />
             <Route path="laboratory" element={<ModulePortal title="Laboratory" description="Laboratory orders, results and verification." endpoint="/lab/tests" />} />
             <Route path="radiology" element={<ModulePortal title="Radiology" description="Imaging orders, reports and review." endpoint="/radiology/orders" />} />

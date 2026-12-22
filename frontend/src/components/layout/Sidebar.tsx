@@ -86,8 +86,10 @@ export const Sidebar: React.FC<{ onNavigate?: () => void }> = ({ onNavigate }) =
       allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'DOCTOR', 'NURSE', 'FRONT_DESK'],
     },
     {
+      name: 'Clinic finance', path: '/finance-dashboard', icon: CreditCard, allowedRoles: ['SUPER_ADMIN','HOSPITAL_ADMIN'],
+    }, {
       name: 'Billing', path: '/billing', icon: CreditCard,
-      allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'BILLING_CLERK', 'FRONT_DESK', 'PHARMACIST'],
+      allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'BILLING_CLERK'],
     },
     {
       name: 'Pharmacy', path: '/pharmacy', icon: Pill,

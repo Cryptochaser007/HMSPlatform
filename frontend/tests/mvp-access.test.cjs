@@ -43,6 +43,8 @@ fixtures['../components/ui/ClinicalUI'] = load('components/ui/ClinicalUI');
 const { Header } = load('components/layout/Header');
 const { Sidebar } = load('components/layout/Sidebar');
 const { Dashboard } = load('pages/Dashboard');
+fixtures['../components/BillingRange'] = load('components/BillingRange');
+fixtures['./BillingReports'] = load('pages/BillingReports');
 const { Billing } = load('pages/Billing');
 
 function historyPanel(grants = [], timeline = []) {
@@ -86,8 +88,8 @@ test('HIU renders grant-specific controls, provider and inert narrative text', (
   assert.match(html, /&lt;b&gt;Example&lt;\/b&gt;/);
 });
 
-const billingRoles = ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'BILLING_CLERK', 'FRONT_DESK', 'PHARMACIST'];
-for (const role of [...billingRoles, 'DOCTOR', 'NURSE', 'LAB_TECHNICIAN', 'RADIOLOGIST']) {
+const billingRoles = ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'BILLING_CLERK'];
+for (const role of [...billingRoles, 'FRONT_DESK', 'PHARMACIST', 'DOCTOR', 'NURSE', 'LAB_TECHNICIAN', 'RADIOLOGIST']) {
   test('MVP navigation and billing access for ' + role, () => {
     const h = React.createElement;
     const render = (Component, props) => renderToStaticMarkup(
@@ -104,6 +106,7 @@ for (const role of [...billingRoles, 'DOCTOR', 'NURSE', 'LAB_TECHNICIAN', 'RADIO
     assert.equal(commands.includes('RBAC Permission Matrix'), role === 'SUPER_ADMIN');
     assert.match(sidebar, /ABHA unavailable/);
     assert.doesNotMatch(commands, /Create ABHA ID/);
+    assert.equal(sidebar.includes('href="/finance-dashboard"'), ['HOSPITAL_ADMIN','SUPER_ADMIN'].includes(role));
     assert.equal(sidebar.includes('href="/billing"'), billingRoles.includes(role));
     assert.equal(render(Billing).includes('Billing access is restricted'), !billingRoles.includes(role));
   });

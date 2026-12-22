@@ -12,7 +12,7 @@ import { useAuth } from '../context/AuthContext';
 
 const registrationRoles = ['SUPER_ADMIN','HOSPITAL_ADMIN','FRONT_DESK','DOCTOR'];
 const editRoles = [...registrationRoles, 'NURSE'];
-const billingRoles = ['SUPER_ADMIN','HOSPITAL_ADMIN','FRONT_DESK','BILLING_CLERK','PHARMACIST'];
+const billingRoles = ['SUPER_ADMIN','HOSPITAL_ADMIN','BILLING_CLERK'];
 const displayName = (patient: RegisteredPatient) => [patient.first_name, patient.middle_name, patient.last_name].filter(Boolean).join(' ');
 const masked = (value: string) => '•••• ' + value.slice(-4);
 const shortDate = new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' });

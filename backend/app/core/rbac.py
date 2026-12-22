@@ -147,7 +147,6 @@ ROLE_PERMISSIONS: dict[Role, set[Permission]] = {
         Permission.LAB_ORDER_CREATE, Permission.LAB_ORDER_READ,
         Permission.LAB_RESULT_CREATE,
         Permission.RADIOLOGY_ORDER_CREATE, Permission.RADIOLOGY_VIEW,
-        Permission.BILLING_READ,
         Permission.DRUG_INVENTORY_READ,
         Permission.ADMISSION_CREATE, Permission.ADMISSION_UPDATE, Permission.ADMISSION_READ,
         Permission.QUALITY_READ,
@@ -179,8 +178,6 @@ ROLE_PERMISSIONS: dict[Role, set[Permission]] = {
         Permission.PRESCRIPTION_READ, Permission.PRESCRIPTION_DISPENSE,
         Permission.PHARMACY_MANAGE,
         Permission.DRUG_INVENTORY_READ, Permission.DRUG_INVENTORY_MANAGE,
-        Permission.BILLING_CREATE, Permission.BILLING_READ,
-        Permission.PAYMENT_RECEIVE,
         Permission.INCIDENT_CREATE,
     },
 
@@ -217,8 +214,6 @@ ROLE_PERMISSIONS: dict[Role, set[Permission]] = {
     Role.FRONT_DESK: {
         Permission.PATIENT_CREATE, Permission.PATIENT_READ, Permission.PATIENT_UPDATE,
         Permission.ENCOUNTER_CREATE, Permission.ENCOUNTER_READ, Permission.ENCOUNTER_UPDATE,
-        Permission.BILLING_CREATE, Permission.BILLING_READ,
-        Permission.PAYMENT_RECEIVE,
         Permission.ADMISSION_CREATE, Permission.ADMISSION_READ,
         Permission.BED_MANAGE,
         Permission.CONSENT_MANAGE, Permission.CONSENT_READ,
