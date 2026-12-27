@@ -5,6 +5,7 @@ const path = require('node:path');
 
 
 async function run(browser,width) {
+  let archived=false;
   let active=true;
   const origin='https://staff.invalid';
   const page=await browser.newPage({viewport:{width,height:850},serviceWorkers:'block'});
@@ -18,7 +19,11 @@ async function run(browser,width) {
     const send=json=>route.fulfill({json});
 
     if(p.endsWith('/auth/me'))return send({id:role,role,full_name:'Synthetic',hospital_id:'test'});
-    if(p.endsWith('/staff'))return send([{id:'desk',category:'FRONT_DESK',full_name:'Test Desk',has_account:true,is_active:active,...flags}]);
+    if(p.endsWith('/staff'))return send([{id:'desk',category:'FRONT_DESK',full_name:'Test Desk',has_account:true,is_active:active,archived_at:archived?"2026-12-01":null,...flags}]);
+    if(p.endsWith('/staff/desk/employment')){
+      archived=req.postDataJSON().action==='archive';
+      return send({});
+    }
     if(p.endsWith('/staff/desk/account')){
       const body=req.postDataJSON();
       active=body.action==='reactivate';
@@ -60,11 +65,26 @@ async function run(browser,width) {
   await page.keyboard.press('Escape');
   await button('Manage login').click();
   await button('Deactivate').click();
+  await page.getByLabel('Deactivation reason').selectOption('Leave');
+  await button('Confirm deactivation').click();
   await page.getByText(/Login deactivated/).waitFor();
   await button('Manage login').waitFor({state:'hidden'});
   await page.getByLabel('Account status').selectOption('Inactive');
   await button('Manage login').click();
   assert.equal(await collect.count(),0);
+  await button('Close').click();
+  await button('Archive').click();
+  await page.getByLabel('Separation reason').selectOption('Retired');
+  await button('Confirm archive').click();
+  await page.getByText(/Employee archived/).waitFor();
+  await page.getByLabel('Account status').selectOption('Archived');
+  await button('Restore').waitFor();
+  assert.equal(await button('Manage login').count(),0);
+  await button('Restore').click();
+  await button('Confirm restoration').click();
+  await page.getByText(/Employee restored/).waitFor();
+  await page.getByLabel('Account status').selectOption('Inactive');
+  await button('Manage login').click();
   await button('Review & reactivate').click();
   assert.equal(await collect.isChecked(),false);
   await button('Confirm reactivation').click();

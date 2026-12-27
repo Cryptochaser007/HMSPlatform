@@ -25,12 +25,13 @@ const assignments: Record<Exclude<Category,'DOCTOR'>, string[]> = {
 };
 
 type Member = {
+  archived_at?: string; archive_reason?: string; separation_date?: string; deactivation_reason?: string;
   id: string; full_name: string; staff_code: string | null; category: Category;
   department: string | null; desk_collect?: boolean; desk_print?: boolean; has_account: boolean; email?: string; last_login?: string; is_active: boolean;
 };
 
 function accountStatus(m: Member) {
-  return !m.has_account ? 'Directory only' : m.is_active ? 'Active' : 'Inactive';
+  return m.archived_at ? 'Archived' : !m.has_account ? 'Directory only' : m.is_active ? 'Active' : 'Inactive';
 }
 
 export function StaffDirectory() {
@@ -64,6 +65,7 @@ function Roster() {
 
   const [enableLogin, setEnableLogin] = useState(true);
   const editing = editor && editor !== 'new' ? editor : null;
+  const [employment,setEmployment]=useState<Member|null>(null);
   const [account, manage] = useState<Member | null>(null);
   const loginLabel = category === 'FRONT_DESK' ? 'Front Desk' : categories[category];
   const canProvision = ['NURSE','PHARMACIST','LAB_TECHNICIAN','RADIOLOGIST','BILLING_CLERK','FRONT_DESK'].includes(category) && !editing?.has_account;
@@ -111,7 +113,7 @@ function Roster() {
   const query = search.trim().toLowerCase();
   const visible = rows.filter(m =>
     (!filter || m.category === filter) &&
-    (state==='current' ? accountStatus(m)!=='Inactive' : !state || accountStatus(m) === state) &&
+    (state==='current' ? !m.archived_at && accountStatus(m)!=='Inactive' : !state || accountStatus(m) === state) &&
     (!unit || m.department === unit) &&
     (!query || [m.full_name, m.staff_code, m.email].some(v=>v?.toLowerCase().includes(query))));
   const review = (m: Member) => m.category !== 'DOCTOR' && !!m.department &&
@@ -125,8 +127,8 @@ function Roster() {
       <h2 className="text-2xl font-bold">Doctors &amp; Staff</h2>
       <button className="clinical-primary" disabled={busy} onClick={() => open('new')}>Add staff member</button>
     </header>
-    {!editor && <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4" aria-label="All hospital staff">
-      {['Total staff','Active','Inactive','Directory only'].map(label=>
+    {!editor && <dl className="grid grid-cols-2 gap-3 lg:grid-cols-5" aria-label="All hospital staff">
+      {['Total staff','Active','Inactive','Directory only','Archived'].map(label=>
         <div className="clinical-surface px-4 py-3" key={label}>
           <dt className="text-sm text-slate-600">{label}</dt>
           <dd className="text-xl font-semibold tabular-nums">{loading?'...':label==='Total staff'?rows.length:rows.filter(m=>accountStatus(m)===label).length}</dd>
@@ -135,6 +137,8 @@ function Roster() {
     {!editor && !filter && <button className="clinical-button" onClick={()=>setFilter('DOCTOR')}>View doctors and schedules</button>}
     {showSchedules && <AppointmentSettings />}
     {message && <p role="status">{message}</p>}
+    {employment && <EmploymentDialog member={employment} close={()=>setEmployment(null)}
+      saved={msg=>{setEmployment(null);setMessage(msg);void load()}}/>}
     {account && <AccountDrawer key={account.id} member={account} close={()=>manage(null)}
       saved={msg=>{manage(null);setMessage(msg);void load()}}/>}
     {editor && <form key={editing?.id || 'new'} onSubmit={save} onChange={e=>{
@@ -199,7 +203,7 @@ function Roster() {
     <label>Department or unit<select className={input} value={unit} onChange={e=>setUnit(e.target.value)}>
       <option value="">All assignments</option>{units.map(v=><option key={v}>{v}</option>)}</select></label>
     <label>Account status<select className={input} value={state} onChange={e=>setState(e.target.value)}>
-      <option value="current">Current staff</option><option value="">All accounts</option>{['Active','Inactive','Directory only'].map(v=><option key={v}>{v}</option>)}</select></label>
+      <option value="current">Current staff</option><option value="">All accounts</option>{['Active','Inactive','Directory only','Archived'].map(v=><option key={v}>{v}</option>)}</select></label>
     <div className="col-span-full flex items-center justify-between text-sm">
       <span aria-live="polite">{visible.length} of {rows.length} staff</span>
       <button className="font-semibold text-sky-800" onClick={()=>{setSearch('');setFilter('');setUnit('');setState('')}}>Clear filters</button>
@@ -210,11 +214,13 @@ function Roster() {
       <tbody>{visible.map(m => <tr key={m.id} className="border-t">
         <td className="p-3">{m.full_name}</td><td>{categories[m.category]}</td><td>{m.staff_code ?? 'Awaiting ID'}</td>
         <td>{m.department ?? 'Unassigned'}{review(m) && <small className="block text-amber-800">Review assignment</small>}</td><td><StatusPill tone={m.has_account && m.is_active ? 'positive' : 'neutral'}>{accountStatus(m)}</StatusPill>
+          {m.archived_at && <small className="block">{m.archive_reason} · {m.separation_date}</small>}
           {m.category==='FRONT_DESK' && m.has_account && m.is_active && <div className="text-xs font-medium text-sky-800">{[m.desk_collect && 'Collect',m.desk_print && 'Print'].filter(Boolean).join(' · ') || 'Reception only'}</div>}
           {m.has_account && <div className="max-w-56 break-words text-sm text-slate-600">{m.email}</div>}
         </td>
         <td>{!m.has_account ? 'N/A' : m.last_login ? new Date(m.last_login).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'short'}) : 'Never signed in'}</td>
-        <td><button disabled={busy} className="min-h-11 rounded-lg px-2 text-sky-800 hover:bg-sky-50" onClick={() => open(m)}>Edit</button>{m.has_account && <button className="clinical-button" disabled={busy} onClick={()=>{setEditor(null);manage(m);setMessage('')}}>Manage login</button>}</td>
+        <td>{!m.archived_at && <><button disabled={busy} className="min-h-11 rounded-lg px-2 text-sky-800 hover:bg-sky-50" onClick={() => open(m)}>Edit</button>{m.has_account && <button className="clinical-button" disabled={busy} onClick={()=>{setEditor(null);manage(m);setMessage('')}}>Manage login</button>}</>}
+          <button disabled={busy} className="min-h-11 px-3 font-semibold text-sky-800" onClick={()=>{setEditor(null);setEmployment(m)}}>{m.archived_at?'Restore':'Archive'}</button></td>
       </tr>)}</tbody>
     </table></div>
     {loading ? <Skeleton label="Loading staff" /> : !visible.length && <EmptyState title="No staff listed in this view" />}
@@ -233,7 +239,7 @@ function InitialPassword({label='Initial password'}:{label?:string}) {
 
 function AccountDrawer({member:m,close,saved}:{member:Member;close:()=>void;saved:(message:string)=>void}) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [mode,setMode] = useState<'main'|'reset'|'review'>('main');
+  const [mode,setMode] = useState<'main'|'reset'|'review'|'disable'>('main');
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState('');
   const desk = m.category==='FRONT_DESK';
@@ -261,7 +267,7 @@ function AccountDrawer({member:m,close,saved}:{member:Member;close:()=>void;save
     try{
       const path='/staff/'+m.id;
       if(action==='cashier') await api.put(path+'/cashier',rights);
-      else await api.put(path+'/account',{action,...(action==='reset'?{password}:{}),...(desk && action==='reactivate'?{cashier_review:rights}:{})});
+      else await api.put(path+'/account',{action,...(action==='reset'?{password}:{}),...(action==='deactivate'?{reason:fields.get('reason')}:{}),...(desk && action==='reactivate'?{cashier_review:rights}:{})});
       const messages:Record<string,string>={cashier:'Cashier permissions saved. Refresh Appointments & Visits.',reset:'Password reset. Previous sessions ended.',deactivate:'Login deactivated. Find this account under Inactive.',reactivate:'Login reactivated. The employee can sign in again.'};
       saved(messages[action]);
     }catch{setError('Update failed. Close this panel and refresh the directory before retrying.')}
@@ -282,10 +288,17 @@ function AccountDrawer({member:m,close,saved}:{member:Member;close:()=>void;save
         <p className="text-slate-600">{m.last_login?'Last sign-in '+new Date(m.last_login).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST':'Never signed in'}</p>
       </div>
       {!m.is_active && <div className="rounded-xl bg-amber-50 p-4 text-sm text-amber-900">
-        Sign-in is disabled. Resetting the password leaves this account inactive.
+        Sign-in is disabled. {m.deactivation_reason && <strong>{m.deactivation_reason}. </strong>}Resetting the password leaves this account inactive.
         {desk && <p className="mt-2">Suspended permissions · Collection {m.desk_collect?'on':'off'} · Printing {m.desk_print?'on':'off'}</p>}
       </div>}
-      {mode==='reset' ? <form className="space-y-3" onSubmit={submit}>
+      {mode==='disable' ? <form onSubmit={submit} className="space-y-3">
+        <p>Disable sign-in and end active sessions. The employee remains in the directory.</p>
+        <label className="block">Deactivation reason<select required className="clinical-field" name="reason">
+          <option value="">Choose a reason</option>{['Leave','Access suspended','Role change','Other'].map(v=><option key={v}>{v}</option>)}
+        </select></label>
+        <button className="clinical-primary" value="deactivate" disabled={busy}>Confirm deactivation</button>
+        <button type="button" disabled={busy} className="ml-3" onClick={back}>Cancel</button>
+      </form> : mode==='reset' ? <form className="space-y-3" onSubmit={submit}>
         <InitialPassword label="New password"/>
         <label className="block">Confirm password<input required type="password" name="confirm" autoComplete="new-password" className="clinical-field"/></label>
         <button disabled={busy} className="clinical-primary" value="reset">Save new password</button>
@@ -302,11 +315,62 @@ function AccountDrawer({member:m,close,saved}:{member:Member;close:()=>void;save
         </form>}
         {!review && <form className="flex flex-wrap gap-3 border-t pt-4" onSubmit={submit}>
           <button type="button" disabled={busy} className="clinical-button" onClick={()=>{setError('');setMode('reset')}}>Reset password</button>
-          {!m.is_active && desk ? <button type="button" disabled={busy} className="clinical-primary" onClick={()=>{setError('');setMode('review')}}>Review & reactivate</button>
-            : <button disabled={busy} className="clinical-button" value={m.is_active?'deactivate':'reactivate'}>{m.is_active?'Deactivate':'Reactivate'}</button>}
+          {m.is_active ? <button type="button" className="clinical-button" disabled={busy} onClick={()=>setMode('disable')}>Deactivate</button> : desk ? <button type="button" disabled={busy} className="clinical-primary" onClick={()=>{setError('');setMode('review')}}>Review & reactivate</button>
+            : <button disabled={busy} className="clinical-button" value="reactivate">Reactivate</button>}
         </form>}
       </>}
       {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
     </div>
+  </dialog>
+}
+
+function EmploymentDialog({member,close,saved}:{member:Member;close:()=>void;saved:(message:string)=>void}){
+  const ref=useRef<HTMLDialogElement>(null);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const restore=!!member.archived_at;
+  const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Kolkata'}).format(new Date());
+  useEffect(()=>{
+    const el=ref.current!;
+    el.showModal();
+    return ()=>el.close();
+  },[]);
+  async function submit(event:FormEvent<HTMLFormElement>){
+    event.preventDefault();
+    if(busy)return;
+    const fields=new FormData(event.currentTarget);
+    setBusy(true);
+    try{
+      await api.put('/staff/'+member.id+'/employment',restore?{action:'restore'}:{
+        action:'archive',reason:fields.get('reason'),separation_date:fields.get('day')
+      });
+      saved(restore?(member.has_account?'Employee restored. Select Inactive to review and reactivate login.':'Directory entry restored.'):'Employee archived. Select Archived to review or restore.');
+    }catch{setError('Unable to update employment. Check the date and refresh the staff directory.')}
+    finally{setBusy(false)}
+  }
+  return <dialog ref={ref} aria-labelledby="employment-heading" onCancel={e=>{e.preventDefault();if(!busy)close()}}
+    className="m-auto w-[94vw] max-w-md rounded-2xl p-6 text-slate-900 shadow-xl backdrop:bg-slate-950/40">
+    <form onSubmit={submit} className="space-y-4">
+      <h3 id="employment-heading" className="text-xl font-bold">{restore?'Restore employee':'Archive employee'}</h3>
+      <div className="rounded-xl bg-slate-50 p-3"><strong>{member.full_name}</strong>
+        <p>{categories[member.category]} · {member.staff_code || 'Awaiting ID'}</p>
+        <p className="break-all text-sm">{member.email || 'Directory only'}</p>
+      </div>
+      {restore ? <>
+        <p>{member.archive_reason} · Separated {member.separation_date}</p>
+        <p>{member.has_account?'The login will remain inactive. Cashier access stays off until separately approved.':'This restores the directory entry without creating a login.'}</p>
+      </> : <>
+        <p className="rounded-lg bg-amber-50 p-3 text-amber-950">Archiving takes effect immediately. {member.has_account?'Sign-in, active sessions and cashier access will be disabled. ':''}Historical records stay linked. Check outstanding work and reassign scheduled appointments first.</p>
+        <label className="block">Separation reason<select className="clinical-field" name="reason" required>
+          <option value="">Choose a reason</option>{['Resigned','Retired','Contract ended','Transferred','Other'].map(v=><option key={v}>{v}</option>)}
+        </select></label>
+        <label className="block">Separation date (IST)<input className="clinical-field" type="date" name="day" max={today} defaultValue={today} required/></label>
+      </>}
+      {error && <p role="alert">{error}</p>}
+      <div className="flex gap-2">
+        <button type="button" className="clinical-button" disabled={busy} onClick={close}>Cancel</button>
+        <button className="clinical-primary" disabled={busy}>{restore?'Confirm restoration':'Confirm archive'}</button>
+      </div>
+    </form>
   </dialog>
 }

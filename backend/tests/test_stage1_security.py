@@ -757,7 +757,7 @@ async def test_staff_lifecycle():
         clerk.headers["X-CSRF-Token"] = clerk.cookies["csrf_token"]
         rows = (await admin.get(path)).json()
         assert len(rows) == 1 and rows[0]["email"] == login["email"] and rows[0]["last_login"]
-        disable = {"action":"deactivate"}
+        disable = {"action":"deactivate","reason":"Leave"}
         assert (await other.put(change,json=disable)).status_code == 404
         assert (await clerk.put(change,json=disable)).status_code == 403
         own = (await admin.get("/api/v1/auth/me")).json()["id"]

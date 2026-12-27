@@ -1,7 +1,9 @@
 """Hospital staff directory. Linked accounts keep their original clinical UUID."""
 
+from datetime import date, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import (
@@ -84,13 +86,15 @@ class StaffCreate(StaffEdit):
 # including when their hospital has not yet assigned an employee code.
 DIRECTORY = """
     SELECT u.id, u.full_name, u.role::text AS category, u.department, d.staff_code,
-           true AS has_account, u.is_active, u.email, u.last_login, u.desk_collect, u.desk_print
+           true AS has_account, u.is_active, u.email, u.last_login, u.desk_collect, u.desk_print,
+           d.archived_at, d.separation_date, d.archive_reason, d.deactivation_reason
       FROM public.users u LEFT JOIN public.staff_directory d
         ON d.hospital_id = u.hospital_id AND d.user_id = u.id
      WHERE u.hospital_id = :hid AND NOT u.is_deleted
        AND u.role::text NOT IN ('HOSPITAL_ADMIN','SUPER_ADMIN')
     UNION ALL
-    SELECT id, full_name, category, department, staff_code, false, true, NULL, NULL, false, false
+    SELECT id, full_name, category, department, staff_code, false, true, NULL, NULL, false, false,
+           archived_at, separation_date, archive_reason, deactivation_reason
       FROM public.staff_directory
      WHERE hospital_id = :hid AND user_id IS NULL
 """
@@ -195,6 +199,69 @@ async def add_staff(
         raise HTTPException(409, "Staff ID or account already in use") from exc
 
 
+class EmploymentChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["archive", "restore"]
+    reason: Literal["Resigned", "Retired", "Contract ended", "Transferred", "Other"] | None = None
+    separation_date: date | None = None
+
+
+async def lock_member(db: AsyncSession, params: dict) -> None:
+    # Legacy logins can lack a directory row. Serialize profile and lifecycle changes too.
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                     {"key": f"employee:{params['hid']}:{params['id']}"})
+
+
+async def ensure_directory(db: AsyncSession, params: dict, category: str) -> None:
+    if await db.scalar(text("SELECT id FROM public.staff_directory WHERE hospital_id=:hid AND id=:id"), params):
+        return
+    values = {**params, "category": category, "staff_code": None}
+    values["staff_code"] = await assign_code(db, values)
+    await db.execute(text("""
+        INSERT INTO public.staff_directory(id,hospital_id,category,user_id,staff_code)
+        VALUES (:id,:hid,:category,:id,:staff_code)
+    """), values)
+
+
+@router.put("/{member_id}/employment")
+async def employment(member_id: UUID, data: EmploymentChange,
+                     user: dict = Depends(admin), db: AsyncSession = Depends(get_db)):
+    archive = data.action == "archive"
+    if archive:
+        if not data.reason or not data.separation_date or data.separation_date > datetime.now(ZoneInfo("Asia/Kolkata")).date():
+            raise HTTPException(422, "Choose a reason and a separation date no later than today (IST)")
+    elif data.reason or data.separation_date:
+        raise HTTPException(422, "Separation details apply only to archival")
+    params = {"hid": user["hospital_id"], "id": str(member_id)}
+    await lock_member(db, params)
+    row = (await db.execute(text(f"SELECT * FROM ({DIRECTORY}) AS roster WHERE id=:id"), params)).mappings().one_or_none()
+    if row is None or row["category"] not in PREFIXES:
+        raise HTTPException(404, "Employee not found")
+    if bool(row["archived_at"]) == archive:
+        raise HTTPException(409, "Employment status changed. Refresh and retry.")
+    if row["has_account"]:
+        await ensure_directory(db, params, row["category"])
+        await db.execute(text("""
+            UPDATE public.users SET is_active=false, desk_collect=false, desk_print=false,
+                tokens_valid_after=clock_timestamp()
+            WHERE hospital_id=:hid AND id=:id AND NOT is_deleted
+        """), params)
+        await (await security_redis()).delete(f"auth:session:{member_id}")
+    await db.execute(text("""
+        UPDATE public.staff_directory SET archived_at=CASE WHEN :archive THEN clock_timestamp() END,
+            separation_date=:day, archive_reason=:reason, archived_by=:actor
+        WHERE hospital_id=:hid AND id=:id
+    """), {**params, "archive": archive, "day": data.separation_date, "reason": data.reason,
+           "actor": user["user_id"] if archive else None})
+    await (await get_audit_logger()).log(
+        db, user_id=user["user_id"], action=AuditAction.UPDATE, entity_type="StaffEmployment",
+        entity_id=str(member_id), old_value={"archived": bool(row["archived_at"]), "reason": row["archive_reason"],
+            "separation_date": str(row["separation_date"]) if row["separation_date"] else None},
+        new_value=data.model_dump(mode="json"),
+    )
+    return {"action": data.action}
+
+
 @router.put("/{member_id}")
 async def edit_staff(
     member_id: UUID,
@@ -203,6 +270,7 @@ async def edit_staff(
     db: AsyncSession = Depends(get_db),
 ):
     params = {"hid": user["hospital_id"], "id": str(member_id)}
+    await lock_member(db, params)
     # Serialize directory edits with account activation, preserving the staff UUID.
     await db.execute(text("SELECT id FROM public.staff_directory WHERE hospital_id=:hid AND id=:id FOR UPDATE"), params)
     member = (
@@ -212,6 +280,8 @@ async def edit_staff(
     )
     if member is None:
         raise HTTPException(404, "Staff member not found")
+    if member["archived_at"]:
+        raise HTTPException(409, "Restore this employee before editing")
     if member["category"] == "DOCTOR":
         data.department = await doctor_department(db, user["hospital_id"], data.department)
     try:
@@ -257,6 +327,7 @@ class CashierAccess(BaseModel):
 
 class AccountChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    reason: Literal["Leave", "Access suspended", "Role change", "Other"] | None = None
     cashier_review: CashierAccess | None = None
     action: Literal["reset", "deactivate", "reactivate"]
     password: SecretStr | None = Field(default=None, repr=False)
@@ -268,12 +339,17 @@ async def manage_account(member_id: UUID, data: AccountChange,
     if (data.action == "reset") != (data.password is not None):
         raise HTTPException(422, "Supply a password only for resets")
     params = {"id": member_id, "hid": user["hospital_id"]}
+    await lock_member(db, params)
+    if await db.scalar(text("SELECT archived_at FROM public.staff_directory WHERE hospital_id=:hid AND id=:id"), params):
+        raise HTTPException(409, "Restore this employee before managing login")
     row = (await db.execute(text("""
         SELECT role::text AS category, is_active, desk_collect, desk_print FROM public.users
         WHERE id=:id AND hospital_id=:hid AND NOT is_deleted FOR UPDATE
     """), params)).mappings().one_or_none()
     if not row or row["category"] not in LOGIN_ROLES | {"DOCTOR"}:
         raise HTTPException(404, "Staff account not found")
+    if (data.action == "deactivate") != bool(data.reason):
+        raise HTTPException(422, "Choose a reason only for deactivation")
     review = data.cashier_review
     if (data.action == "reactivate" and row["category"] == "FRONT_DESK") != (review is not None):
         raise HTTPException(422, "Review cashier permissions only when reactivating Front Desk staff")
@@ -288,6 +364,11 @@ async def manage_account(member_id: UUID, data: AccountChange,
         active = data.action == "reactivate"
         if active == row["is_active"]:
             raise HTTPException(409, "Account status has changed. Refresh and retry.")
+        if not active:
+            await ensure_directory(db, params, row["category"])
+        await db.execute(text("""
+            UPDATE public.staff_directory SET deactivation_reason=:why WHERE hospital_id=:hid AND id=:id
+        """), {**params, "why": data.reason})
         await db.execute(text("""
             UPDATE public.users SET is_active=:active,
                 desk_collect=:collect, desk_print=:print_access, tokens_valid_after=clock_timestamp()
@@ -298,7 +379,7 @@ async def manage_account(member_id: UUID, data: AccountChange,
     await (await get_audit_logger()).log(
         db, user_id=user["user_id"], action=AuditAction.UPDATE, entity_type="StaffAccount",
         entity_id=str(member_id), old_value={k: row[k] for k in ("is_active", "desk_collect", "desk_print")},
-        new_value={"operation": data.action, **(review.model_dump() if review else {})},
+        new_value={"operation": data.action, "reason": data.reason, **(review.model_dump() if review else {})},
     )
     await (await security_redis()).delete(f"auth:session:{member_id}")
     return {"action": data.action}
