@@ -6,12 +6,17 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-typecheck:
     name: Code Quality & Type Checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -31,54 +36,32 @@ jobs:
   test:
     name: Automated Tests & Coverage
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB: hms_test_db
-          POSTGRES_USER: hms_user
-          POSTGRES_PASSWORD: hms_password
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
+          cache: pip
 
-      - name: Install dependencies
+      - name: Prepare dependencies and disposable database images
         run: |
-          pip install -r backend/requirements.txt
-          pip install pytest-cov
+          python -m pip install -r backend/requirements.txt pytest-cov==7.0.0
+          docker pull postgres:17-alpine
+          docker pull redis:7-alpine
 
-      - name: Run Test Suite
-        env:
-          DATABASE_URL: postgresql+asyncpg://hms_user:hms_password@localhost:5432/hms_test_db
-          REDIS_URL: redis://localhost:6379/0
-          SECRET_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-          ENCRYPTION_KEY: dXNlcl9zZWNyZXRfa2V5XzMyX2J5dGVzX2xvbmdfMTIzNDU2Nw==
-        run: |
-          cd backend
-          pytest tests/ -v --cov=app --cov-report=xml
+      - name: Run migrated database suite with coverage
+        run: python scripts/run_mvp_regression.py --coverage-xml coverage.xml
+
+      - name: Publish backend coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage
+          path: coverage.xml
+          if-no-files-found: error
+          retention-days: 7
 
   docker-build:
     name: Container Build Verification
@@ -86,6 +69,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
