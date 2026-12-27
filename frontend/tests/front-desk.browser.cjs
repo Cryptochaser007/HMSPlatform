@@ -31,6 +31,21 @@ async function run(browser,width) {
   const form=page.locator('form').filter({has:page.locator('[name=staff_code]')});
   const category=form.locator('select').first();
   const password=form.locator('[name=password]');
+  const department=form.locator('[name=department]');
+  await page.locator('summary').filter({hasText:'Appointment eligibility'}).waitFor();
+  assert.equal(await department.evaluate(e=>e.tagName),'SELECT');
+  for(const [role,assignment] of Object.entries({
+    BILLING_CLERK:'Billing',NURSE:'',PHARMACIST:'Pharmacy',RADIOLOGIST:'Radiology',
+    LAB_TECHNICIAN:'Laboratory',HOUSEKEEPING:'Housekeeping',WARD_ATTENDANT:'',OTHER:'',FRONT_DESK:'Reception'
+  })){
+    await category.selectOption(role);
+    assert.equal(await department.inputValue(),assignment);
+    assert.equal(await department.evaluate(e=>e.required),['NURSE','WARD_ATTENDANT'].includes(role));
+    assert.equal(await page.locator('summary').filter({hasText:'Appointment eligibility'}).count(),0);
+    await department.fill('Custom unit');
+  }
+  await category.selectOption('DOCTOR');
+  assert.equal(await department.inputValue(),'');
   await password.fill('temporary');
   await category.selectOption('FRONT_DESK');
   assert.equal(await password.inputValue(),'');
@@ -58,7 +73,30 @@ async function run(browser,width) {
   await fill();
   assert.equal(writes[1][0],'PUT');
   assert.equal(writes[1][1].staff_code,'FD02');
-  console.log('Front Desk passed at '+width+'px');
+  assert.equal(writes[0][1].department,'Reception');
+  assert.equal(writes[1][1].department,null);
+  rows.push({category:'BILLING_CLERK',id:'cashier',staff_code:'BC01',full_name:'Test Cashier',
+    email:'clerk@example.org',department:'General Medicine (Internal Medicine)',has_account:true,is_active:true});
+  await page.reload();
+  await page.getByText('Review assignment',{exact:true}).waitFor();
+  await page.getByLabel('View category').selectOption('BILLING_CLERK');
+  await page.getByLabel('Account status').selectOption('Active');
+  await page.getByLabel('Department or unit').selectOption('General Medicine (Internal Medicine)');
+  for(const term of ['BC01','CLERK@','cashier']){
+    await page.getByLabel('Search staff').fill(term);
+    assert.equal(await page.locator('tbody tr').count(),1);
+  }
+  await page.getByText('Never signed in').waitFor();
+  await button('Edit').click();
+  assert.equal(await department.inputValue(),'General Medicine (Internal Medicine)');
+  await button('Cancel').click();
+  await page.getByLabel('Account status').selectOption('Inactive');
+  assert.equal(await page.locator('tbody tr').count(),0);
+  await button('Clear filters').click();
+  assert.equal(await page.locator('tbody tr').count(),2);
+  await button('View doctors and schedules').click();
+  await page.locator('summary').filter({hasText:'Appointment eligibility'}).waitFor();
+  console.log('Staff directory and Front Desk passed at '+width+'px');
   await page.close();
 }
 

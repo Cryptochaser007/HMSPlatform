@@ -12,10 +12,26 @@ const categories = {
   BILLING_CLERK: 'Billing clerk', FRONT_DESK: 'Front desk', OTHER: 'Other staff',
 };
 type Category = keyof typeof categories;
+const assignments: Record<Exclude<Category,'DOCTOR'>, string[]> = {
+  BILLING_CLERK: ['Billing','Cashier','Insurance & TPA'],
+  FRONT_DESK: ['Reception','Registration','Appointments'],
+  NURSE: ['OPD','IPD','ICU','Emergency','Operating theatre','Ward'],
+  PHARMACIST: ['Pharmacy','IPD Pharmacy','OPD Pharmacy'],
+  LAB_TECHNICIAN: ['Laboratory','Pathology','Biochemistry','Microbiology'],
+  RADIOLOGIST: ['Radiology','Diagnostic imaging'],
+  WARD_ATTENDANT: ['General ward','ICU','Private ward'],
+  HOUSEKEEPING: ['Housekeeping','Facility management'],
+  OTHER: ['Administration','HR','Maintenance'],
+};
+
 type Member = {
   id: string; full_name: string; staff_code: string | null; category: Category;
   department: string | null; has_account: boolean; email?: string; last_login?: string; is_active: boolean;
 };
+
+function accountStatus(m: Member) {
+  return !m.has_account ? 'Directory only' : m.is_active ? 'Active' : 'Inactive';
+}
 
 export function StaffDirectory() {
   const { user } = useAuth();
@@ -26,6 +42,9 @@ function Roster() {
   const [rows, setRows] = useState<Member[]>([]);
   const [departments, setDepartments] = useState<string[]>([]);
   const [filter, setFilter] = useState('');
+  const [search, setSearch] = useState('');
+  const [unit, setUnit] = useState('');
+  const [state, setState] = useState('');
   const [editor, setEditor] = useState<Member | 'new' | null>(null);
   const [category, setCategory] = useState<Category>('DOCTOR');
   const [loading, setLoading] = useState(true);
@@ -82,7 +101,17 @@ function Roster() {
     } finally { setBusy(false); }
   }
 
-  const visible = rows.filter(member => !filter || member.category === filter);
+  const units = [...new Set(rows.flatMap(m=>m.department ? [m.department] : []))].sort();
+  const query = search.trim().toLowerCase();
+  const visible = rows.filter(m =>
+    (!filter || m.category === filter) &&
+    (!state || accountStatus(m) === state) &&
+    (!unit || m.department === unit) &&
+    (!query || [m.full_name, m.staff_code, m.email].some(v=>v?.toLowerCase().includes(query))));
+  const review = (m: Member) => m.category !== 'DOCTOR' && !!m.department &&
+    departments.includes(m.department) && !assignments[m.category]?.includes(m.department);
+  const showSchedules = !account && (editor ? category === 'DOCTOR' : filter === 'DOCTOR');
+  const needsUnit = category === 'NURSE' || category === 'WARD_ATTENDANT';
   const options = Object.entries(categories).map(([key, label]) => <option key={key} value={key}>{label}</option>);
   const input = 'clinical-field';
   return <section className="space-y-4">
@@ -90,7 +119,15 @@ function Roster() {
       <h2 className="text-2xl font-bold">Doctors &amp; Staff</h2>
       <button className="clinical-primary" disabled={busy} onClick={() => open('new')}>Add staff member</button>
     </header>
-    <AppointmentSettings />
+    {!editor && !account && <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4" aria-label="All hospital staff">
+      {['Total staff','Active','Inactive','Directory only'].map(label=>
+        <div className="clinical-surface px-4 py-3" key={label}>
+          <dt className="text-sm text-slate-600">{label}</dt>
+          <dd className="text-xl font-semibold tabular-nums">{loading?'...':label==='Total staff'?rows.length:rows.filter(m=>accountStatus(m)===label).length}</dd>
+        </div>)}
+    </dl>}
+    {!editor && !account && !filter && <button className="clinical-button" onClick={()=>setFilter('DOCTOR')}>View doctors and schedules</button>}
+    {showSchedules && <AppointmentSettings />}
     {message && <p role="status">{message}</p>}
     {account && <form key={account.id} className="clinical-surface space-y-3 p-4" onSubmit={async e=>{
       e.preventDefault();
@@ -125,7 +162,17 @@ function Roster() {
       {category === 'DOCTOR' ? <label>Department (required)<select key={editing?.id || 'doctor'} className={input} name="department" required
         defaultValue={departments.includes(editing?.department ?? '') ? editing?.department ?? '' : ''}>
         <option value="">Choose a department</option>{departments.map(name => <option key={name}>{name}</option>)}
-      </select></label> : <label>Department (optional)<input className={input} name="department" maxLength={100} defaultValue={editing?.department ?? ''} /></label>}
+      </select></label> : <div key={"unit-"+category}>
+        <label>{category==='WARD_ATTENDANT'?'Ward assignment':category==='NURSE'?'Care unit':'Operational department'} {needsUnit?'(required)':'(optional)'}
+          <input className={input} name="department" list="staff-units" autoComplete="off"
+            required={needsUnit} pattern={needsUnit?'.*\\S.*':undefined} maxLength={100}
+            placeholder="Choose or type a unit"
+            defaultValue={editing ? editing.department ?? '' : needsUnit || category==='OTHER' ? '' : assignments[category][0]} />
+        </label>
+        <datalist id="staff-units">{assignments[category].map(v=><option key={v} value={v}/>)}</datalist>
+        <p className="text-sm text-slate-600">Choose a suggestion or enter a custom assignment. Access follows the staff category.</p>
+        {editing && review(editing) && <p className="text-sm text-amber-800">Review this clinical assignment. Keep it if intentional.</p>}
+      </div>}
       {canProvision && <div className="rounded-xl border border-sky-200 bg-sky-50 p-4 sm:col-span-2">
         <label className="flex items-center gap-2 font-semibold text-sky-900">
           <input type="checkbox" className="h-5 w-5 accent-sky-700" checked={enableLogin}
@@ -145,15 +192,27 @@ function Roster() {
       <div className="flex gap-4"><button className="clinical-primary" disabled={busy}>{canProvision && enableLogin ? 'Save & create account' : 'Save'}</button>
         <button type="button" disabled={busy} onClick={() => setEditor(null)}>Cancel</button></div>
     </form>}
-    <label className="block max-w-xs">View category<select className={input} value={filter} onChange={e => setFilter(e.target.value)}>
+    <div className="clinical-surface grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-4">
+    <label>Search staff<input type="search" className={input} placeholder="Name, email or staff ID" value={search} onChange={e=>setSearch(e.target.value)}/></label>
+    <label>View category<select className={input} value={filter} onChange={e => setFilter(e.target.value)}>
       <option value="">All staff</option>{options}</select></label>
+    <label>Department or unit<select className={input} value={unit} onChange={e=>setUnit(e.target.value)}>
+      <option value="">All assignments</option>{units.map(v=><option key={v}>{v}</option>)}</select></label>
+    <label>Account status<select className={input} value={state} onChange={e=>setState(e.target.value)}>
+      <option value="">All accounts</option>{['Active','Inactive','Directory only'].map(v=><option key={v}>{v}</option>)}</select></label>
+    <div className="col-span-full flex items-center justify-between text-sm">
+      <span aria-live="polite">{visible.length} of {rows.length} staff</span>
+      <button className="font-semibold text-sky-800" onClick={()=>{setSearch('');setFilter('');setUnit('');setState('')}}>Clear filters</button>
+    </div>
+    </div>
     <div className="clinical-surface overflow-x-auto"><table className="clinical-table min-w-[38rem]">
-      <thead className="bg-slate-50"><tr>{['Name','Category','Hospital staff ID','Department','Account',''].map(h => <th className="p-3" key={h}>{h}</th>)}</tr></thead>
+      <thead className="bg-slate-50"><tr>{['Name','Category','Hospital staff ID','Department or unit','Account','Last sign-in (IST)','Actions'].map(h => <th className="p-3" key={h}>{h}</th>)}</tr></thead>
       <tbody>{visible.map(m => <tr key={m.id} className="border-t">
         <td className="p-3">{m.full_name}</td><td>{categories[m.category]}</td><td>{m.staff_code ?? 'Awaiting ID'}</td>
-        <td>{m.department ?? '—'}</td><td><StatusPill tone={m.has_account && m.is_active ? 'positive' : 'neutral'}>{m.has_account ? (m.is_active ? 'Active' : 'Inactive') : 'Directory only'}</StatusPill>
-          {m.has_account && <><div>{m.email}</div><small>Last login {m.last_login ? new Date(m.last_login).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST' : 'not recorded'}</small></>}
+        <td>{m.department ?? 'Unassigned'}{review(m) && <small className="block text-amber-800">Review assignment</small>}</td><td><StatusPill tone={m.has_account && m.is_active ? 'positive' : 'neutral'}>{accountStatus(m)}</StatusPill>
+          {m.has_account && <div className="max-w-56 break-words text-sm text-slate-600">{m.email}</div>}
         </td>
+        <td>{!m.has_account ? 'N/A' : m.last_login ? new Date(m.last_login).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'short'}) : 'Never signed in'}</td>
         <td><button disabled={busy} className="min-h-11 rounded-lg px-2 text-sky-800 hover:bg-sky-50" onClick={() => open(m)}>Edit</button>{m.has_account && <button className="clinical-button" disabled={busy} onClick={()=>{setEditor(null);manage(m);setMessage('')}}>Manage login</button>}</td>
       </tr>)}</tbody>
     </table></div>
