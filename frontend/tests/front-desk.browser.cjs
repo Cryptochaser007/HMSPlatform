@@ -42,6 +42,13 @@ async function run(browser,width) {
     assert.equal(await department.inputValue(),assignment);
     assert.equal(await department.evaluate(e=>e.required),['NURSE','WARD_ATTENDANT'].includes(role));
     assert.equal(await page.locator('summary').filter({hasText:'Appointment eligibility'}).count(),0);
+    const choices=form.locator('#staff-unit-choice');
+    if(role==='FRONT_DESK'){
+      assert.deepEqual(await choices.locator('option').allTextContents(),['Unassigned','Reception','Registration','Appointments','Custom assignment']);
+      await choices.selectOption('Appointments');
+      assert.equal(await department.inputValue(),'Appointments');
+    }
+    await choices.selectOption('__custom');
     await department.fill('Custom unit');
   }
   await category.selectOption('DOCTOR');
@@ -91,10 +98,10 @@ async function run(browser,width) {
   assert.equal(await department.inputValue(),'General Medicine (Internal Medicine)');
   const warning=page.getByText(/Review this clinical assignment/);
   await warning.waitFor();
-  await department.fill('Billing');
+  await form.locator('#staff-unit-choice').selectOption('Billing');
   assert.equal(await warning.count(),0);
   await page.getByText('Unsaved changes').waitFor();
-  await department.fill('General Medicine (Internal Medicine)');
+  await form.locator('#staff-unit-choice').selectOption('__custom');
   await warning.waitFor();
   assert.equal(await page.getByText('Unsaved changes').count(),0);
   await button('Cancel').click();

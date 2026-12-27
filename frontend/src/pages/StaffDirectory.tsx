@@ -69,10 +69,12 @@ function Roster() {
   const canProvision = ['NURSE','PHARMACIST','LAB_TECHNICIAN','RADIOLOGIST','BILLING_CLERK','FRONT_DESK'].includes(category) && !editing?.has_account;
   const showCredentials = (!editing && category === 'DOCTOR') || (canProvision && enableLogin);
   const [draftUnit, setDraftUnit] = useState('');
+  const [customUnit,setCustomUnit] = useState(false);
   const [dirty, setDirty] = useState(false);
   function open(member: Member | 'new') {
     manage(null); setEnableLogin(member === 'new' && filter === 'FRONT_DESK');
     setCategory(member === 'new' ? (filter || 'DOCTOR') as Category : member.category);
+    setCustomUnit(member !== 'new' && member.category !== 'DOCTOR' && !!member.department && !assignments[member.category].includes(member.department));
     setDirty(false);
     setDraftUnit(member === 'new' ? '' : member.department ?? '');
     setEditor(member);
@@ -137,12 +139,16 @@ function Roster() {
       saved={msg=>{manage(null);setMessage(msg);void load()}}/>}
     {editor && <form key={editing?.id || 'new'} onSubmit={save} onChange={e=>{
       const values = new FormData(e.currentTarget);
+      const target = e.target as HTMLSelectElement;
+      if (category !== 'DOCTOR' && target.id === 'staff-unit-choice') {
+        values.set('department',target.value === '__custom' ? (editing?.department && !assignments[category].includes(editing.department) ? editing.department : '') : target.value);
+      }
       setDraftUnit(String(values.get('department') || ''));
       setDirty(!editing || ['department','staff_code','full_name'].some(k=>
         String(values.get(k) || '').trim() !== (editing[k as 'department'|'staff_code'|'full_name'] ?? '')) ||
         !!values.get('email') || !!values.get('password'));
     }} className="clinical-surface grid gap-3 p-4 sm:grid-cols-2">
-      <label>Category<select className={input} disabled={!!editing} value={category} onChange={e => { setCategory(e.target.value as Category); setEnableLogin(e.target.value === 'FRONT_DESK'); setMessage(''); }}>{options}</select></label>
+      <label>Category<select className={input} disabled={!!editing} value={category} onChange={e => { setCustomUnit(false); setCategory(e.target.value as Category); setEnableLogin(e.target.value === 'FRONT_DESK'); setMessage(''); }}>{options}</select></label>
       <label>Hospital staff ID<input className={input} name="staff_code" placeholder={editing?.staff_code || "Auto-generated on save"} maxLength={64} defaultValue={editing?.staff_code ?? ''} />
         <small>{editing?.staff_code?'Leave blank to keep the saved ID.':'Leave blank for an automatic ID or enter an existing employee ID.'}</small></label>
       <label>Full name<input className={input} name="full_name" required minLength={2} maxLength={255} defaultValue={editing?.full_name} /></label>
@@ -151,13 +157,19 @@ function Roster() {
         <option value="">Choose a department</option>{departments.map(name => <option key={name}>{name}</option>)}
       </select></label> : <div key={"unit-"+category}>
         <label>{category==='WARD_ATTENDANT'?'Ward assignment':category==='NURSE'?'Care unit':'Operational department'} {needsUnit?'(required)':'(optional)'}
-          <input className={input} name="department" list="staff-units" autoComplete="off"
-            required={needsUnit} pattern={needsUnit?'.*\\S.*':undefined} maxLength={100}
-            placeholder="Choose or type a unit"
-            defaultValue={editing ? editing.department ?? '' : needsUnit || category==='OTHER' ? '' : assignments[category][0]} />
+          <select id="staff-unit-choice" className={input} name={customUnit?undefined:'department'}
+            required={needsUnit} onChange={e=>setCustomUnit(e.target.value==='__custom')}
+            defaultValue={customUnit?'__custom':editing ? editing.department ?? '' : needsUnit || category==='OTHER' ? '' : assignments[category][0]}>
+            <option value="">{needsUnit?'Choose a unit':'Unassigned'}</option>
+            {assignments[category].map(v=><option key={v} value={v}>{v}</option>)}
+            <option value="__custom">Custom assignment</option>
+          </select>
         </label>
-        <datalist id="staff-units">{assignments[category].map(v=><option key={v} value={v}/>)}</datalist>
-        <p className="text-sm text-slate-600">Choose a suggestion or enter a custom assignment. Access follows the staff category.</p>
+        {customUnit && <label className="mt-2 block">Custom assignment
+          <input className={input} name="department" required pattern={'.*\\S.*'} maxLength={100}
+            autoComplete="off" defaultValue={editing?.department && !assignments[category].includes(editing.department) ? editing.department : ''}/>
+        </label>}
+        <p className="text-sm text-slate-600">Choose a listed unit or select Custom assignment. Access follows the staff category.</p>
         {editing && review({...editing,department:draftUnit.trim()}) && <p className="text-sm text-amber-800">Review this clinical assignment. Keep it if intentional.</p>}
       </div>}
       {canProvision && <div className="rounded-xl border border-sky-200 bg-sky-50 p-4 sm:col-span-2">
