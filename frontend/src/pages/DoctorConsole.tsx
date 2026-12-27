@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useOpdDay } from '../opdDay';
 import { Link } from 'react-router-dom';
 import { RefreshCw, Stethoscope } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -28,6 +29,7 @@ export function DoctorConsole() {
   const { user } = useAuth();
   const [visits, setVisits] = useState<Encounter[]>();
   const [error, setError] = useState(false);
+  const today = useOpdDay();
   const [revision, refresh] = useState(0);
   const [handoffs, setHandoffs] = useState<TriageVisit[]>();
   useEffect(() => {
@@ -44,13 +46,12 @@ export function DoctorConsole() {
     let active = true;
     setError(false);
     setVisits(undefined);
-    const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Kolkata' }).format(new Date());
     encountersApi.list({ doctor_id: user.id, target_date: today, page_size: 100 }).then(({items}) => {
       if (active) setVisits(items.filter(v => v.doctor_id === user.id &&
         ['CHECKED_IN', 'IN_PROGRESS'].includes(v.status)));
     }).catch(() => { if (active) setError(true); });
     return () => { active = false; };
-  }, [user?.id, revision]);
+  }, [user?.id, revision, today]);
 
   return <div className="space-y-5">
     <header className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-teal-950 p-6 text-white">

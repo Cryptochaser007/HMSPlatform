@@ -108,6 +108,7 @@ class EncounterService:
         encounter_type: str | None = None,
         status_filter: str | None = None,
         date_filter: date | None = None,
+        waiting_scope: str | None = None,
     ) -> dict:
         query = select(Encounter).where(Encounter.is_deleted == False)
 
@@ -119,15 +120,24 @@ class EncounterService:
             query = query.where(Encounter.encounter_type == encounter_type)
         if status_filter:
             query = query.where(Encounter.status == status_filter)
+        arrival = func.coalesce(Encounter.check_in_time, Encounter.appointment_time, Encounter.created_at)
+        visit_day = func.date(func.timezone("Asia/Kolkata", arrival))
         if date_filter:
-            query = query.where(func.date(func.timezone("Asia/Kolkata", func.coalesce(
-                Encounter.check_in_time, Encounter.appointment_time, Encounter.created_at,
-            ))) == date_filter)
+            query = query.where(visit_day == date_filter)
+        if waiting_scope:
+            today = datetime.now(OPD_TIMEZONE).date()
+            query = query.where(
+                Encounter.encounter_type == EncounterType.OPD,
+                Encounter.status == EncounterStatus.CHECKED_IN,
+                visit_day == today if waiting_scope == "today" else visit_day < today,
+            )
 
         count_q = select(func.count()).select_from(query.subquery())
         total = (await db.execute(count_q)).scalar() or 0
 
-        query = query.order_by(Encounter.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
+        # Order before pagination so the longest wait is on the first page.
+        order = arrival.asc() if waiting_scope else Encounter.created_at.desc()
+        query = query.order_by(order, Encounter.id).offset((page - 1) * page_size).limit(page_size)
         result = await db.execute(self._with_doctor_name(query))
         items = result.scalars().all()
 
@@ -216,7 +226,9 @@ class EncounterService:
                 Encounter.department == department,
                 Encounter.encounter_type == EncounterType.OPD,
                 Encounter.status.in_([EncounterStatus.CHECKED_IN, EncounterStatus.IN_PROGRESS]),
-                func.date(func.timezone("Asia/Kolkata", func.coalesce(Encounter.check_in_time, Encounter.created_at))) == today,
+                func.date(func.timezone("Asia/Kolkata", func.coalesce(
+                    Encounter.check_in_time, Encounter.appointment_time, Encounter.created_at,
+                ))) == today,
                 Encounter.is_deleted == False,
             )
             .order_by(

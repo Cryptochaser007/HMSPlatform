@@ -42,6 +42,17 @@ fixtures['../components/ui/FocusCard'] = load('components/ui/FocusCard');
 fixtures['../components/ui/ClinicalUI'] = load('components/ui/ClinicalUI');
 const { Header } = load('components/layout/Header');
 const { Sidebar } = load('components/layout/Sidebar');
+const opd = load('opdDay', {}, '', '.ts');
+fixtures['../opdDay'] = opd;
+test('OPD changes day at IST midnight and preserves overnight consultations', () => {
+  const visit = { encounter_type:'OPD', status:'CHECKED_IN', created_at:'2026-12-20T08:00:00Z',
+    check_in_time:'2026-12-24T18:29:59Z' };
+  assert.ok(opd.isEarlierWait(visit, '2026-12-25'));
+  assert.equal(opd.isEarlierWait({...visit,status:'IN_PROGRESS'}, '2026-12-25'), false);
+  assert.equal(opd.isEarlierWait({...visit,encounter_type:'IPD'}, '2026-12-25'), false);
+  assert.equal(opd.visitDay({...visit,check_in_time:'2026-12-24T18:30:00Z'}), '2026-12-25');
+  assert.equal(opd.visitDay({...visit,check_in_time:null}), '2026-12-20');
+});
 const { Dashboard } = load('pages/Dashboard');
 fixtures['../components/BillingRange'] = load('components/BillingRange');
 fixtures['./BillingReports'] = load('pages/BillingReports');

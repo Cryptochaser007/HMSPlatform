@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import { displayTime, useOpdDay, arrival } from '../opdDay';
 import { billingApi } from '../api';
 import { Link } from 'react-router-dom';
 import { ArrowUpRight, BedDouble, Clock, CreditCard, LayoutGrid, ShieldCheck, Stethoscope, Users } from 'lucide-react';
@@ -83,20 +84,36 @@ function GeneralDashboard() {
   const metrics = useFocusGroup();
   const actions = useFocusGroup();
   const [data, setData] = useState<DashboardData | null>(null);
+  const today = useOpdDay();
+  const [revision, refresh] = useState(0);
+  const [expanded, setExpanded] = useState(false);
+  const [page, setPage] = useState(1);
+  const [earlier, setEarlier] = useState<{ items: Encounter[]; total: number } | null>();
+  const review = ['SUPER_ADMIN','HOSPITAL_ADMIN','FRONT_DESK'].includes(user?.role ?? '');
+  useEffect(() => {
+    if (!review) return;
+    let active = true;
+    setEarlier(undefined);
+    encountersApi.list({waiting_scope:'earlier', page_size:5, page})
+      .then(result => { if (active) setEarlier(result); })
+      .catch(() => { if (active) setEarlier(null); });
+    return () => { active = false; };
+  }, [review, user?.id, today, page, revision]);
   const canSeeBeds = ['SUPER_ADMIN','HOSPITAL_ADMIN','DOCTOR','NURSE','FRONT_DESK','BILLING_CLERK','LAB_TECHNICIAN'].includes(user?.role ?? '');
 
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
+    setData(null);
     void Promise.all([
       patientsApi.list().catch(() => null),
-      encountersApi.list({ status_filter: 'CHECKED_IN' }).catch(() => null),
+      encountersApi.list({ waiting_scope: 'today', page_size: 5 }).catch(() => null),
       canSeeBeds ? wardsApi.getOccupancy(controller.signal).catch(() => null) : Promise.resolve(null),
     ]).then(([registry, queue, beds]) => {
       if (active) setData({ patients: registry?.total ?? null, waiting: queue?.total ?? null, queue: queue?.items ?? [], beds });
     });
     return () => { active = false; controller.abort(); };
-  }, [canSeeBeds]);
+  }, [canSeeBeds, today, revision, user?.id]);
 
   const admin = user?.role === 'HOSPITAL_ADMIN';
   const [money, setMoney] = useState<{total_collected:string;total_pending:string}>();
@@ -120,9 +137,8 @@ function GeneralDashboard() {
     ...(canSeeBeds ? [{ id: 'ipd', title: 'IPD Command Center', text: 'Manage admissions and bedside workflows.', href: '/ipd', Icon: LayoutGrid }] : []),
     { id: 'abha', title: 'ABHA care portal', text: abdmEnabled ? 'Manage ABHA and consent-based record sharing.' : ABHA_UNAVAILABLE, href: '/abha', Icon: CreditCard, disabled: !abdmEnabled },
   ];
-  const oldest = data?.queue.reduce<Encounter | undefined>((current, item) =>
-    !current || Date.parse(item.created_at) < Date.parse(current.created_at) ? item : current, undefined);
-  const waited = oldest ? Math.max(0, Math.floor((Date.now() - Date.parse(oldest.created_at)) / 60000)) : null;
+  const oldest = data?.queue[0];
+  const waited = oldest ? oldest.opd_wait_minutes ?? Math.max(0, Math.floor((Date.now() - arrival(oldest)) / 60000)) : null;
 
   return <div className="space-y-6">
     <header className="relative isolate overflow-hidden rounded-2xl bg-indigo-950 p-5 text-white shadow-sm sm:p-7">
@@ -150,7 +166,7 @@ function GeneralDashboard() {
         {metrics.selected && <ClearSelection onClick={metrics.clear} />}
       </div>
       {!data ? <Skeleton label="Loading hospital overview" rows={3} /> : <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-        <Metric id="queue" title="Waiting in OPD" value={data.waiting ?? '—'} detail={data.waiting === null ? 'Queue data unavailable' : 'Checked-in encounters'} icon={<Clock size={18} />} active={metrics.selected} onSelect={metrics.toggle} />
+        <Metric id="queue" title="Waiting in OPD" value={data.waiting ?? '—'} detail={data.waiting === null ? 'Queue data unavailable' : 'Today · IST'} icon={<Clock size={18} />} active={metrics.selected} onSelect={metrics.toggle} />
         <Metric id="patients" title="Registered patients" value={data.patients ?? '—'} detail={data.patients === null ? 'Registry data unavailable' : 'Hospital patient records'} icon={<Users size={18} />} active={metrics.selected} onSelect={metrics.toggle} />
         <Metric id="beds" title="IPD occupancy" value={data.beds ? data.beds.occupancy_rate + '%' : '—'}
           detail={data.beds ? data.beds.occupied + ' occupied · ' + data.beds.available + ' available' : 'Census unavailable'}
@@ -162,21 +178,36 @@ function GeneralDashboard() {
     <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
       <section className="clinical-surface min-w-0 space-y-4 p-4 sm:p-5" aria-labelledby="dashboard-queue-title">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 id="dashboard-queue-title" className="text-lg font-semibold">Waiting activity</h2>
-          {waited !== null && Number.isFinite(waited) && <StatusPill tone="info">Oldest loaded token · {waited} min since issue</StatusPill>}
+          <h2 id="dashboard-queue-title" className="text-lg font-semibold">Waiting today · IST</h2>
+          <button className="clinical-button" onClick={() => { setPage(1); refresh(n => n + 1); }}>Refresh</button>
+          {waited !== null && Number.isFinite(waited) && <StatusPill tone="info">Longest wait · {waited} min</StatusPill>}
         </div>
         {!data ? <Skeleton label="Loading waiting activity" /> : data.queue.length ? <ul className="divide-y divide-slate-100">
           {data.queue.slice(0,5).map(visit => <li className="flex items-center gap-3 py-3 text-sm" key={visit.id}>
             <span className="grid min-h-9 min-w-12 place-content-center rounded-lg bg-sky-50 px-2 font-semibold text-sky-900 tabular-nums">#{visit.token_number ?? '—'}</span>
             <div className="min-w-0 flex-1">
               <p className="font-semibold">{visit.department}</p>
-              <p className="text-xs text-slate-600">Issued {new Date(visit.created_at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}</p>
+              <p className="text-xs text-slate-600">Checked in {displayTime(visit)} IST</p>
             </div>
             <StatusPill tone={visit.priority === 'EMERGENCY' ? 'danger' : visit.priority === 'URGENT' ? 'warning' : 'neutral'}>
               {visit.priority === 'NORMAL' ? 'Routine' : visit.priority === 'URGENT' ? 'Urgent' : 'Emergency'}
             </StatusPill>
           </li>)}
-        </ul> : <EmptyState title={data.waiting === null ? 'Queue activity unavailable' : 'No waiting encounters'} />}
+        </ul> : <EmptyState title={data.waiting === null ? 'Queue activity unavailable' : 'No waiting OPD tokens today'} />}
+        {review && earlier === null && <p role="alert">Earlier check-ins could not load. Refresh to retry.</p>}
+        {review && earlier && earlier.total > 0 && <details open={expanded} onToggle={e => setExpanded(e.currentTarget.open)} className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm">
+          <summary className="cursor-pointer font-semibold">Earlier OPD check-ins ({earlier.total})</summary>
+          <p className="my-2 text-slate-600">Still marked waiting. Excluded from today’s count. Review only.</p>
+          <ul className="divide-y">{earlier.items.map(v => <li key={v.id} className="py-2">
+            <strong>#{v.token_number ?? '—'} · {v.department}</strong>
+            <div>{displayTime(v, true)} IST · {v.doctor_name || 'Doctor unavailable'}</div>
+          </li>)}</ul>
+          {earlier.total > 5 && <div className="flex items-center justify-between">
+            <button className="clinical-button" disabled={page === 1} onClick={() => setPage(page - 1)}>Previous</button>
+            Page {page} of {Math.ceil(earlier.total / 5)}
+            <button className="clinical-button" disabled={page * 5 >= earlier.total} onClick={() => setPage(page + 1)}>Next</button>
+          </div>}
+        </details>}
       </section>
 
       <section className="space-y-3" aria-labelledby="dashboard-shortcuts-title">

@@ -33,7 +33,17 @@ async function run(browser, width, role) {
     const respond=json=>route.fulfill({json});
     if(key==='/auth/me')return respond({id:'synthetic',hospital_id:'pilot',full_name:'Test Staff',role,is_active:true});
     if(key==='/abdm/status')return respond({integration_enabled:false});
-    if(key==='/encounters/')return respond({items,total:items.length});
+    if(key==='/encounters/'){
+      const scope=url.searchParams.get('waiting_scope');
+      if(scope){
+        const earlier=scope==='earlier';
+        const second=url.searchParams.get('page')==='2';
+        const row={...visit,token_number:earlier?(second?91:90):51,
+          check_in_time:earlier?'2026-12-21T03:00:00Z':new Date().toISOString(),opd_wait_minutes:earlier?7318:3};
+        return respond({items:[row],total:earlier?6:1});
+      }
+      return respond({items,total:items.length});
+    }
     if(key==='/patients/')return respond({items:[],total:0});
     if(key==='/appointments/')return respond({has_more:false,items:[{
       encounter_id:'booked',doctor_id:'prior',doctor_name:'Dr Previous Assignment',patient_name:'Test Patient',
@@ -54,6 +64,16 @@ async function run(browser, width, role) {
     assert.doesNotMatch(await table.innerText(),/Previous Assignment|doctor-c/);
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
     if(width<500) assert.ok(await cell(51).evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  }
+  if(role==='HOSPITAL_ADMIN'){
+    await page.goto(origin+'/');
+    await page.getByText('Longest wait · 3 min').waitFor();
+    const panel=page.locator('details').filter({hasText:'Earlier OPD check-ins'});
+    await panel.locator('summary').click();
+    await panel.getByText(/#90/).waitFor();
+    await panel.getByRole('button',{name:'Next'}).click();
+    await panel.getByText(/#91/).waitFor();
+    assert.doesNotMatch(await page.locator('body').innerText(),/7318/);
   }
   assert.deepEqual(errors,[]);
   await page.close();

@@ -1,8 +1,10 @@
 """Mounted, restricted-role journeys using the disposable MVP runner."""
 import os
+from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid4
 
+import asyncpg
 import pytest
 from app.abdm.client import ABDMClient
 from app.core.config import get_settings
@@ -151,3 +153,43 @@ async def test_two_hospital_consultations_and_collections_without_abdm(monkeypat
             await call(client, "POST", "/api/v1/auth/logout")
             await call(client, "GET", "/api/v1/auth/me", status=401)
         assert not gateway_calls
+
+
+async def test_opd_waiting_day_boundary_and_isolation():
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="http://test") as admin,
+        AsyncClient(transport=transport, base_url="http://test") as doctor,
+        AsyncClient(transport=transport, base_url="http://test") as outsider,
+    ):
+        await tenant(admin)
+        await tenant(outsider)
+        assigned = await invite(admin, doctor, "DOCTOR")
+        _, visit = await setup_visit(admin, assigned)
+        base = "/api/v1/encounters/"
+        today = base + "?waiting_scope=today"
+        earlier = base + "?waiting_scope=earlier"
+        owner = await asyncpg.connect(OWNER)
+        try:
+            midnight = await owner.fetchval(
+                "SELECT date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata'"
+            )
+
+            for offset, included in [(-1, earlier), (0, today), (86400, None)]:
+                await owner.execute("UPDATE encounters SET check_in_time=$1 WHERE id=$2",
+                                    midnight + timedelta(seconds=offset), visit["id"])
+                for path in (today, earlier):
+                    result = await call(admin, "GET", path)
+                    assert result["total"] == len(result["items"]) == int(path == included)
+                    assert (await call(outsider, "GET", path))["total"] == 0
+                assert (await call(admin, "GET", base))["items"][0]["status"] == "CHECKED_IN"
+            await owner.execute("UPDATE encounters SET check_in_time=now() WHERE id=$1", visit["id"])
+            await call(doctor, "POST", base + visit["id"] + "/start")
+            assert (await call(admin, "GET", today))["total"] == 0
+            await owner.execute("UPDATE encounters SET check_in_time=$1 WHERE id=$2",
+                                midnight - timedelta(seconds=1), visit["id"])
+            assert (await call(admin, "GET", earlier))["total"] == 0
+            assert (await call(admin, "GET", base))["items"][0]["status"] == "IN_PROGRESS"
+            await call(admin, "GET", base + "?waiting_scope=invalid", status=422)
+        finally:
+            await owner.close()

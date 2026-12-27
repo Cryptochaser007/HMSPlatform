@@ -129,3 +129,9 @@ The reviewer confirmed department filtering and issued a synthetic walk-in token
 - Display the nursing handover timestamp in IST.
 - Show elapsed consultation time from the recorded start time. Refreshing or resuming must not reset the timer.
 - Verify the same patient, badge and handover time after starting, refreshing and resuming a synthetic visit. Confirm visits without a nursing handover remain accessible without a misleading badge or timestamp.
+
+## Phase E - OPD tokens across IST dates
+
+Implemented for Pilot review on hms-cura/opd-stale-tokens. The dashboard counts checked-in OPD visits for today in IST. Admin and Front Desk can review earlier waiting entries separately. Existing encounters stay intact, including overnight consultations. The EMR avoids auto-selecting a prior-day waiting visit on open. No automatic cancellation, token reissue, billing change or migration.
+
+ABDM impact review against 78d446e: only encounter list filtering and local presentation changed. No change to identity, consent, Gateway, M1-M4, FHIR or external exchange. Isolated regression passed 212 backend tests, 20 frontend tests and desktop/mobile queue checks. No live integration testing.

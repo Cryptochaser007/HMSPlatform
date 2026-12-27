@@ -142,7 +142,7 @@ export const encountersApi = {
     const res = await api.get('/encounters/assignable-doctors');
     return res.data;
   },
-  list: async (params?: { doctor_id?: string; status_filter?: string; encounter_type?: string; target_date?: string; page_size?: number }): Promise<{ items: Encounter[]; total: number }> => {
+  list: async (params?: { waiting_scope?: 'today' | 'earlier'; page?: number; doctor_id?: string; status_filter?: string; encounter_type?: string; target_date?: string; page_size?: number }): Promise<{ items: Encounter[]; total: number }> => {
     const res = await api.get('/encounters/', { params: { page_size: 50, ...params } });
     return res.data;
   },
