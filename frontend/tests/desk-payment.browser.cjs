@@ -5,6 +5,7 @@ const path = require('node:path');
 
 
 async function run(browser,width) {
+  let active=true;
   const origin='https://staff.invalid';
   const page=await browser.newPage({viewport:{width,height:850},serviceWorkers:'block'});
   page.setDefaultTimeout(6000);
@@ -17,7 +18,13 @@ async function run(browser,width) {
     const send=json=>route.fulfill({json});
 
     if(p.endsWith('/auth/me'))return send({id:role,role,full_name:'Synthetic',hospital_id:'test'});
-    if(p.endsWith('/staff'))return send([{id:'desk',category:'FRONT_DESK',full_name:'Test Desk',has_account:true,is_active:true,...flags}]);
+    if(p.endsWith('/staff'))return send([{id:'desk',category:'FRONT_DESK',full_name:'Test Desk',has_account:true,is_active:active,...flags}]);
+    if(p.endsWith('/staff/desk/account')){
+      const body=req.postDataJSON();
+      active=body.action==='reactivate';
+      if(active) flags=body.cashier_review;
+      return send({action:body.action});
+    }
     if(p.endsWith('/staff/desk/cashier')){flags=req.postDataJSON();return send(flags)}
     if(p.endsWith('/cashier/access'))return send(flags);
     if(p.endsWith('/appointments/filters'))return send({options:[]});
@@ -41,6 +48,31 @@ async function run(browser,width) {
   await collect.check();
   await button('Save cashier permissions').click();
   await page.getByText(/Cashier permissions saved/).waitFor();
+  assert.deepEqual(flags,{desk_collect:true,desk_print:false});
+  await button('Manage login').click();
+  const passwords=page.locator('dialog input[type=password]');
+  assert.equal(await passwords.count(),0);
+  await button('Reset password').click();
+  await passwords.first().fill('TemporaryExample2!');
+  await button('Cancel').click();
+  await button('Reset password').click();
+  assert.equal(await passwords.first().inputValue(),'');
+  await page.keyboard.press('Escape');
+  await button('Manage login').click();
+  await button('Deactivate').click();
+  await page.getByText(/Login deactivated/).waitFor();
+  await button('Manage login').waitFor({state:'hidden'});
+  await page.getByLabel('Account status').selectOption('Inactive');
+  await button('Manage login').click();
+  assert.equal(await collect.count(),0);
+  await button('Review & reactivate').click();
+  assert.equal(await collect.isChecked(),false);
+  await button('Confirm reactivation').click();
+  assert.equal(active,false);
+  await page.getByLabel(/I reviewed access/).check();
+  await collect.check();
+  await button('Confirm reactivation').click();
+  await page.getByText(/Login reactivated/).waitFor();
   assert.deepEqual(flags,{desk_collect:true,desk_print:false});
   role='FRONT_DESK';
   await page.goto(origin+'/appointments');

@@ -1,7 +1,7 @@
 import { PasswordRules, passwordPolicy } from '../components/PasswordRules';
 import { EmptyState, Skeleton, StatusPill } from '../components/ui/ClinicalUI';
 import { AppointmentSettings } from '../components/appointments/AppointmentSettings';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import api, { departmentApi } from '../services/api';
@@ -44,7 +44,7 @@ function Roster() {
   const [filter, setFilter] = useState('');
   const [search, setSearch] = useState('');
   const [unit, setUnit] = useState('');
-  const [state, setState] = useState('');
+  const [state, setState] = useState('current');
   const [editor, setEditor] = useState<Member | 'new' | null>(null);
   const [category, setCategory] = useState<Category>('DOCTOR');
   const [loading, setLoading] = useState(true);
@@ -109,12 +109,12 @@ function Roster() {
   const query = search.trim().toLowerCase();
   const visible = rows.filter(m =>
     (!filter || m.category === filter) &&
-    (!state || accountStatus(m) === state) &&
+    (state==='current' ? accountStatus(m)!=='Inactive' : !state || accountStatus(m) === state) &&
     (!unit || m.department === unit) &&
     (!query || [m.full_name, m.staff_code, m.email].some(v=>v?.toLowerCase().includes(query))));
   const review = (m: Member) => m.category !== 'DOCTOR' && !!m.department &&
     departments.includes(m.department) && !assignments[m.category]?.includes(m.department);
-  const showSchedules = !account && (editor ? category === 'DOCTOR' : filter === 'DOCTOR');
+  const showSchedules = (editor ? category === 'DOCTOR' : filter === 'DOCTOR');
   const needsUnit = category === 'NURSE' || category === 'WARD_ATTENDANT';
   const options = Object.entries(categories).map(([key, label]) => <option key={key} value={key}>{label}</option>);
   const input = 'clinical-field';
@@ -123,59 +123,18 @@ function Roster() {
       <h2 className="text-2xl font-bold">Doctors &amp; Staff</h2>
       <button className="clinical-primary" disabled={busy} onClick={() => open('new')}>Add staff member</button>
     </header>
-    {!editor && !account && <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4" aria-label="All hospital staff">
+    {!editor && <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4" aria-label="All hospital staff">
       {['Total staff','Active','Inactive','Directory only'].map(label=>
         <div className="clinical-surface px-4 py-3" key={label}>
           <dt className="text-sm text-slate-600">{label}</dt>
           <dd className="text-xl font-semibold tabular-nums">{loading?'...':label==='Total staff'?rows.length:rows.filter(m=>accountStatus(m)===label).length}</dd>
         </div>)}
     </dl>}
-    {!editor && !account && !filter && <button className="clinical-button" onClick={()=>setFilter('DOCTOR')}>View doctors and schedules</button>}
+    {!editor && !filter && <button className="clinical-button" onClick={()=>setFilter('DOCTOR')}>View doctors and schedules</button>}
     {showSchedules && <AppointmentSettings />}
     {message && <p role="status">{message}</p>}
-    {account?.category==='FRONT_DESK' && <form key={'access-'+account.id} className="clinical-surface space-y-3 p-4" onSubmit={async event=>{
-      event.preventDefault();
-      const values=new FormData(event.currentTarget);
-      if (busy || !window.confirm('Save cashier permissions for '+account.full_name+' ('+account.email+')?')) return;
-      setBusy(true);
-      try {
-        await api.put('/staff/'+account.id+'/cashier',{desk_collect:values.has('collect'),desk_print:values.has('print')});
-        manage(null); setMessage('Cashier permissions saved. Refresh Appointments & Visits to update the controls.'); await load();
-      } catch {setMessage('Unable to change cashier permissions. Refresh and retry.');}
-      finally {setBusy(false);}
-    }}>
-      <h3>Front Desk cashier access · {account.full_name}</h3>
-      <p>OPD only. Refunds, discounts, settings and financial reports stay restricted.</p>
-      <label className="flex items-center gap-2"><input type="checkbox" name="collect" defaultChecked={account.desk_collect}/>Collect payments and see own daily receipts total</label>
-      <label className="flex items-center gap-2"><input type="checkbox" name="print" defaultChecked={account.desk_print}/>Print invoices and receipts</label>
-      <button className="clinical-primary" disabled={busy}>Save cashier permissions</button>
-    </form>}
-    {account && <form key={account.id} className="clinical-surface space-y-3 p-4" onSubmit={async e=>{
-      e.preventDefault();
-      const data = new FormData(e.currentTarget);
-      const action = (e.nativeEvent as SubmitEvent).submitter?.getAttribute('value');
-      if (!action || busy) return;
-      const password = String(data.get('password') || '');
-      if (action==='reset' && (!passwordPolicy(password).valid || password!==data.get('confirm'))) {
-        setMessage('Enter matching passwords that meet the requirements.'); return;
-      }
-      if (!window.confirm(action+' login for '+account.full_name+' ('+account.email+')?')) return;
-      setBusy(true);
-      try {
-        await api.put('/staff/'+account.id+'/account',{action,...(action==='reset'?{password}:{})});
-        manage(null); setMessage('Login updated.'); await load();
-      } catch { setMessage('Could not update login. Refresh the directory and retry.'); }
-      finally { setBusy(false); }
-    }}>
-      <h3>Manage login · {account.full_name} · {account.email}</h3>
-      <InitialPassword label="New password"/>
-      <label>Confirm password<input type="password" name="confirm" autoComplete="new-password" className={input}/></label>
-      <div className="flex flex-wrap gap-2">
-        <button disabled={busy} value="reset" className="clinical-primary">Reset password</button>
-        <button disabled={busy} formNoValidate value={account.is_active?'deactivate':'reactivate'} className="clinical-button">{account.is_active?'Deactivate':'Reactivate'}</button>
-        <button disabled={busy} type="button" onClick={()=>manage(null)}>Cancel</button>
-      </div>
-    </form>}
+    {account && <AccountDrawer key={account.id} member={account} close={()=>manage(null)}
+      saved={msg=>{manage(null);setMessage(msg);void load()}}/>}
     {editor && <form key={editing?.id || 'new'} onSubmit={save} onChange={e=>{
       const values = new FormData(e.currentTarget);
       setDraftUnit(String(values.get('department') || ''));
@@ -228,7 +187,7 @@ function Roster() {
     <label>Department or unit<select className={input} value={unit} onChange={e=>setUnit(e.target.value)}>
       <option value="">All assignments</option>{units.map(v=><option key={v}>{v}</option>)}</select></label>
     <label>Account status<select className={input} value={state} onChange={e=>setState(e.target.value)}>
-      <option value="">All accounts</option>{['Active','Inactive','Directory only'].map(v=><option key={v}>{v}</option>)}</select></label>
+      <option value="current">Current staff</option><option value="">All accounts</option>{['Active','Inactive','Directory only'].map(v=><option key={v}>{v}</option>)}</select></label>
     <div className="col-span-full flex items-center justify-between text-sm">
       <span aria-live="polite">{visible.length} of {rows.length} staff</span>
       <button className="font-semibold text-sky-800" onClick={()=>{setSearch('');setFilter('');setUnit('');setState('')}}>Clear filters</button>
@@ -239,6 +198,7 @@ function Roster() {
       <tbody>{visible.map(m => <tr key={m.id} className="border-t">
         <td className="p-3">{m.full_name}</td><td>{categories[m.category]}</td><td>{m.staff_code ?? 'Awaiting ID'}</td>
         <td>{m.department ?? 'Unassigned'}{review(m) && <small className="block text-amber-800">Review assignment</small>}</td><td><StatusPill tone={m.has_account && m.is_active ? 'positive' : 'neutral'}>{accountStatus(m)}</StatusPill>
+          {m.category==='FRONT_DESK' && m.has_account && m.is_active && <div className="text-xs font-medium text-sky-800">{[m.desk_collect && 'Collect',m.desk_print && 'Print'].filter(Boolean).join(' · ') || 'Reception only'}</div>}
           {m.has_account && <div className="max-w-56 break-words text-sm text-slate-600">{m.email}</div>}
         </td>
         <td>{!m.has_account ? 'N/A' : m.last_login ? new Date(m.last_login).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'short'}) : 'Never signed in'}</td>
@@ -257,4 +217,84 @@ function InitialPassword({label='Initial password'}:{label?:string}) {
       autoComplete="new-password" required /></label>
     <PasswordRules password={password}/>
   </div>;
+}
+
+function AccountDrawer({member:m,close,saved}:{member:Member;close:()=>void;saved:(message:string)=>void}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [mode,setMode] = useState<'main'|'reset'|'review'>('main');
+  const [busy,setBusy] = useState(false);
+  const [error,setError] = useState('');
+  const desk = m.category==='FRONT_DESK';
+  const review = mode==='review';
+  useEffect(()=>{
+    const el=dialog.current!;
+    el.showModal();
+    return ()=>el.close();
+  },[]);
+  function back(){setMode('main');setError('')}
+  async function submit(e:FormEvent<HTMLFormElement>){
+    e.preventDefault();
+    const action=(e.nativeEvent as SubmitEvent).submitter?.getAttribute('value');
+    if(!action || busy)return;
+    const fields=new FormData(e.currentTarget);
+    const password=String(fields.get('password')||'');
+    if(action==='reset' && (!passwordPolicy(password).valid || password!==fields.get('confirm'))){
+      setError('Enter matching passwords that meet all requirements.');return;
+    }
+    const rights={desk_collect:fields.has('collect'),desk_print:fields.has('print')};
+    const titles:Record<string,string>={cashier:'Save cashier permissions',reset:'Reset password',deactivate:'Deactivate login and end active sessions',reactivate:'Reactivate login'};
+    const details=desk && action==='reactivate' ? '\nCollect payments: '+(rights.desk_collect?'Yes':'No')+' · Print: '+(rights.desk_print?'Yes':'No') : '';
+    if(!window.confirm(titles[action]+' for '+m.full_name+' ('+m.email+')?'+details))return;
+    setBusy(true);setError('');
+    try{
+      const path='/staff/'+m.id;
+      if(action==='cashier') await api.put(path+'/cashier',rights);
+      else await api.put(path+'/account',{action,...(action==='reset'?{password}:{}),...(desk && action==='reactivate'?{cashier_review:rights}:{})});
+      const messages:Record<string,string>={cashier:'Cashier permissions saved. Refresh Appointments & Visits.',reset:'Password reset. Previous sessions ended.',deactivate:'Login deactivated. Find this account under Inactive.',reactivate:'Login reactivated. The employee can sign in again.'};
+      saved(messages[action]);
+    }catch{setError('Update failed. Close this panel and refresh the directory before retrying.')}
+    finally{setBusy(false)}
+  }
+  return <dialog ref={dialog} aria-labelledby="login-title" onCancel={e=>{e.preventDefault();if(!busy)close()}}
+    className="fixed inset-y-0 left-auto right-0 m-0 h-dvh max-h-none w-full max-w-md overflow-y-auto bg-white text-slate-900 shadow-2xl backdrop:bg-slate-950/40">
+    <header className="flex items-center justify-between border-b p-5">
+      <h2 id="login-title" className="text-xl font-bold">Manage login</h2>
+      <button disabled={busy} className="clinical-button" onClick={close}>Close</button>
+    </header>
+    <div className="space-y-5 p-5">
+      <div className="space-y-1 rounded-xl bg-slate-50 p-4 text-sm">
+        <StatusPill tone={m.is_active?'positive':'neutral'}>{accountStatus(m)}</StatusPill>
+        <h3 className="text-lg font-semibold">{m.full_name}</h3>
+        <p>{categories[m.category]} · {m.department || 'Unassigned'} · {m.staff_code || 'Awaiting ID'}</p>
+        <p className="break-all">{m.email}</p>
+        <p className="text-slate-600">{m.last_login?'Last sign-in '+new Date(m.last_login).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST':'Never signed in'}</p>
+      </div>
+      {!m.is_active && <div className="rounded-xl bg-amber-50 p-4 text-sm text-amber-900">
+        Sign-in is disabled. Resetting the password leaves this account inactive.
+        {desk && <p className="mt-2">Suspended permissions · Collection {m.desk_collect?'on':'off'} · Printing {m.desk_print?'on':'off'}</p>}
+      </div>}
+      {mode==='reset' ? <form className="space-y-3" onSubmit={submit}>
+        <InitialPassword label="New password"/>
+        <label className="block">Confirm password<input required type="password" name="confirm" autoComplete="new-password" className="clinical-field"/></label>
+        <button disabled={busy} className="clinical-primary" value="reset">Save new password</button>
+        <button disabled={busy} type="button" className="ml-3" onClick={back}>Cancel</button>
+      </form> : <>
+        {desk && (m.is_active || review) && <form className="space-y-4 rounded-xl border border-sky-100 bg-sky-50 p-4" onSubmit={submit}>
+          <h3 className="font-semibold">{review?'Review cashier permissions':'OPD cashier access'}</h3>
+          <p className="text-sm">{review?'Choose which permissions to restore. Leave both unchecked for reception only.':'Refunds, discounts, settings and financial reports stay restricted.'}</p>
+          <label className="flex items-center gap-3"><input type="checkbox" name="collect" defaultChecked={!review && m.desk_collect}/>Collect payments and see own daily receipts total</label>
+          <label className="flex items-center gap-3"><input type="checkbox" name="print" defaultChecked={!review && m.desk_print}/>Print invoices and receipts</label>
+          {review && <label className="flex gap-3 border-t pt-3"><input type="checkbox" required/>I reviewed access for this employee</label>}
+          <button className="clinical-primary" disabled={busy} value={review?'reactivate':'cashier'}>{review?'Confirm reactivation':'Save cashier permissions'}</button>
+          {review && <button disabled={busy} className="ml-3" type="button" onClick={back}>Cancel</button>}
+        </form>}
+        {!review && <form className="flex flex-wrap gap-3 border-t pt-4" onSubmit={submit}>
+          <button type="button" disabled={busy} className="clinical-button" onClick={()=>{setError('');setMode('reset')}}>Reset password</button>
+          {!m.is_active && desk ? <button type="button" disabled={busy} className="clinical-primary" onClick={()=>{setError('');setMode('review')}}>Review & reactivate</button>
+            : <button disabled={busy} className="clinical-button" value={m.is_active?'deactivate':'reactivate'}>{m.is_active?'Deactivate':'Reactivate'}</button>}
+        </form>}
+      </>}
+      {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+    </div>
+  </dialog>
 }

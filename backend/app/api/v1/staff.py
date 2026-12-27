@@ -249,8 +249,15 @@ async def edit_staff(
         raise HTTPException(409, "Staff ID or account already in use") from exc
 
 
+class CashierAccess(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    desk_collect: bool
+    desk_print: bool
+
+
 class AccountChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    cashier_review: CashierAccess | None = None
     action: Literal["reset", "deactivate", "reactivate"]
     password: SecretStr | None = Field(default=None, repr=False)
 
@@ -262,11 +269,14 @@ async def manage_account(member_id: UUID, data: AccountChange,
         raise HTTPException(422, "Supply a password only for resets")
     params = {"id": member_id, "hid": user["hospital_id"]}
     row = (await db.execute(text("""
-        SELECT role::text AS category, is_active FROM public.users
+        SELECT role::text AS category, is_active, desk_collect, desk_print FROM public.users
         WHERE id=:id AND hospital_id=:hid AND NOT is_deleted FOR UPDATE
     """), params)).mappings().one_or_none()
     if not row or row["category"] not in LOGIN_ROLES | {"DOCTOR"}:
         raise HTTPException(404, "Staff account not found")
+    review = data.cashier_review
+    if (data.action == "reactivate" and row["category"] == "FRONT_DESK") != (review is not None):
+        raise HTTPException(422, "Review cashier permissions only when reactivating Front Desk staff")
     if data.password is not None:
         password = data.password.get_secret_value()
         validate_new_password(password)
@@ -279,22 +289,20 @@ async def manage_account(member_id: UUID, data: AccountChange,
         if active == row["is_active"]:
             raise HTTPException(409, "Account status has changed. Refresh and retry.")
         await db.execute(text("""
-            UPDATE public.users SET is_active=:active, tokens_valid_after=clock_timestamp()
+            UPDATE public.users SET is_active=:active,
+                desk_collect=:collect, desk_print=:print_access, tokens_valid_after=clock_timestamp()
             WHERE id=:id AND hospital_id=:hid
-        """), {**params, "active": active})
+        """), {**params, "active": active,
+               "collect": review.desk_collect if review else row["desk_collect"],
+               "print_access": review.desk_print if review else row["desk_print"]})
     await (await get_audit_logger()).log(
         db, user_id=user["user_id"], action=AuditAction.UPDATE, entity_type="StaffAccount",
-        entity_id=str(member_id), new_value={"operation": data.action},
+        entity_id=str(member_id), old_value={k: row[k] for k in ("is_active", "desk_collect", "desk_print")},
+        new_value={"operation": data.action, **(review.model_dump() if review else {})},
     )
     await (await security_redis()).delete(f"auth:session:{member_id}")
     return {"action": data.action}
 
-
-
-class CashierAccess(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    desk_collect: bool
-    desk_print: bool
 
 
 @router.put("/{member_id}/cashier")
@@ -302,11 +310,13 @@ async def cashier_access(member_id: UUID, data: CashierAccess,
                          user: dict = Depends(admin), db: AsyncSession = Depends(get_db)):
     params = {"id": member_id, "hid": user["hospital_id"], **data.model_dump()}
     previous = (await db.execute(text("""
-        SELECT desk_collect, desk_print FROM public.users
+        SELECT is_active, desk_collect, desk_print FROM public.users
         WHERE hospital_id=:hid AND id=:id AND role='FRONT_DESK' AND NOT is_deleted FOR UPDATE
     """), params)).mappings().one_or_none()
     if previous is None:
         raise HTTPException(404, "Front Desk account not found")
+    if not previous["is_active"]:
+        raise HTTPException(409, "Account inactive. Review permissions during reactivation.")
     await db.execute(text("""
         UPDATE public.users SET desk_collect=:desk_collect, desk_print=:desk_print
         WHERE hospital_id=:hid AND id=:id AND role='FRONT_DESK' AND NOT is_deleted

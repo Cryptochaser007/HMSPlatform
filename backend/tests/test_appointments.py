@@ -323,3 +323,15 @@ async def test_optional_cashier():
         await call(admin, "PUT", grant, {"desk_collect": False, "desk_print": False})
         await call(desk, "POST", path + "/print", query, 403)
         await call(desk, "POST", base + "/lookup", query, 403)
+
+        account = f"/api/v1/staff/{uid}/account"
+        await call(admin, "PUT", grant, flags)
+        await call(admin, "PUT", account, {"action": "deactivate"})
+        await call(admin, "PUT", grant, flags, 409)
+        await call(admin, "PUT", account, {"action": "reactivate"}, 422)
+        review = {"action": "reactivate", "cashier_review": {"desk_collect": False, "desk_print": True}}
+        await call(other, "PUT", account, review, 404)
+        await call(admin, "PUT", account, review)
+        await call(admin, "PUT", account, review, 409)
+        member = next(r for r in await call(admin, "GET", "/api/v1/staff") if r["id"] == uid)
+        assert member["is_active"] and member["desk_print"] and not member["desk_collect"]
