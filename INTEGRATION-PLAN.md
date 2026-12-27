@@ -1,5 +1,7 @@
 # HMSPlatform provider integration plan
 
+See the [current release review](docs/abdm/RELEASE-REVIEW.md) before planning upgrades.
+
 Reviewed 2026-12-14 (IST) against `5794a2dea73a96d3554678c5758d6564f1bf6498`. The assumed track is a private HMIS acting as HIP and HIU with registry integration. Confirm entity type and applicable cases with NHA before formal testing. PHR product milestones P1–P4 and payer integration are outside this review.
 
 ## Local review status

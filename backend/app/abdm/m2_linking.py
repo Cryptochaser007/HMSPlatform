@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import String, cast, select, text
+from sqlalchemy import String, and_, cast, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.abdm import m1_identity
@@ -79,12 +79,18 @@ async def contexts(db: AsyncSession, patient: Patient, refs: list[str] | None = 
         Prescription.signed_at.is_not(None), Prescription.is_deleted.is_(False),
         PrescriptionItem.hospital_id == hid, PrescriptionItem.is_deleted.is_(False),
     ).exists()
-    note = select(ClinicalNote.id).where(
+    # Match the exporter's latest finalized note. Optional local documentation
+    # must not advertise an empty consultation or fall back to an older note.
+    note = select(and_(
+        func.length(func.btrim(ClinicalNote.assessment)) > 0,
+        func.jsonb_typeof(ClinicalNote.icd_codes) == "array",
+        func.jsonb_typeof(ClinicalNote.icd_codes[0]) == "string",
+        func.length(func.btrim(ClinicalNote.icd_codes[0].astext)) > 0,
+    )).where(
         ClinicalNote.hospital_id == hid, ClinicalNote.encounter_id == Encounter.id,
         ClinicalNote.author_id == Encounter.doctor_id, ClinicalNote.finalized_at.is_not(None),
         ClinicalNote.is_deleted.is_(False), ClinicalNote.note_type == "SOAP",
-        ClinicalNote.assessment.is_not(None), ClinicalNote.icd_codes.is_not(None),
-    ).exists()
+    ).order_by(ClinicalNote.finalized_at.desc(), ClinicalNote.id).limit(1).scalar_subquery().is_(True)
     pending = select(Link.id).where(
         Link.hospital_id == hid, Link.care_context_ref == cast(Encounter.id, String),
         Link.status.in_(["PENDING", "LINKED"]), Link.is_deleted.is_(False),

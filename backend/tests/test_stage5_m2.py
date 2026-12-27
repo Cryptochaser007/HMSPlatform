@@ -287,3 +287,22 @@ def test_independent_recipient_and_tamper():
     assert json.loads(aes.decrypt(nonce[20:], blob, None)) == {"synthetic": True}
     with pytest.raises(InvalidTag):
         aes.decrypt(nonce[20:], blob[:-1] + bytes([blob[-1] ^ 1]), None)
+
+
+async def test_optional_soap_discovery_uses_latest_exportable_note(journey):
+    owner, send, sent, _, info, txn, visit, *_ = journey
+    for codes in ('[]', '["Z00.0"]'):
+        other = await owner.fetchval("""
+            INSERT INTO encounters(hospital_id,patient_id,doctor_id,encounter_type,status,department)
+            SELECT hospital_id,patient_id,doctor_id,'OPD','COMPLETED',department FROM encounters
+            WHERE id=$1 RETURNING id
+        """, visit)
+        await owner.execute("""
+            INSERT INTO clinical_notes(hospital_id,encounter_id,author_id,note_type,assessment,icd_codes,finalized_at)
+            SELECT hospital_id,id,doctor_id,'SOAP','Synthetic',$2::jsonb,now() FROM encounters WHERE id=$1
+        """, other, codes)
+    await send(DISCOVER, {"transactionId": txn, "patient": info}, 202)
+    groups = sent.await_args.kwargs["data"]["patient"]
+    assert {(g["hiType"], c["referenceNumber"]) for g in groups for c in g["careContexts"]} == {
+        ("OPConsultation", str(other)), ("Prescription", visit),
+    }

@@ -1,0 +1,42 @@
+name: ABDM regression
+on:
+  pull_request:
+  push:
+    branches: [main, develop, 'hms-cura/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: HMS and ABDM offline checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare disposable services and dependencies
+        run: |
+          python -m pip install -r backend/requirements.txt
+          docker pull postgres:17-alpine
+          docker pull redis:7-alpine
+      - name: Check provider test inventory and run full isolated suite
+        run: |
+          for suite in stage3_gateway stage4_m1 stage5_m2 stage6_m3 stage7_m4 abdm_prescription_export hip_callback_preflight mvp_regression stage1_security; do
+            test -s "backend/tests/test_${suite}.py"
+          done
+          python scripts/run_mvp_regression.py
+      - name: Check frontend permissions and build
+        working-directory: frontend
+        run: |
+          npm ci
+          node --test tests/mvp-access.test.cjs
+          npm run build
