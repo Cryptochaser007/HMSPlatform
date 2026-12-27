@@ -123,7 +123,13 @@ async def search_appointments(
 @router.post("/", status_code=201, dependencies=[Book])
 async def book(data: AppointmentBooking, user: Actor, db: Db) -> dict:
     try:
-        return visit_view(user, await appointment_service.book(db, user, data))
+        item = await appointment_service.book(db, user, data)
+        result = visit_view(user, item)
+        if user["role"] == Role.FRONT_DESK and data.payment_method:
+            from app.services.desk_access import access
+            await access(db, user, "desk_collect")
+            result["cash_change"] = item.get("cash_change")
+        return result
     except IntegrityError as exc:
         if getattr(exc.orig, "sqlstate", None) in {"23505", "23503"}:
             raise HTTPException(409, "The booking conflicts with another change. Refresh and try again") from None

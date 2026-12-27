@@ -277,3 +277,49 @@ async def test_private_online_request_and_encrypted_external_referrer():
             assert stored["name"].startswith("v1:") and stored["contact"].startswith("v1:")
         finally:
             await owner.close()
+
+
+
+async def test_optional_cashier():
+    def client():
+        return AsyncClient(transport=ASGITransport(app=app), base_url="https://test")
+
+    async with client() as admin, client() as doctor, client() as desk, client() as other:
+        await tenant(admin)
+        await tenant(other)
+        doc, dept, _, day = await setup_doctor(admin, doctor)
+        uid = (await invite(admin, desk, "FRONT_DESK"))["id"]
+        grant = f"/api/v1/staff/{uid}/cashier"
+        base = "/api/v1/cashier"
+        flags = {"desk_collect": True, "desk_print": False}
+        assert not (await call(desk, "GET", base + "/access"))["desk_collect"]
+        await call(desk, "PUT", grant, flags, 403)
+        await call(other, "PUT", grant, flags, 404)
+        await call(admin, "PUT", f"/api/v1/staff/{doc}/cashier", flags, 404)
+        data = booking(doc, dept, start(day, 10, 0), patient=synthetic_patient,
+                       payment_method="CASH", tender="100")
+        await call(desk, "POST", APPT + "/", data, 403)
+        await call(admin, "PUT", grant, flags)
+        visit = await call(desk, "POST", APPT + "/", data, 201)
+        query = {"uhid": visit["uhid"]}
+        bill = (await call(desk, "POST", base + "/lookup", query))[0]
+        assert Decimal(str(bill["due"])) > 0
+        path = base + "/" + bill["id"]
+        await call(desk, "POST", path + "/print", query, 403)
+        pay = dict(query, payment_method="UPI", amount=bill["due"], payment_id=str(uuid4()))
+        await call(desk, "POST", path + "/pay", dict(pay, uhid="unknown"), 404)
+        await call(desk, "POST", path + "/pay", dict(pay, payment_method="INSURANCE"), 422)
+        await call(desk, "POST", path + "/pay", dict(pay, amount="999.99"), 409)
+        receipt = await call(desk, "POST", path + "/pay", pay, 201)
+        assert await call(desk, "POST", path + "/pay", pay, 201) == receipt
+        assert (await call(desk, "GET", base + "/access"))["today"]["receipts"] == 2
+        await call(desk, "GET", BILLING + "/bills", status=403)
+        await call(admin, "PUT", grant, {"desk_print": True, "desk_collect": False})
+        await call(desk, "POST", path + "/pay", pay, 403)
+        item = (await call(desk, "POST", base + "/lookup", query))[0]
+        assert Decimal(str(item["due"])) == 0
+        for suffix in ("", "?receipt_id=" + item["receipts"][0]["id"]):
+            assert (await desk.post(path + "/print" + suffix, json=query)).content.startswith(b"%PDF-")
+        await call(admin, "PUT", grant, {"desk_collect": False, "desk_print": False})
+        await call(desk, "POST", path + "/print", query, 403)
+        await call(desk, "POST", base + "/lookup", query, 403)

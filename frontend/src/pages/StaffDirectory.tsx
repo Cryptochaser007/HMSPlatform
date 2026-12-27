@@ -26,7 +26,7 @@ const assignments: Record<Exclude<Category,'DOCTOR'>, string[]> = {
 
 type Member = {
   id: string; full_name: string; staff_code: string | null; category: Category;
-  department: string | null; has_account: boolean; email?: string; last_login?: string; is_active: boolean;
+  department: string | null; desk_collect?: boolean; desk_print?: boolean; has_account: boolean; email?: string; last_login?: string; is_active: boolean;
 };
 
 function accountStatus(m: Member) {
@@ -133,6 +133,23 @@ function Roster() {
     {!editor && !account && !filter && <button className="clinical-button" onClick={()=>setFilter('DOCTOR')}>View doctors and schedules</button>}
     {showSchedules && <AppointmentSettings />}
     {message && <p role="status">{message}</p>}
+    {account?.category==='FRONT_DESK' && <form key={'access-'+account.id} className="clinical-surface space-y-3 p-4" onSubmit={async event=>{
+      event.preventDefault();
+      const values=new FormData(event.currentTarget);
+      if (busy || !window.confirm('Save cashier permissions for '+account.full_name+' ('+account.email+')?')) return;
+      setBusy(true);
+      try {
+        await api.put('/staff/'+account.id+'/cashier',{desk_collect:values.has('collect'),desk_print:values.has('print')});
+        manage(null); setMessage('Cashier permissions saved. Refresh Appointments & Visits to update the controls.'); await load();
+      } catch {setMessage('Unable to change cashier permissions. Refresh and retry.');}
+      finally {setBusy(false);}
+    }}>
+      <h3>Front Desk cashier access · {account.full_name}</h3>
+      <p>OPD only. Refunds, discounts, settings and financial reports stay restricted.</p>
+      <label className="flex items-center gap-2"><input type="checkbox" name="collect" defaultChecked={account.desk_collect}/>Collect payments and see own daily receipts total</label>
+      <label className="flex items-center gap-2"><input type="checkbox" name="print" defaultChecked={account.desk_print}/>Print invoices and receipts</label>
+      <button className="clinical-primary" disabled={busy}>Save cashier permissions</button>
+    </form>}
     {account && <form key={account.id} className="clinical-surface space-y-3 p-4" onSubmit={async e=>{
       e.preventDefault();
       const data = new FormData(e.currentTarget);

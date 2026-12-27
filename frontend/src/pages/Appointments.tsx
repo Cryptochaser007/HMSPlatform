@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { DeskCashier, useDeskAccess } from '../components/appointments/DeskCashier';
 import { CalendarDays, Check, Clock3, Plus, Printer } from 'lucide-react';
 import { Link, Navigate, useSearchParams } from 'react-router-dom';
 import {
@@ -118,6 +119,7 @@ function Workspace({ role }: { role: string }) {
   const [noticeError, setNoticeError] = useState(false);
   const [pending, setPending] = useState<Appointment | null>(null);
   const [version, bump] = useState(0);
+  const [deskAccess, reloadDesk] = useDeskAccess(role);
   const canBook = bookingRoles.includes(role);
   const [day, setDay] = useState(() => opdDate());
   const [department, setDepartment] = useState('');
@@ -212,8 +214,11 @@ function Workspace({ role }: { role: string }) {
     {settingsError && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{settingsError}</p>}
     {notice && <p role={noticeError ? 'alert' : 'status'}
       className={noticeError ? 'rounded-lg bg-rose-50 p-3 text-sm text-rose-800' : 'rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800'}>{notice}</p>}
+    {role==='FRONT_DESK' && (deskAccess.desk_collect || deskAccess.desk_print) &&
+      <DeskCashier access={deskAccess} refresh={reloadDesk} key={tab}/>}
     {tab === 1 && canBook ? <BookingForm key={pending?.id || requested || 'new'} doctors={settings} source={pending}
-      requested={requested} role={role} onBooked={(item, printError) => {
+      requested={requested} role={role} deskPay={!!deskAccess.desk_collect} onBooked={(item, printError) => {
+        reloadDesk();
         switchTab(0); setDay(item.preferred_date); setDepartment(''); setDoctor(''); bump(v => v + 1);
         setNoticeError(printError);
         setNotice('Booked for ' + item.patient_name + (item.slot_start ? ' at ' + slotTime(item.slot_start) : '')
@@ -363,9 +368,9 @@ function InvitationPanel() {
   </details>;
 }
 
-function BookingForm({ doctors, source, requested, role, onBooked }: {
+function BookingForm({ deskPay, doctors, source, requested, role, onBooked }: {
   doctors: BookableDoctor[]; source: Appointment | null; requested: string | null;
-  role: string; onBooked: (item: Appointment, printError: boolean) => void;
+  deskPay: boolean; role: string; onBooked: (item: Appointment, printError: boolean) => void;
 }) {
   const abdmEnabled = useAbdmEnabled();
   const focus = useFocusGroup();
@@ -395,7 +400,7 @@ function BookingForm({ doctors, source, requested, role, onBooked }: {
   const item = doctors.find(value => value.id === doctor);
   const state = useSlots(doctor, day);
   const canDiscount = ['HOSPITAL_ADMIN','SUPER_ADMIN'].includes(role);
-  const canPay = canDiscount;
+  const canPay = canDiscount || deskPay;
   const departments = [...new Map(doctors.map(value => [value.department_id, value.department]))];
   const existingId = source?.patient_id || patient?.id;
   useEffect(() => {
@@ -465,7 +470,7 @@ function BookingForm({ doctors, source, requested, role, onBooked }: {
         ...(remarks.trim() ? { remarks: remarks.trim() } : {}),
         ...(discount && !waived ? { ['discount_' + discountType]: Number(discount) } : {}),
         ...(referrer ? { [external ? 'external_referrer_id' : 'internal_referrer_id']: referrer } : {}),
-        ...(method && total > 0 ? { payment_method: method, tender: Number(tender) } : {}),
+        ...(canPay && method && total > 0 ? { payment_method: method, tender: Number(tender) } : {}),
       });
       if (print && saved.bill_id) {
         try { await openInvoice(saved.bill_id, popup); }
@@ -589,7 +594,7 @@ function BookingForm({ doctors, source, requested, role, onBooked }: {
           {canPay && <div className="grid sm:grid-cols-2 gap-2">
             <label className="text-sm font-medium">Payment option
               <select className="clinical-field mt-1 w-full" value={method} disabled={total <= 0} onChange={e => setMethod(e.target.value)}>
-                <option value="">Pay later</option>{['CASH','UPI','CARD','NEFT','INSURANCE'].map(value => <option key={value}>{value}</option>)}
+                <option value="">Pay later</option>{(deskPay?['CASH','UPI','CARD']:['CASH','UPI','CARD','NEFT','INSURANCE']).map(value => <option key={value}>{value}</option>)}
               </select>
             </label>
             <label className="text-sm font-medium">Tender
@@ -604,7 +609,7 @@ function BookingForm({ doctors, source, requested, role, onBooked }: {
     </div>
     <footer className="sticky bottom-2 z-20 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-slate-200 bg-white p-3 shadow-lg">
       {error && <p role="alert" className="mr-auto text-sm font-medium text-rose-700">{error}</p>}
-      {canPay && <button type="submit" className="clinical-button" value="print" disabled={saving || !focus.selected}>
+      {canDiscount && <button type="submit" className="clinical-button" value="print" disabled={saving || !focus.selected}>
         <Printer className="h-4 w-4" aria-hidden /> Book &amp; print invoice
       </button>}
       <button type="submit" className="clinical-primary" disabled={saving || !focus.selected}>

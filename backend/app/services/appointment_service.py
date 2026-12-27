@@ -320,7 +320,13 @@ class AppointmentService:
             if data.free_visit and not configured_free:
                 enforce_discount(Decimal(100), elevated)
             if data.payment_method is not None:
-                require(actor, Permission.PAYMENT_RECEIVE)
+                if actor["role"] == Role.FRONT_DESK:
+                    from app.services.desk_access import access
+                    await access(db, actor, "desk_collect")
+                    if data.payment_method not in {"CASH", "CARD", "UPI"}:
+                        raise HTTPException(422, "Choose Cash, UPI or Card")
+                else:
+                    require(actor, Permission.PAYMENT_RECEIVE)
             if eligible and profile["followup_tariff_id"]:
                 followup = await one(db, """
                     SELECT service_code,service_name,unit_price,gst_percentage,hsn_sac_code FROM public.service_tariffs

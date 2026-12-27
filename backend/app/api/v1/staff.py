@@ -84,13 +84,13 @@ class StaffCreate(StaffEdit):
 # including when their hospital has not yet assigned an employee code.
 DIRECTORY = """
     SELECT u.id, u.full_name, u.role::text AS category, u.department, d.staff_code,
-           true AS has_account, u.is_active, u.email, u.last_login
+           true AS has_account, u.is_active, u.email, u.last_login, u.desk_collect, u.desk_print
       FROM public.users u LEFT JOIN public.staff_directory d
         ON d.hospital_id = u.hospital_id AND d.user_id = u.id
      WHERE u.hospital_id = :hid AND NOT u.is_deleted
        AND u.role::text NOT IN ('HOSPITAL_ADMIN','SUPER_ADMIN')
     UNION ALL
-    SELECT id, full_name, category, department, staff_code, false, true, NULL, NULL
+    SELECT id, full_name, category, department, staff_code, false, true, NULL, NULL, false, false
       FROM public.staff_directory
      WHERE hospital_id = :hid AND user_id IS NULL
 """
@@ -288,3 +288,31 @@ async def manage_account(member_id: UUID, data: AccountChange,
     )
     await (await security_redis()).delete(f"auth:session:{member_id}")
     return {"action": data.action}
+
+
+
+class CashierAccess(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    desk_collect: bool
+    desk_print: bool
+
+
+@router.put("/{member_id}/cashier")
+async def cashier_access(member_id: UUID, data: CashierAccess,
+                         user: dict = Depends(admin), db: AsyncSession = Depends(get_db)):
+    params = {"id": member_id, "hid": user["hospital_id"], **data.model_dump()}
+    previous = (await db.execute(text("""
+        SELECT desk_collect, desk_print FROM public.users
+        WHERE hospital_id=:hid AND id=:id AND role='FRONT_DESK' AND NOT is_deleted FOR UPDATE
+    """), params)).mappings().one_or_none()
+    if previous is None:
+        raise HTTPException(404, "Front Desk account not found")
+    await db.execute(text("""
+        UPDATE public.users SET desk_collect=:desk_collect, desk_print=:desk_print
+        WHERE hospital_id=:hid AND id=:id AND role='FRONT_DESK' AND NOT is_deleted
+    """), params)
+    await (await get_audit_logger()).log(
+        db, user_id=user["user_id"], action=AuditAction.UPDATE, entity_type="CashierAccess",
+        entity_id=str(member_id), old_value=dict(previous), new_value=data.model_dump(),
+    )
+    return data

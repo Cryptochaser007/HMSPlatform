@@ -10,6 +10,7 @@ from app.api.v1.abdm import router as abdm_router
 from app.api.v1.appointments import router as appointments_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.billing import router as billing_router
+from app.api.v1.cashier import router as cashier_router
 from app.api.v1.clinical import router as clinical_router
 from app.api.v1.encounters import router as encounters_router
 from app.api.v1.ipd import router as ipd_router
@@ -53,6 +54,7 @@ api_router.include_router(registry_router)
 
 # Billing & Financials
 api_router.include_router(billing_router)
+api_router.include_router(cashier_router)
 
 # Wards, Beds & Inpatient Admissions
 api_router.include_router(ward_router)
