@@ -279,3 +279,17 @@ async def test_staff_approval(auth_client):
         assert (await auth_client.post(BASE+"/", json=payload)).status_code == 422
     finally:
         await owner.close()
+
+
+
+async def test_generated_uhid_collision(auth_client, monkeypatch):
+    first = "UHID-" + uuid4().hex
+    second = "UHID-" + uuid4().hex
+    values = iter([first, first, second])
+    from importlib import import_module
+
+    monkeypatch.setattr(import_module("app.services.patient_service"), "generate_uhid", lambda: next(values))
+    for expected in (first, second):
+        response = await auth_client.post(BASE + "/", json=patient_data())
+        assert response.status_code == 201
+        assert response.json()["registration_number"] == expected

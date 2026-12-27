@@ -117,14 +117,27 @@ class PatientService:
         fields["notification_channels"] = list(dict.fromkeys(data.notification_channels or [])) if (
             fields["notifications_enabled"]
         ) else []
-        patient = Patient(
-            **fields, hospital_id=hospital, registration_number=generate_uhid(),
-            aadhaar_hash=hash_field(data.aadhaar_number) if data.aadhaar_number else None,
-        )
-        await apply_membership(db, patient, data, actor)
-        self.update_indexes(patient)
-        db.add(patient)
-        await self.flush_identifiers(db)
+        # Retry only a generated UHID collision, preserving the surrounding booking.
+        for attempt in range(5):
+            patient = Patient(
+                **fields, hospital_id=hospital, registration_number=generate_uhid(),
+                aadhaar_hash=hash_field(data.aadhaar_number) if data.aadhaar_number else None,
+            )
+            await apply_membership(db, patient, data, actor)
+            self.update_indexes(patient)
+            try:
+                async with db.begin_nested():
+                    db.add(patient)
+                    await db.flush()
+                break
+            except IntegrityError as exc:
+                if getattr(exc.orig, "sqlstate", None) != "23505":
+                    raise
+                constraint = getattr(getattr(exc.orig, "__cause__", None), "constraint_name", None)
+                if attempt == 4 or constraint not in {
+                    "patients_registration_number_key", "ix_patients_registration_number"
+                }:
+                    raise HTTPException(409, "A patient identifier is already in use") from None
         await effective_rates(db, [patient])
         return patient
 
