@@ -65,6 +65,7 @@ function Roster() {
 
   const [enableLogin, setEnableLogin] = useState(true);
   const editing = editor && editor !== 'new' ? editor : null;
+  const [activity,showActivity]=useState<Member|null>(null);
   const [employment,setEmployment]=useState<Member|null>(null);
   const [account, manage] = useState<Member | null>(null);
   const loginLabel = category === 'FRONT_DESK' ? 'Front Desk' : categories[category];
@@ -137,6 +138,9 @@ function Roster() {
     {!editor && !filter && <button className="clinical-button" onClick={()=>setFilter('DOCTOR')}>View doctors and schedules</button>}
     {showSchedules && <AppointmentSettings />}
     {message && <p role="status">{message}</p>}
+    {activity && <StaffActivity member={activity} close={()=>showActivity(null)} refresh={()=>{
+      showActivity(null);setMessage('Login email updated. Previous sessions ended.');void load();
+    }}/>}
     {employment && <EmploymentDialog member={employment} close={()=>setEmployment(null)}
       saved={msg=>{setEmployment(null);setMessage(msg);void load()}}/>}
     {account && <AccountDrawer key={account.id} member={account} close={()=>manage(null)}
@@ -220,6 +224,7 @@ function Roster() {
         </td>
         <td>{!m.has_account ? 'N/A' : m.last_login ? new Date(m.last_login).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'short'}) : 'Never signed in'}</td>
         <td>{!m.archived_at && <><button disabled={busy} className="min-h-11 rounded-lg px-2 text-sky-800 hover:bg-sky-50" onClick={() => open(m)}>Edit</button>{m.has_account && <button className="clinical-button" disabled={busy} onClick={()=>{setEditor(null);manage(m);setMessage('')}}>Manage login</button>}</>}
+          <button disabled={busy} className="clinical-button" onClick={()=>showActivity(m)}>Activity</button>
           <button disabled={busy} className="min-h-11 px-3 font-semibold text-sky-800" onClick={()=>{setEditor(null);setEmployment(m)}}>{m.archived_at?'Restore':'Archive'}</button></td>
       </tr>)}</tbody>
     </table></div>
@@ -372,5 +377,114 @@ function EmploymentDialog({member,close,saved}:{member:Member;close:()=>void;sav
         <button className="clinical-primary" disabled={busy}>{restore?'Confirm restoration':'Confirm archive'}</button>
       </div>
     </form>
+  </dialog>
+}
+
+type ActivityPage = {
+  items: {at:string; actor:string; label:string; detail:string}[];
+  more:boolean; last_failure:string|null; email_enabled:boolean;
+};
+
+function activityTime(value:string) {
+  return new Date(value).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'medium'})+' IST';
+}
+
+function StaffActivity({member,close,refresh}:{member:Member;close:()=>void;refresh:()=>void}){
+  const ref=useRef<HTMLDialogElement>(null);
+  const [history,setHistory]=useState<ActivityPage>();
+  const [page,setPage]=useState(1);
+  const [revision,reload]=useState(0);
+  const [busy,setBusy]=useState(false);
+  const [failed,setFailed]=useState(false);
+  const [notice,setNotice]=useState('');
+  const [emailMode,setEmailMode]=useState(false);
+  const [address,setAddress]=useState('');
+  const root='/staff/'+member.id;
+  const active=member.has_account && member.is_active && !member.archived_at;
+  useEffect(()=>{
+    const el=ref.current!;
+    el.showModal();
+    return ()=>el.close();
+  },[]);
+  useEffect(()=>{
+    let current=true;
+    setHistory(undefined);setFailed(false);
+    api.get<ActivityPage>(root+'/activity',{params:{page}}).then(({data})=>{
+      if(current)setHistory(data);
+    }).catch(()=>{if(current)setFailed(true)});
+    return ()=>{current=false};
+  },[page,revision,root]);
+  async function revoke(){
+    if(busy || !window.confirm('End all sessions for '+member.full_name+'? Unsaved changes may be lost. They can sign in again.'))return;
+    setBusy(true);setNotice('');
+    try{
+      await api.put(root+'/account',{action:'revoke'});
+      setPage(1);reload(n=>n+1);setNotice('Sessions ended. Login remains active.');
+    }catch{setNotice('Could not end sessions. Refresh and check the employee status.')}
+    finally{setBusy(false)}
+  }
+  async function changeEmail(event:FormEvent<HTMLFormElement>){
+    event.preventDefault();
+    const form=event.currentTarget;
+    const values=new FormData(form);
+    if(busy)return;
+    const email=address || String(values.get('email')).trim();
+    if(address && !window.confirm('Change the login email for '+member.full_name+' and end all sessions?'))return;
+    setBusy(true);setNotice('');
+    try{
+      await api.put(root+'/email',{email,password:values.get('password'),...(address?{code:values.get('code')}:{})});
+      form.reset();
+      if(address){refresh();return}
+      setAddress(email);setNotice('Code sent to the new address. It expires in 10 minutes. Re-enter your administrator password to confirm.');
+    }catch(err:any){
+      const detail=err.response?.data?.detail;
+      setNotice(typeof detail==='string'?detail:'Unable to update email. Check your details and retry.');
+    }finally{setBusy(false)}
+  }
+  return <dialog ref={ref} aria-labelledby="activity-heading" onCancel={e=>{e.preventDefault();if(!busy)close()}}
+    className="fixed inset-y-0 left-auto right-0 m-0 h-dvh max-h-none w-full max-w-lg overflow-y-auto bg-white text-slate-900 shadow-2xl backdrop:bg-slate-950/40">
+    <header className="sticky top-0 flex items-center justify-between gap-3 border-b bg-white p-5">
+      <div><h3 id="activity-heading" className="text-xl font-bold">Account activity</h3>
+        <p className="text-sm">{member.full_name} · {categories[member.category]}</p></div>
+      <button className="clinical-button" disabled={busy} onClick={close}>Close</button>
+    </header>
+    <div className="space-y-4 p-5">
+      <div className="space-y-2 rounded-xl bg-slate-50 p-4 text-sm">
+        <strong>{accountStatus(member)}</strong> · {member.staff_code || 'Awaiting ID'}
+        {member.has_account && <p>{member.last_login?'Last sign-in '+activityTime(member.last_login):'Never signed in'}</p>}
+        {history?.last_failure && <p className="rounded-lg bg-amber-50 p-2 text-amber-900">Latest failed sign-in within 24 hours · {activityTime(history.last_failure)}</p>}
+        {active && !emailMode && <div className="flex flex-wrap gap-2">
+          <button disabled={busy} className="clinical-button" onClick={revoke}>End all sessions</button>
+          {history?.email_enabled && <button className="clinical-button" disabled={busy} onClick={()=>{setEmailMode(true);setNotice('')}}>Change login email</button>}
+        </div>}
+        {active && history?.email_enabled && emailMode && <form key={address} onSubmit={changeEmail} className="space-y-3">
+          {address ? <><p className="break-all">{address}</p><label>Verification code<input required name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} className="clinical-field"/></label></> :
+            <label>New work email<input name="email" type="email" autoComplete="off" required className="clinical-field"/></label>}
+          <label>Your administrator password<input required name="password" type="password" autoComplete="current-password" className="clinical-field"/></label>
+          <button disabled={busy} className="clinical-primary">{address?'Verify and change':'Send verification code'}</button>
+          <button type="button" className="ml-3" disabled={busy} onClick={()=>{setEmailMode(false);setAddress('');setNotice('')}}>Cancel</button>
+        </form>}
+      </div>
+      {notice && <p role="status" className="text-sm text-sky-900">{notice}</p>}
+      <div className="flex items-center justify-between"><h4 className="font-semibold">History · newest first</h4>
+        <button className="clinical-button" disabled={busy} onClick={()=>{setPage(1);reload(n=>n+1)}}>Refresh</button>
+      </div>
+      {failed ? <p role="alert">History unavailable. Try Refresh.</p> : !history ? <Skeleton label="Loading activity"/> : <>
+        {!history.items.length && <EmptyState title="No recorded activity"/>}
+        <ol className="ml-2 border-l border-sky-200">
+          {history.items.map((item,i)=><li key={item.at+i} className="relative pb-5 pl-5 text-sm">
+            <span aria-hidden="true" className="absolute -left-1.5 top-1 h-3 w-3 rounded-full border-2 border-white bg-sky-700"/>
+            <p className="font-semibold">{item.label}</p>
+            {item.detail && <p className="text-sky-900">{item.detail}</p>}
+            <p className="text-slate-600">{item.actor} · {activityTime(item.at)}</p>
+          </li>)}
+        </ol>
+        {(page>1 || history.more) && <div className="flex items-center justify-between">
+          <button className="clinical-button" disabled={page===1} onClick={()=>setPage(page-1)}>Newer</button>
+          Page {page}
+          <button className="clinical-button" disabled={!history.more} onClick={()=>setPage(page+1)}>Older</button>
+        </div>}
+      </>}
+    </div>
   </dialog>
 }

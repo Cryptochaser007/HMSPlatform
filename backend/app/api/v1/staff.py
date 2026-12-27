@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -24,8 +24,15 @@ from app.core.credential_route import CredentialRoute
 from app.core.database import get_db
 from app.core.dependencies import RateLimiter
 from app.core.password_policy import validate_new_password
-from app.core.security import hash_password, require_roles, security_redis
+from app.core.security import (
+    hash_password,
+    is_demo_identity,
+    require_roles,
+    security_redis,
+    verify_password,
+)
 from app.schemas.user import UserCreate
+from app.services import staff_email
 from app.services.auth_service import auth_service
 from app.services.departments import canonical, doctor_department
 
@@ -329,7 +336,7 @@ class AccountChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reason: Literal["Leave", "Access suspended", "Role change", "Other"] | None = None
     cashier_review: CashierAccess | None = None
-    action: Literal["reset", "deactivate", "reactivate"]
+    action: Literal["revoke", "reset", "deactivate", "reactivate"]
     password: SecretStr | None = Field(default=None, repr=False)
 
 
@@ -353,7 +360,14 @@ async def manage_account(member_id: UUID, data: AccountChange,
     review = data.cashier_review
     if (data.action == "reactivate" and row["category"] == "FRONT_DESK") != (review is not None):
         raise HTTPException(422, "Review cashier permissions only when reactivating Front Desk staff")
-    if data.password is not None:
+    if data.action == "revoke":
+        if not row["is_active"]:
+            raise HTTPException(409, "Login already inactive")
+        await db.execute(text("""
+            UPDATE public.users SET tokens_valid_after=clock_timestamp()
+            WHERE id=:id AND hospital_id=:hid
+        """), params)
+    elif data.password is not None:
         password = data.password.get_secret_value()
         validate_new_password(password)
         await db.execute(text("""
@@ -407,3 +421,99 @@ async def cashier_access(member_id: UUID, data: CashierAccess,
         entity_id=str(member_id), old_value=dict(previous), new_value=data.model_dump(),
     )
     return data
+
+
+class EmailChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: EmailStr
+    password: SecretStr = Field(repr=False, max_length=256)
+    code: str | None = Field(default=None, pattern=r"^[0-9]{6}$", repr=False)
+
+
+@router.put("/{member_id}/email", dependencies=[Depends(RateLimiter(times=8, seconds=900))])
+async def change_email(member_id: UUID, data: EmailChange,
+                       user: dict = Depends(admin), db: AsyncSession = Depends(get_db)):
+    params = {"id": member_id, "hid": user["hospital_id"], "actor": user["user_id"]}
+    digest = await db.scalar(text("""
+        SELECT hashed_password FROM public.users WHERE id=:actor AND hospital_id=:hid
+          AND is_active AND NOT is_deleted AND role='HOSPITAL_ADMIN'
+    """), params)
+    if not digest or not verify_password(data.password.get_secret_value(), digest):
+        raise HTTPException(403, "Confirm your administrator password")
+    await lock_member(db, params)
+    row = (await db.execute(text("""
+        SELECT email, role::text AS category, is_active, tokens_valid_after FROM public.users
+        WHERE id=:id AND hospital_id=:hid AND NOT is_deleted FOR UPDATE
+    """), params)).mappings().one_or_none()
+    if not row or row["category"] not in LOGIN_ROLES | {"DOCTOR"}:
+        raise HTTPException(404, "Staff account not found")
+    address = str(data.email).lower().strip()
+    if not row["is_active"] or address == row["email"].lower() or is_demo_identity(address):
+        raise HTTPException(409, "Use a different work email for an active account")
+    context = f"{params['hid']}:{member_id}:{params['actor']}:{row['tokens_valid_after']}:{row['email']}"
+    if data.code is None:
+        await staff_email.send(context, address)
+        return {"sent": True}
+    await staff_email.consume(context, address, data.code)
+    try:
+        await db.execute(text("""
+            UPDATE public.users SET email=:email, tokens_valid_after=clock_timestamp()
+            WHERE hospital_id=:hid AND id=:id
+        """), {**params, "email": address})
+    except IntegrityError as exc:
+        if getattr(exc.orig, "sqlstate", None) == "23505":
+            raise HTTPException(409, "Email unavailable") from None
+        raise
+    await (await security_redis()).delete(f"auth:session:{member_id}")
+    await (await get_audit_logger()).log(
+        db, user_id=user["user_id"], action=AuditAction.UPDATE, entity_type="StaffAccount",
+        entity_id=str(member_id), new_value={"operation": "email_verified"},
+    )
+    return {"updated": True}
+
+
+@router.get("/{member_id}/activity")
+async def activity(member_id: UUID, page: int = Query(1, ge=1, le=100000),
+                   user: dict = Depends(admin), db: AsyncSession = Depends(get_db)):
+    params = {"hid": user["hospital_id"], "id": member_id, "offset": (page - 1) * 20}
+    member = (await db.execute(text(f"SELECT * FROM ({DIRECTORY}) AS roster WHERE id=:id"), params)).mappings().one_or_none()
+    if not member:
+        raise HTTPException(404, "Employee not found")
+    rows = (await db.execute(text("""
+        SELECT a.created_at, a.action::text AS action, a.entity_type, u.full_name AS actor,
+               a.new_value->>'operation' AS operation, a.new_value->>'action' AS employment,
+               a.new_value->>'reason' AS reason, a.new_value->>'separation_date' AS separation,
+               a.new_value->>'desk_collect' AS collect, a.new_value->>'desk_print' AS printing
+          FROM public.audit_logs a
+          LEFT JOIN public.users u ON u.id=a.user_id AND u.hospital_id=a.hospital_id
+         WHERE a.hospital_id=:hid AND a.entity_id=:id AND
+            (a.entity_type IN ('StaffMember','StaffEmployment','StaffAccount','CashierAccess')
+             OR (a.entity_type='User' AND a.action::text IN ('CREATE','LOGIN','LOGOUT')))
+         ORDER BY a.created_at DESC,a.id DESC LIMIT 21 OFFSET :offset
+    """), params)).mappings().all()
+    items = []
+    for r in rows[:20]:
+        labels = {
+            "User": {"LOGIN": "Signed in", "LOGOUT": "Signed out", "CREATE": "Login created"}.get(r["action"]),
+            "StaffMember": "Staff added" if r["action"] == "CREATE" else "Staff details updated",
+            "StaffAccount": {"deactivate": "Login deactivated", "reactivate": "Login reactivated",
+                             "reset": "Password reset", "revoke": "Sessions ended",
+                             "email_verified": "Login email verified and changed"}.get(r["operation"]),
+            "StaffEmployment": {"archive": "Employee archived", "restore": "Employee restored"}.get(r["employment"]),
+            "CashierAccess": "Cashier permissions changed",
+        }
+        detail = ""
+        if r["entity_type"] in {"StaffAccount", "StaffEmployment"}:
+            detail = " · ".join(x for x in [r["reason"], r["separation"]] if x)
+        if r["collect"] is not None and r["entity_type"] in {"StaffAccount", "CashierAccess"}:
+            detail = "Collection {} · Printing {}".format(
+                "on" if r["collect"] == "true" else "off", "on" if r["printing"] == "true" else "off")
+        items.append({"at": r["created_at"], "actor": r["actor"] or "System",
+                      "label": labels.get(r["entity_type"]) or "Account updated", "detail": detail})
+    last_failure = None
+    if member["has_account"]:
+        value = await (await security_redis()).get(f"auth:fail:{member['email'].lower()}:last_failed")
+        if value:
+            last_failure = datetime.fromisoformat(value.decode() if isinstance(value, bytes) else value)
+    return {"items": items, "more": len(rows) > 20, "last_failure": last_failure,
+            "email_enabled": staff_email.enabled()}

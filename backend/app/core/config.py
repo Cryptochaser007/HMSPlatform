@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     )
 
     # ── Application ──────────────────────────────────────────────────────
+    STAFF_EMAIL_CHANGES: bool = False
+    BREVO_API_KEY: str = Field(default="", repr=False)
+    BREVO_SENDER_EMAIL: str = ""
     APP_NAME: str = "HMS Platform"
     VERSION: str = "1.0.0"
     DEBUG: bool = False

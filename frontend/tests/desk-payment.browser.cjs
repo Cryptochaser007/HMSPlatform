@@ -5,6 +5,7 @@ const path = require('node:path');
 
 
 async function run(browser,width) {
+  let emailEnabled=false, emailUpdated=false;
   let archived=false;
   let active=true;
   const origin='https://staff.invalid';
@@ -20,6 +21,14 @@ async function run(browser,width) {
 
     if(p.endsWith('/auth/me'))return send({id:role,role,full_name:'Synthetic',hospital_id:'test'});
     if(p.endsWith('/staff'))return send([{id:'desk',category:'FRONT_DESK',full_name:'Test Desk',has_account:true,is_active:active,archived_at:archived?"2026-12-01":null,...flags}]);
+    if(p.endsWith('/staff/desk/email')){
+      const body=req.postDataJSON();
+      assert.equal(body.email,'new@example.org');
+      assert.ok(body.password);
+      if(body.code){assert.equal(body.code,'321456');emailUpdated=true}
+      return send({});
+    }
+    if(p.endsWith('/staff/desk/activity'))return send({items:[{label:'Signed in',actor:'Test Desk',at:'2026-12-01T00:00:00Z'}],more:false,email_enabled:emailEnabled});
     if(p.endsWith('/staff/desk/employment')){
       archived=req.postDataJSON().action==='archive';
       return send({});
@@ -47,6 +56,24 @@ async function run(browser,width) {
   });
   const button=name=>page.getByRole('button',{name,exact:true});
   await page.goto(origin+'/staff');
+  await button('Activity').click();
+  await page.getByText('Signed in',{exact:true}).waitFor();
+  await button('End all sessions').waitFor();
+  assert.equal(await button('Change login email').count(),0);
+  await button('Close').click();
+  emailEnabled=true;
+  await button('Activity').click();
+  await button('Change login email').click();
+  await page.getByLabel('New work email').fill('new@example.org');
+  await page.getByLabel('Your administrator password').fill('synthetic');
+  await button('Send verification code').click();
+  await page.getByLabel('Verification code',{exact:true}).fill('321456');
+  assert.equal(await page.getByLabel('Your administrator password').inputValue(),'');
+  await page.getByLabel('Your administrator password').fill('synthetic');
+  await button('Verify and change').click();
+  await page.getByText(/Login email updated/).waitFor();
+  assert.ok(emailUpdated);
+  emailEnabled=false;
   await button('Manage login').click();
   const collect=page.locator('[name=collect]');
   assert.equal(await collect.isChecked(),false);
@@ -80,6 +107,10 @@ async function run(browser,width) {
   await page.getByLabel('Account status').selectOption('Archived');
   await button('Restore').waitFor();
   assert.equal(await button('Manage login').count(),0);
+  await button('Activity').click();
+  await page.getByText('Signed in',{exact:true}).waitFor();
+  assert.equal(await button('End all sessions').count(),0);
+  await button('Close').click();
   await button('Restore').click();
   await button('Confirm restoration').click();
   await page.getByText(/Employee restored/).waitFor();
