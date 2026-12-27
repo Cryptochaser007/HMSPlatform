@@ -196,7 +196,10 @@ def main() -> int:
     parser.add_argument("--journey", action="store_true", help="Only run the two-hospital journey")
     parser.add_argument("--gateway", action="store_true", help="Only run the offline callback checks")
     parser.add_argument("--nrces-package", type=Path, help="Check against a local ndhm.in 6.5.0 package")
+    parser.add_argument("--coverage-xml", type=Path, help="Write backend coverage XML after a successful full run")
     args = parser.parse_args()
+    if args.coverage_xml and (args.gateway or args.journey):
+        parser.error("Coverage requires a full run")
     host = docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
     if not host.startswith(("unix://", "npipe:////./pipe/")) or os.environ.get("DOCKER_HOST"):
         raise RuntimeError("Use a local Docker context without DOCKER_HOST")
@@ -235,18 +238,28 @@ def main() -> int:
                 "stage7_m4", "stage6_m3", "stage5_m2", "stage4_m1", "stage3_gateway", "abdm_gateway_routing", "abdm_prescription_export",
                 "hip_callback_preflight", "m2_link_confirmation", "m1_mandatory",
             )]
+        coverage_args = []
+        if args.coverage_xml:
+            # Plugin auto-loading stays disabled in the isolated test process.
+            coverage_args = ["-p", "pytest_cov.plugin", "--cov=backend/app",
+                             "--cov-report=term", "--cov-report=xml:coverage.xml"]
         run = subprocess.run([
             sys.executable, "-c",
             "import sys; sys.hms_offline or sys.exit(2); import pytest; sys.exit(pytest.main(sys.argv[1:]))",
             "-p", "pytest_asyncio.plugin", "-p", "no:cacheprovider", "-q", "-ra", "--maxfail=4",
             "--tb=short", "--show-capture=no", "--junitxml=results.xml",
-            *targets,
+            *coverage_args, *targets,
         ], cwd=tmp, env=env, timeout=600, check=False)
         if run.returncode:
             return run.returncode
         cases = ET.parse(report).findall(".//testcase")
         if not cases or any(case.find("skipped") is not None for case in cases):
             raise RuntimeError("MVP baseline requires a nonempty run with zero skips")
+        if args.coverage_xml:
+            xml = Path(tmp) / "coverage.xml"
+            if int(ET.parse(xml).getroot().get("lines-covered", "0")) <= 0:
+                raise RuntimeError("Empty backend coverage report")
+            shutil.copyfile(xml, args.coverage_xml)
         return 0
 
 
