@@ -14,7 +14,7 @@ const categories = {
 type Category = keyof typeof categories;
 type Member = {
   id: string; full_name: string; staff_code: string | null; category: Category;
-  department: string | null; has_account: boolean; is_active: boolean;
+  department: string | null; has_account: boolean; email?: string; last_login?: string; is_active: boolean;
 };
 
 export function StaffDirectory() {
@@ -45,10 +45,12 @@ function Roster() {
 
   const [enableLogin, setEnableLogin] = useState(true);
   const editing = editor && editor !== 'new' ? editor : null;
-  const frontDesk = category === 'FRONT_DESK' && !editing?.has_account;
-  const showCredentials = (!editing && category === 'DOCTOR') || (frontDesk && enableLogin);
+  const [account, manage] = useState<Member | null>(null);
+  const loginLabel = category === 'FRONT_DESK' ? 'Front Desk' : categories[category];
+  const canProvision = ['NURSE','PHARMACIST','LAB_TECHNICIAN','RADIOLOGIST','BILLING_CLERK','FRONT_DESK'].includes(category) && !editing?.has_account;
+  const showCredentials = (!editing && category === 'DOCTOR') || (canProvision && enableLogin);
   function open(member: Member | 'new') {
-    setEnableLogin(member === 'new');
+    manage(null); setEnableLogin(member === 'new' && filter === 'FRONT_DESK');
     setCategory(member === 'new' ? (filter || 'DOCTOR') as Category : member.category);
     setEditor(member);
     setMessage('');
@@ -72,7 +74,7 @@ function Roster() {
       if (editing) await api.put('/staff/' + editing.id, payload);
       else await api.post('/staff', { ...payload, category });
       setEditor(null);
-      setMessage(frontDesk && enableLogin ? 'Front Desk account created. Use Staff sign-in.' : 'Staff details saved.');
+      setMessage(canProvision && enableLogin ? loginLabel + ' account created. Use Staff sign-in.' : 'Staff details saved.');
       await load();
     } catch (error: any) {
       const detail = error.response?.data?.detail;
@@ -90,31 +92,57 @@ function Roster() {
     </header>
     <AppointmentSettings />
     {message && <p role="status">{message}</p>}
+    {account && <form key={account.id} className="clinical-surface space-y-3 p-4" onSubmit={async e=>{
+      e.preventDefault();
+      const data = new FormData(e.currentTarget);
+      const action = (e.nativeEvent as SubmitEvent).submitter?.getAttribute('value');
+      if (!action || busy) return;
+      const password = String(data.get('password') || '');
+      if (action==='reset' && (!passwordPolicy(password).valid || password!==data.get('confirm'))) {
+        setMessage('Enter matching passwords that meet the requirements.'); return;
+      }
+      if (!window.confirm(action+' login for '+account.full_name+' ('+account.email+')?')) return;
+      setBusy(true);
+      try {
+        await api.put('/staff/'+account.id+'/account',{action,...(action==='reset'?{password}:{})});
+        manage(null); setMessage('Login updated.'); await load();
+      } catch { setMessage('Could not update login. Refresh the directory and retry.'); }
+      finally { setBusy(false); }
+    }}>
+      <h3>Manage login · {account.full_name} · {account.email}</h3>
+      <InitialPassword label="New password"/>
+      <label>Confirm password<input type="password" name="confirm" autoComplete="new-password" className={input}/></label>
+      <div className="flex flex-wrap gap-2">
+        <button disabled={busy} value="reset" className="clinical-primary">Reset password</button>
+        <button disabled={busy} formNoValidate value={account.is_active?'deactivate':'reactivate'} className="clinical-button">{account.is_active?'Deactivate':'Reactivate'}</button>
+        <button disabled={busy} type="button" onClick={()=>manage(null)}>Cancel</button>
+      </div>
+    </form>}
     {editor && <form key={editing?.id || 'new'} onSubmit={save} className="clinical-surface grid gap-3 p-4 sm:grid-cols-2">
-      <label>Category<select className={input} disabled={!!editing} value={category} onChange={e => { setCategory(e.target.value as Category); setEnableLogin(true); setMessage(''); }}>{options}</select></label>
+      <label>Category<select className={input} disabled={!!editing} value={category} onChange={e => { setCategory(e.target.value as Category); setEnableLogin(e.target.value === 'FRONT_DESK'); setMessage(''); }}>{options}</select></label>
       <label>Hospital staff ID<input className={input} name="staff_code" required maxLength={64} defaultValue={editing?.staff_code ?? ''} /></label>
       <label>Full name<input className={input} name="full_name" required minLength={2} maxLength={255} defaultValue={editing?.full_name} /></label>
       {category === 'DOCTOR' ? <label>Department (required)<select key={editing?.id || 'doctor'} className={input} name="department" required
         defaultValue={departments.includes(editing?.department ?? '') ? editing?.department ?? '' : ''}>
         <option value="">Choose a department</option>{departments.map(name => <option key={name}>{name}</option>)}
       </select></label> : <label>Department (optional)<input className={input} name="department" maxLength={100} defaultValue={editing?.department ?? ''} /></label>}
-      {frontDesk && <div className="rounded-xl border border-sky-200 bg-sky-50 p-4 sm:col-span-2">
+      {canProvision && <div className="rounded-xl border border-sky-200 bg-sky-50 p-4 sm:col-span-2">
         <label className="flex items-center gap-2 font-semibold text-sky-900">
           <input type="checkbox" className="h-5 w-5 accent-sky-700" checked={enableLogin}
             onChange={e=>{setEnableLogin(e.target.checked);setMessage('');}}/>
-          Enable Front Desk login
+          Enable {loginLabel} login
         </label>
         <p className="mt-1 text-sm text-slate-700">{enableLogin
-          ? 'This person will use Staff sign-in with Front Desk permissions.'
+          ? 'This person will use Staff sign-in with ' + loginLabel + ' permissions.'
           : 'Directory only. You can enable sign-in later by editing this entry.'}</p>
       </div>}
       {showCredentials && <fieldset key={category} className="min-w-0 space-y-3 sm:col-span-2">
-        <label className="block">{frontDesk ? 'Staff' : 'Doctor'} sign-in email
+        <label className="block">{canProvision ? 'Staff' : 'Doctor'} sign-in email
           <input className={input} type="email" name="email" autoComplete="off" required />
         </label>
         <InitialPassword />
       </fieldset>}
-      <div className="flex gap-4"><button className="clinical-primary" disabled={busy}>{frontDesk && enableLogin ? 'Save & create account' : 'Save'}</button>
+      <div className="flex gap-4"><button className="clinical-primary" disabled={busy}>{canProvision && enableLogin ? 'Save & create account' : 'Save'}</button>
         <button type="button" disabled={busy} onClick={() => setEditor(null)}>Cancel</button></div>
     </form>}
     <label className="block max-w-xs">View category<select className={input} value={filter} onChange={e => setFilter(e.target.value)}>
@@ -123,18 +151,20 @@ function Roster() {
       <thead className="bg-slate-50"><tr>{['Name','Category','Hospital staff ID','Department','Account',''].map(h => <th className="p-3" key={h}>{h}</th>)}</tr></thead>
       <tbody>{visible.map(m => <tr key={m.id} className="border-t">
         <td className="p-3">{m.full_name}</td><td>{categories[m.category]}</td><td>{m.staff_code ?? 'Awaiting ID'}</td>
-        <td>{m.department ?? '—'}</td><td><StatusPill tone={m.has_account && m.is_active ? 'positive' : 'neutral'}>{m.has_account ? (m.is_active ? 'Active' : 'Inactive') : 'Directory only'}</StatusPill></td>
-        <td><button disabled={busy} className="min-h-11 rounded-lg px-2 text-sky-800 hover:bg-sky-50" onClick={() => open(m)}>Edit</button></td>
+        <td>{m.department ?? '—'}</td><td><StatusPill tone={m.has_account && m.is_active ? 'positive' : 'neutral'}>{m.has_account ? (m.is_active ? 'Active' : 'Inactive') : 'Directory only'}</StatusPill>
+          {m.has_account && <><div>{m.email}</div><small>Last login {m.last_login ? new Date(m.last_login).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST' : 'not recorded'}</small></>}
+        </td>
+        <td><button disabled={busy} className="min-h-11 rounded-lg px-2 text-sky-800 hover:bg-sky-50" onClick={() => open(m)}>Edit</button>{m.has_account && <button className="clinical-button" disabled={busy} onClick={()=>{setEditor(null);manage(m);setMessage('')}}>Manage login</button>}</td>
       </tr>)}</tbody>
     </table></div>
     {loading ? <Skeleton label="Loading staff" /> : !visible.length && <EmptyState title="No staff listed in this view" />}
   </section>;
 }
 
-function InitialPassword() {
+function InitialPassword({label='Initial password'}:{label?:string}) {
   const [password, setPassword] = useState('');
   return <div className="space-y-2 sm:col-span-2">
-    <label>Initial password<input className="clinical-field" type="password" name="password"
+    <label>{label}<input className="clinical-field" type="password" name="password"
       value={password} onChange={e=>setPassword(e.target.value)} aria-describedby="password-rules"
       autoComplete="new-password" required /></label>
     <PasswordRules password={password}/>

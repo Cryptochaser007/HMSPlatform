@@ -149,6 +149,8 @@ async def report(db, first: date, last: date, interval: str = "day", eod: bool =
         gross_billed=billed,
         pending_receivables=sum(aging.values()),
         discounts=sum(r["discounts"] for r in daily)+sum(r["waived"] for r in departments),
+        patient_count=patients,
+        cohort_paid=paid,
         arpp=round(billed / patients, 2) if patients else 0,
         collection_rate=round(100 * paid / billed, 2) if billed else 0,
         aging=aging,

@@ -1,5 +1,5 @@
 import {BillingRange} from '../components/BillingRange'
-import {BillingReports,saveFile} from './BillingReports'
+import {BillingReports,saveFile,csvName} from './BillingReports'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { isAxiosError } from 'axios';
 import { useSearchParams } from 'react-router-dom';
@@ -13,7 +13,7 @@ const writable = ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'BILLING_CLERK'];
 const administrators = ['SUPER_ADMIN', 'HOSPITAL_ADMIN'];
 const visible = writable;
 const departments = ['OPD', 'IPD', 'LAB', 'PHARMACY', 'RADIOLOGY', 'PROCEDURE'];
-const statuses = ['PENDING', 'PARTIAL', 'PAID', 'REFUNDED', 'CANCELLED'];
+const statuses = ['OUTSTANDING', 'PENDING', 'PARTIAL', 'PAID', 'REFUNDED', 'CANCELLED'];
 const methods = ['CASH', 'CARD', 'UPI', 'NEFT', 'INSURANCE', 'CHEQUE'];
 const payerNames = ['SELF_PAY', 'INSURANCE_TPA', 'CORPORATE'];
 const categories = ['OPD_CONSULT', 'IPD_BED', 'LAB', 'RADIOLOGY', 'PROCEDURE', 'NURSING', 'CONSUMABLE'];
@@ -175,7 +175,7 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
   const dates=range.date_from&&range.date_to?range:undefined
   const [revision, setRevision] = useState(0);
   const [error, setError] = useState('');
-  const [view, setView] = useState<'queue' | 'tariffs' | 'receipts' | 'shift'>('queue');
+  const [view, setView] = useState<'queue' | 'tariffs' | 'receipts' | 'shift'>(params.get('view')==='shift'?'shift':params.get('view')==='receipts'?'receipts':'queue');
   const [tariffRevision, setTariffRevision] = useState(0);
 
   useEffect(() => {
@@ -234,7 +234,7 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
     </> : <>
       <div className="flex flex-wrap justify-between gap-2">
         <BillingRange initial={dates?'Custom Range':'All dates'} value={range} onChange={v=>{invoices.clear();update(v);setFilters({...filters,page:1})}}/>
-        <button className="clinical-button" onClick={()=>{const {page,...rest}=filters;void billingApi.exportCsv({...dates,...Object.fromEntries(Object.entries(rest).filter(([,v])=>v)),patient_id:requestedPatient||undefined}).then(b=>saveFile(b,'invoices.csv')).catch(()=>setError('Export failed. Try a smaller range.'))}}>Export CSV</button>
+        <button className="clinical-button" onClick={()=>{const {page,...rest}=filters;void billingApi.exportCsv({...dates,...Object.fromEntries(Object.entries(rest).filter(([,v])=>v)),patient_id:requestedPatient||undefined}).then(b=>saveFile(b,csvName('invoices',dates))).catch(()=>setError('Export failed. Try a smaller range.'))}}>Export Invoices CSV</button>
       </div>
       <section aria-label="Financial summary"  className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {metricCards.map(({ name, value }) => <FocusCard key={name} className="p-4 text-left"

@@ -117,6 +117,10 @@ async def test_billing_reports():
         assert (await call(admin, "GET", BILLING + "/bills?payment_method=CASH&" + dates))[
             "total"
         ] == 1
+        due = await call(admin, "GET", BILLING + "/bills?payment_status=OUTSTANDING&" + dates)
+        assert due["total"] == 2
+        assert sum(Decimal(row["balance_due"]) for row in due["items"]) == 160
+        assert {row["payment_status"] for row in due["items"]} == {"PARTIAL", "PENDING"}
         metrics = await call(admin, "GET", finance)
         assert (
             metrics["gross_billed"] == 200

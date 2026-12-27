@@ -21,6 +21,9 @@ type Shift = {
 };
 const currency = (value: number) =>
   Number(value).toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
+export function csvName(kind:string, range?:{date_from:string;date_to:string}) {
+  return kind + '_' + (range?.date_from && range.date_to ? range.date_from+'_to_'+range.date_to : 'all-dates') + '.csv';
+}
 export function saveFile(blob: Blob, name: string) {
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
@@ -113,11 +116,11 @@ export function BillingReports({ shift, methods }: { shift: boolean; methods: st
               onClick={() =>
                 billingApi
                   .exportCsv({ ...query, kind: 'receipts' })
-                  .then((b) => saveFile(b, 'receipts.csv'))
+                  .then((b) => saveFile(b, csvName('receipts',range)))
                   .catch(() => fail('Export failed. Try a smaller range.'))
               }
             >
-              Export CSV
+              Export Receipts CSV
             </button>
           </div>
         </>

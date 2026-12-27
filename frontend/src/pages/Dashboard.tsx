@@ -25,7 +25,59 @@ function Metric({ id, title, value, detail, icon, active, onSelect }: {
   </FocusCard>;
 }
 
+type CashierData = {
+  recent: {total:number; items:{receipt_number:string;payment_method:string;amount:number}[]};
+  outstanding:number; ipd:number; net:number;
+};
+function BillingConsole() {
+  const [data,set] = useState<CashierData>();
+  const [error,fail] = useState(false);
+  const [revision,refresh] = useState(0);
+  const money = (n:number)=>Number(n).toLocaleString('en-IN',{style:'currency',currency:'INR'});
+  useEffect(()=>{
+    const c = new AbortController();
+    const date = new Date(Date.now()+19800000).toISOString().slice(0,10);
+    set(undefined); fail(false);
+    Promise.all([
+      billingApi.read<CashierData['recent']>('/receipts',{date_from:date,date_to:date,page_size:5},c.signal),
+      billingApi.read<{total:number}>('/bills',{payment_status:'OUTSTANDING',page_size:5},c.signal),
+      billingApi.read<{active_ipd_bills:number}>('/summary',undefined,c.signal),
+      billingApi.read<{net_collections:number}>('/eod-summary',{date},c.signal),
+    ]).then(([recent,bills,summary,shift])=>{
+      if(!c.signal.aborted) set({recent,outstanding:bills.total,ipd:summary.active_ipd_bills,net:shift.net_collections});
+    }).catch(()=>{if(!c.signal.aborted)fail(true)});
+    return ()=>c.abort();
+  },[revision]);
+  return <main className="space-y-5 tabular-nums">
+    <header className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-indigo-950 p-6 text-white">
+      <div><h1 className="text-2xl font-bold">Billing Console</h1><p>Hospital collections · Today, IST</p></div>
+      <Link className="rounded-xl bg-white px-4 py-3 font-semibold text-indigo-950" to="/billing">Open billing</Link>
+    </header>
+    <nav className="flex flex-wrap gap-2">
+      <Link className="clinical-primary" to="/billing?status=OUTSTANDING">Collect payment</Link>
+      <Link className="clinical-button" to="/billing?view=receipts">Find receipt</Link>
+      <Link className="clinical-button" to="/billing?view=shift">EOD shift summary</Link>
+      <button className="clinical-button" onClick={()=>refresh(n=>n+1)}>Refresh</button>
+    </nav>
+    {error?<p role="alert">Could not load billing activity. Refresh to retry.</p>:!data?<Skeleton label="Loading billing"/>:<>
+      <dl className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        {Object.entries({'Net today':money(data.net),'Receipts today':data.recent.total,'Outstanding invoices · all dates':data.outstanding,'Active IPD bills':data.ipd}).map(([k,v])=>
+          <div className="clinical-surface p-4" key={k}><dt>{k}</dt><dd className="text-xl font-bold">{v}</dd></div>)}
+      </dl>
+      <section className="clinical-surface p-5"><h2>Recent receipts today</h2>
+        {!data.recent.items.length && <p>No receipts yet today.</p>}
+        {data.recent.items.map(r=><div key={r.receipt_number} className="flex flex-wrap justify-between gap-2 border-t py-3">
+          <span>{r.receipt_number}</span><span>{r.payment_method}</span><strong>{money(r.amount)}</strong></div>)}
+      </section>
+    </>}
+  </main>;
+}
+
 export function Dashboard() {
+  const { user } = useAuth();
+  return user?.role==='BILLING_CLERK'?<BillingConsole/>:<GeneralDashboard/>;
+}
+function GeneralDashboard() {
   const { user } = useAuth();
   const abdmEnabled = useAbdmEnabled();
   const metrics = useFocusGroup();

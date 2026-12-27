@@ -102,6 +102,7 @@ for (const role of [...billingRoles, 'FRONT_DESK', 'PHARMACIST', 'DOCTOR', 'NURS
     assert.match(header, /aria-label="Sign out"/);
     assert.equal(header.includes('aria-label="Switch account"'), role === 'HOSPITAL_ADMIN');
     assert.equal(sidebar.includes('href="/rbac"'), role === 'SUPER_ADMIN');
+    assert.equal(render(Dashboard).includes('Billing Console'), role === 'BILLING_CLERK');
     assert.equal(render(Dashboard).includes('href="/rbac"'), role === 'SUPER_ADMIN');
     assert.equal(commands.includes('RBAC Permission Matrix'), role === 'SUPER_ADMIN');
     assert.match(sidebar, /ABHA unavailable/);

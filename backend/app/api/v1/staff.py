@@ -21,7 +21,8 @@ from app.core.audit import AuditAction, get_audit_logger
 from app.core.credential_route import CredentialRoute
 from app.core.database import get_db
 from app.core.dependencies import RateLimiter
-from app.core.security import require_roles
+from app.core.password_policy import validate_new_password
+from app.core.security import hash_password, require_roles, security_redis
 from app.schemas.user import UserCreate
 from app.services.auth_service import auth_service
 from app.services.departments import canonical, doctor_department
@@ -63,6 +64,9 @@ class StaffEdit(StaffDetails):
         return self
 
 
+LOGIN_ROLES = {"NURSE", "PHARMACIST", "LAB_TECHNICIAN", "RADIOLOGIST", "BILLING_CLERK", "FRONT_DESK"}
+
+
 class StaffCreate(StaffEdit):
     category: Category
 
@@ -71,7 +75,7 @@ class StaffCreate(StaffEdit):
         if self.category == "DOCTOR":
             if not self.email or not self.password:
                 raise ValueError("Doctor account credentials are required")
-        elif self.category != "FRONT_DESK" and self.email is not None:
+        elif self.category not in LOGIN_ROLES and self.email is not None:
             raise ValueError("Directory-only entries do not accept credentials")
         return self
 
@@ -80,13 +84,13 @@ class StaffCreate(StaffEdit):
 # including when their hospital has not yet assigned an employee code.
 DIRECTORY = """
     SELECT u.id, u.full_name, u.role::text AS category, u.department, d.staff_code,
-           true AS has_account, u.is_active
+           true AS has_account, u.is_active, u.email, u.last_login
       FROM public.users u LEFT JOIN public.staff_directory d
         ON d.hospital_id = u.hospital_id AND d.user_id = u.id
      WHERE u.hospital_id = :hid AND NOT u.is_deleted
        AND u.role::text NOT IN ('HOSPITAL_ADMIN','SUPER_ADMIN')
     UNION ALL
-    SELECT id, full_name, category, department, staff_code, false, true
+    SELECT id, full_name, category, department, staff_code, false, true, NULL, NULL
       FROM public.staff_directory
      WHERE hospital_id = :hid AND user_id IS NULL
 """
@@ -184,18 +188,18 @@ async def edit_staff(
         data.department = await doctor_department(db, user["hospital_id"], data.department)
     try:
         if data.email is not None and data.password is not None:
-            if member["has_account"] or member["category"] != "FRONT_DESK":
-                raise HTTPException(409, "Only a directory-only Front Desk entry can be activated here.")
+            if member["has_account"] or member["category"] not in LOGIN_ROLES:
+                raise HTTPException(409, "This entry cannot be provisioned.")
             await auth_service.register_user(
                 db, UserCreate(full_name=data.full_name, department=data.department, email=str(data.email),
-                               password=data.password.get_secret_value(), role="FRONT_DESK"),
+                               password=data.password.get_secret_value(), role=member["category"]),
                 directory_id=str(member_id),
             )
             await db.execute(text("""
                 UPDATE public.staff_directory SET user_id=id, full_name=NULL, department=NULL
-                WHERE hospital_id=:hid AND id=:id AND category='FRONT_DESK' AND user_id IS NULL
-            """), params)
-            return await save_profile(db, data, user, str(member_id), "FRONT_DESK", True, AuditAction.UPDATE)
+                WHERE hospital_id=:hid AND id=:id AND category=:category AND user_id IS NULL
+            """), {**params, "category": member["category"]})
+            return await save_profile(db, data, user, str(member_id), member["category"], True, AuditAction.UPDATE)
         if member["has_account"]:
             await db.execute(
                 text("""UPDATE public.users SET full_name=:full_name, department=:department
@@ -215,3 +219,44 @@ async def edit_staff(
         if getattr(exc.orig, "sqlstate", None) != "23505":
             raise
         raise HTTPException(409, "Staff ID or account already in use") from exc
+
+
+class AccountChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["reset", "deactivate", "reactivate"]
+    password: SecretStr | None = Field(default=None, repr=False)
+
+
+@router.put("/{member_id}/account", dependencies=[Depends(RateLimiter(times=15, seconds=60))])
+async def manage_account(member_id: UUID, data: AccountChange,
+                         user: dict = Depends(admin), db: AsyncSession = Depends(get_db)):
+    if (data.action == "reset") != (data.password is not None):
+        raise HTTPException(422, "Supply a password only for resets")
+    params = {"id": member_id, "hid": user["hospital_id"]}
+    row = (await db.execute(text("""
+        SELECT role::text AS category, is_active FROM public.users
+        WHERE id=:id AND hospital_id=:hid AND NOT is_deleted FOR UPDATE
+    """), params)).mappings().one_or_none()
+    if not row or row["category"] not in LOGIN_ROLES | {"DOCTOR"}:
+        raise HTTPException(404, "Staff account not found")
+    if data.password is not None:
+        password = data.password.get_secret_value()
+        validate_new_password(password)
+        await db.execute(text("""
+            UPDATE public.users SET hashed_password=:digest, tokens_valid_after=clock_timestamp()
+            WHERE id=:id AND hospital_id=:hid
+        """), {**params, "digest": hash_password(password)})
+    else:
+        active = data.action == "reactivate"
+        if active == row["is_active"]:
+            raise HTTPException(409, "Account status has changed. Refresh and retry.")
+        await db.execute(text("""
+            UPDATE public.users SET is_active=:active, tokens_valid_after=clock_timestamp()
+            WHERE id=:id AND hospital_id=:hid
+        """), {**params, "active": active})
+    await (await get_audit_logger()).log(
+        db, user_id=user["user_id"], action=AuditAction.UPDATE, entity_type="StaffAccount",
+        entity_id=str(member_id), new_value={"operation": data.action},
+    )
+    await (await security_redis()).delete(f"auth:session:{member_id}")
+    return {"action": data.action}

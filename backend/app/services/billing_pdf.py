@@ -155,11 +155,10 @@ def render_invoice(
         for v in (
             str(context["age"]) + " yrs" if context.get("age") is not None else "",
             context.get("gender"),
-            bill.visit_department or context.get("department") or getattr(bill, "bill_type", ""),
-            bill.visit_doctor or context.get("doctor"),
         )
         if v
     )
+    uhid = bill.uhid or "Unavailable"
     content = [
         Table(
             [
@@ -181,12 +180,18 @@ def render_invoice(
         para(
             f"Invoice No. {document_label(bill.bill_number)} | Issued {bill.created_at.astimezone(ist):%d %b %Y %I:%M %p} IST"
         ),
-        para(f"Patient: {bill.patient_name or 'Unavailable'} | UHID: {bill.uhid or 'Unavailable'}"),
-        para(demo),
+        Spacer(1, 6),
+        Table([
+            [para("Patient", "Heading3"), para("Consulting doctor", "Heading3")],
+            [para(bill.patient_name or "Unavailable"), para(bill.visit_doctor or context.get("doctor") or "Unavailable")],
+            [para(uhid if uhid.upper().startswith("UHID-") else "UHID: " + uhid),
+             para(bill.visit_department or context.get("department") or bill.bill_type)],
+            [para(demo), para(f"Visit: {bill.visit_at.astimezone(ist):%d %b %Y %I:%M %p} IST" if bill.visit_at else "")],
+        ], colWidths=[255, 255], style=TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f0f9ff")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ])),
     ]
-    if bill.visit_at:
-        content.append(para(f"Visit: {bill.visit_at.astimezone(ist):%d %b %Y %I:%M %p} IST"))
-
     if context["abha"]:
         content.append(para(f"ABHA: {context['abha']}"))
     if credit:

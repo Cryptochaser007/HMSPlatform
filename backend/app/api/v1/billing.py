@@ -95,7 +95,7 @@ async def generate_bill(
 @router.get("/bills", dependencies=[can_read])
 async def list_bills(
     patient_id: UUID | None = None,
-    payment_status: PaymentStatus | None = None,
+    payment_status: PaymentStatus | Literal["OUTSTANDING"] | None = None,
     department: BillType | None = None,
     bill_type: BillType | None = None,
     date_from: date | None = None,
@@ -507,7 +507,7 @@ async def export_csv(
     date_to: date | None = None,
     bill_type: BillType | None = None,
     department: BillType | None = None,
-    payment_status: PaymentStatus | None = None,
+    payment_status: PaymentStatus | Literal["OUTSTANDING"] | None = None,
     payment_method: PaymentMethod | None = None,
     patient_id: UUID | None = None,
     search: str | None = Query(None, max_length=150),

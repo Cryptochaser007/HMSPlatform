@@ -187,7 +187,7 @@ class BillingService:
 
     async def list_bills(
         self, db: AsyncSession, page: int = 1, page_size: int = 20,
-        patient_id: str | None = None, payment_status: PaymentStatus | None = None,
+        patient_id: str | None = None, payment_status: PaymentStatus | str | None = None,
         department: BillType | None = None, search: str | None = None,
         date_from: date | None = None, date_to: date | None = None,
         payment_method: PaymentMethod | None = None, receipts: bool = False,
@@ -207,7 +207,17 @@ class BillingService:
             query=query.where(Payment.payment_method==payment_method if receipts else exists().where(*payment_match))
         if patient_id:
             query = query.where(Bill.patient_id == patient_id)
-        if payment_status:
+        if payment_status == "OUTSTANDING":
+            query = query.where(
+                Bill.payment_status.in_([PaymentStatus.PENDING, PaymentStatus.PARTIAL]),
+                text("""bills.total_amount >
+                    COALESCE((SELECT SUM(p.amount) FROM public.payments p
+                        WHERE p.bill_id=bills.id AND p.hospital_id=bills.hospital_id
+                        AND NOT p.is_deleted),0)
+                    - COALESCE((SELECT SUM(r.amount) FROM public.bill_refunds r
+                        WHERE r.bill_id=bills.id AND r.hospital_id=bills.hospital_id),0)"""),
+            )
+        elif payment_status:
             query = query.where(Bill.payment_status == payment_status)
         if department:
             query = query.where(or_(

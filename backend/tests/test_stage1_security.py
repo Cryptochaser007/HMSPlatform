@@ -732,3 +732,46 @@ async def test_front_desk_directory_login():
         assert len(rows) == 2 and all(row["has_account"] for row in rows)
         assert any(row["id"] == member_id and row["staff_code"] == "FD-02" for row in rows)
         assert (await desk.post("/api/v1/auth/login", json={**login, "portal": "staff"})).status_code == 200
+
+
+@DATABASE_TEST
+@pytest.mark.asyncio
+async def test_staff_lifecycle():
+    import asyncio
+    path = "/api/v1/staff"
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="https://test") as admin,
+        AsyncClient(transport=transport, base_url="https://test") as other,
+        AsyncClient(transport=transport, base_url="https://test") as clerk,
+    ):
+        await signup(admin, "manage-a")
+        await signup(other, "manage-b")
+        details = {"staff_code": "BC-01", "full_name": "Synthetic Billing"}
+        row = await admin.post(path, json={**details, "category": "BILLING_CLERK"})
+        target = path + "/" + row.json()["id"]
+        login = {"email": f"{uuid4().hex}@example.org", "password": "TestStrongPassword1!"}
+        assert (await admin.put(target, json={**details, **login})).status_code == 200
+        change = target + "/account"
+        assert (await clerk.post("/api/v1/auth/login", json={**login, "portal":"staff"})).status_code == 200
+        clerk.headers["X-CSRF-Token"] = clerk.cookies["csrf_token"]
+        rows = (await admin.get(path)).json()
+        assert len(rows) == 1 and rows[0]["email"] == login["email"] and rows[0]["last_login"]
+        disable = {"action":"deactivate"}
+        assert (await other.put(change,json=disable)).status_code == 404
+        assert (await clerk.put(change,json=disable)).status_code == 403
+        own = (await admin.get("/api/v1/auth/me")).json()["id"]
+        assert (await admin.put(f"{path}/{own}/account",json=disable)).status_code == 404
+        assert (await admin.put(change,json={"action":"reset","password":"weak"})).status_code == 422
+        new = "DifferentSynthetic2!"
+        assert (await admin.put(change,json={"action":"reset","password":new})).status_code == 200
+        assert (await clerk.get("/api/v1/auth/me")).status_code == 401
+        assert (await clerk.post("/api/v1/auth/login",json=login)).status_code == 401
+        login["password"] = new
+        await asyncio.sleep(1.1)
+        assert (await clerk.post("/api/v1/auth/login",json=login)).status_code == 200
+        assert (await admin.put(change,json=disable)).status_code == 200
+        assert (await clerk.get("/api/v1/auth/me")).status_code == 401
+        assert (await clerk.post("/api/v1/auth/login",json=login)).status_code == 401
+        assert (await admin.put(change,json={"action":"reactivate"})).status_code == 200
+        assert (await clerk.post("/api/v1/auth/login",json=login)).status_code == 200
