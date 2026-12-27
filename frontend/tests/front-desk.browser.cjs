@@ -89,6 +89,14 @@ async function run(browser,width) {
   await page.getByText('Never signed in').waitFor();
   await button('Edit').click();
   assert.equal(await department.inputValue(),'General Medicine (Internal Medicine)');
+  const warning=page.getByText(/Review this clinical assignment/);
+  await warning.waitFor();
+  await department.fill('Billing');
+  assert.equal(await warning.count(),0);
+  await page.getByText('Unsaved changes').waitFor();
+  await department.fill('General Medicine (Internal Medicine)');
+  await warning.waitFor();
+  assert.equal(await page.getByText('Unsaved changes').count(),0);
   await button('Cancel').click();
   await page.getByLabel('Account status').selectOption('Inactive');
   assert.equal(await page.locator('tbody tr').count(),0);

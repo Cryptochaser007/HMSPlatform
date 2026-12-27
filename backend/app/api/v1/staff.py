@@ -49,7 +49,7 @@ Department = Annotated[str, StringConstraints(strip_whitespace=True, min_length=
 class StaffDetails(BaseModel):
     model_config = ConfigDict(extra="forbid")
     full_name: Name
-    staff_code: Code
+    staff_code: Code | None = None
     department: Department | None = None
 
 
@@ -105,6 +105,33 @@ async def list_staff(user: dict = Depends(admin), db: AsyncSession = Depends(get
              if row["category"] == "DOCTOR" else row["department"]} for row in rows.mappings()]
 
 
+PREFIXES = {
+    "DOCTOR": "DOC", "NURSE": "NUR", "WARD_ATTENDANT": "WDA", "HOUSEKEEPING": "HSK",
+    "PHARMACIST": "PHA", "LAB_TECHNICIAN": "LAB", "RADIOLOGIST": "RAD",
+    "BILLING_CLERK": "BIL", "FRONT_DESK": "FDS", "OTHER": "OTH",
+}
+
+
+async def assign_code(db: AsyncSession, params: dict[str, Any]) -> str:
+    # Serialize generated and manually entered codes within this hospital and role.
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"),
+                     {"scope": f"staff:{params['hid']}:{params['category']}"})
+    if params["staff_code"]:
+        return params["staff_code"]
+    existing = await db.scalar(text("""
+        SELECT staff_code FROM public.staff_directory WHERE hospital_id=:hid AND id=:id
+    """), params)
+    if existing:
+        return existing
+    prefix = PREFIXES[params["category"]]
+    number = await db.scalar(text("""
+        SELECT coalesce(max(substring(staff_code from 5)::bigint), 0) + 1
+        FROM public.staff_directory
+        WHERE hospital_id=:hid AND category=:category AND staff_code ~* :pattern
+    """), {**params, "pattern": "^" + prefix + "-[0-9]{4,15}$"})
+    return f"{prefix}-{number:04d}"
+
+
 async def save_profile(
     db: AsyncSession,
     details: StaffDetails,
@@ -121,6 +148,7 @@ async def save_profile(
         "category": category,
         "account": member_id if linked else None,
     }
+    params["staff_code"] = await assign_code(db, params)
     if linked:
         params.update(full_name=None, department=None)
     await db.execute(
@@ -136,7 +164,7 @@ async def save_profile(
     await (await get_audit_logger()).log(
         db, user_id=user["user_id"], action=action, entity_type="StaffMember", entity_id=member_id
     )
-    return {"id": member_id}
+    return {"id": member_id, "staff_code": params["staff_code"]}
 
 
 @router.post("", status_code=201, dependencies=[Depends(RateLimiter(times=30, seconds=60))])

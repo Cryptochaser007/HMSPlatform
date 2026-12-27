@@ -775,3 +775,30 @@ async def test_staff_lifecycle():
         assert (await clerk.post("/api/v1/auth/login",json=login)).status_code == 401
         assert (await admin.put(change,json={"action":"reactivate"})).status_code == 200
         assert (await clerk.post("/api/v1/auth/login",json=login)).status_code == 200
+
+
+
+@DATABASE_TEST
+@pytest.mark.asyncio
+async def test_staff_generated_codes():
+    import asyncio
+
+    path = "/api/v1/staff"
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="https://test") as admin,
+        AsyncClient(transport=transport, base_url="https://test") as other,
+    ):
+        await signup(admin, "codes-a")
+        await signup(other, "codes-b")
+        data = {"full_name": "Synthetic Cashier", "category": "BILLING_CLERK"}
+        manual = await admin.post(path, json={**data, "staff_code": "bil-0001"})
+        assert manual.status_code == 201
+        pair = await asyncio.gather(*(admin.post(path, json=data) for _ in range(2)))
+        assert all(r.status_code == 201 for r in pair)
+        assert {r.json()["staff_code"] for r in pair} == {"BIL-0002", "BIL-0003"}
+        edit = await admin.put(path + "/" + manual.json()["id"], json={"full_name": "Edited Clerk"})
+        assert edit.json()["staff_code"] == "bil-0001"
+        assert (await other.post(path, json=data)).json()["staff_code"] == "BIL-0001"
+        desk = await admin.post(path, json={**data, "category": "FRONT_DESK"})
+        assert desk.json()["staff_code"] == "FDS-0001"

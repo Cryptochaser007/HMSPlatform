@@ -68,9 +68,13 @@ function Roster() {
   const loginLabel = category === 'FRONT_DESK' ? 'Front Desk' : categories[category];
   const canProvision = ['NURSE','PHARMACIST','LAB_TECHNICIAN','RADIOLOGIST','BILLING_CLERK','FRONT_DESK'].includes(category) && !editing?.has_account;
   const showCredentials = (!editing && category === 'DOCTOR') || (canProvision && enableLogin);
+  const [draftUnit, setDraftUnit] = useState('');
+  const [dirty, setDirty] = useState(false);
   function open(member: Member | 'new') {
     manage(null); setEnableLogin(member === 'new' && filter === 'FRONT_DESK');
     setCategory(member === 'new' ? (filter || 'DOCTOR') as Category : member.category);
+    setDirty(false);
+    setDraftUnit(member === 'new' ? '' : member.department ?? '');
     setEditor(member);
     setMessage('');
   }
@@ -82,7 +86,7 @@ function Roster() {
       return;
     }
     const details = {
-      full_name: String(fields.get('full_name')).trim(), staff_code: String(fields.get('staff_code')).trim(),
+      full_name: String(fields.get('full_name')).trim(), staff_code: String(fields.get('staff_code') || '').trim() || undefined,
       department: String(fields.get('department') || '').trim() || null,
     };
     setBusy(true);
@@ -90,10 +94,10 @@ function Roster() {
     try {
       const payload = { ...details, ...(showCredentials
         ? { email: fields.get('email'), password: fields.get('password') } : {}) };
-      if (editing) await api.put('/staff/' + editing.id, payload);
-      else await api.post('/staff', { ...payload, category });
+      const result = editing ? await api.put('/staff/' + editing.id, payload)
+        : await api.post('/staff', { ...payload, category });
       setEditor(null);
-      setMessage(canProvision && enableLogin ? loginLabel + ' account created. Use Staff sign-in.' : 'Staff details saved.');
+      setMessage((canProvision && enableLogin ? loginLabel + ' account created. Use Staff sign-in.' : 'Staff details saved.') + (result.data?.staff_code ? ' Staff ID ' + result.data.staff_code : ''));
       await load();
     } catch (error: any) {
       const detail = error.response?.data?.detail;
@@ -155,9 +159,16 @@ function Roster() {
         <button disabled={busy} type="button" onClick={()=>manage(null)}>Cancel</button>
       </div>
     </form>}
-    {editor && <form key={editing?.id || 'new'} onSubmit={save} className="clinical-surface grid gap-3 p-4 sm:grid-cols-2">
+    {editor && <form key={editing?.id || 'new'} onSubmit={save} onChange={e=>{
+      const values = new FormData(e.currentTarget);
+      setDraftUnit(String(values.get('department') || ''));
+      setDirty(!editing || ['department','staff_code','full_name'].some(k=>
+        String(values.get(k) || '').trim() !== (editing[k as 'department'|'staff_code'|'full_name'] ?? '')) ||
+        !!values.get('email') || !!values.get('password'));
+    }} className="clinical-surface grid gap-3 p-4 sm:grid-cols-2">
       <label>Category<select className={input} disabled={!!editing} value={category} onChange={e => { setCategory(e.target.value as Category); setEnableLogin(e.target.value === 'FRONT_DESK'); setMessage(''); }}>{options}</select></label>
-      <label>Hospital staff ID<input className={input} name="staff_code" required maxLength={64} defaultValue={editing?.staff_code ?? ''} /></label>
+      <label>Hospital staff ID<input className={input} name="staff_code" placeholder={editing?.staff_code || "Auto-generated on save"} maxLength={64} defaultValue={editing?.staff_code ?? ''} />
+        <small>{editing?.staff_code?'Leave blank to keep the saved ID.':'Leave blank for an automatic ID or enter an existing employee ID.'}</small></label>
       <label>Full name<input className={input} name="full_name" required minLength={2} maxLength={255} defaultValue={editing?.full_name} /></label>
       {category === 'DOCTOR' ? <label>Department (required)<select key={editing?.id || 'doctor'} className={input} name="department" required
         defaultValue={departments.includes(editing?.department ?? '') ? editing?.department ?? '' : ''}>
@@ -171,7 +182,7 @@ function Roster() {
         </label>
         <datalist id="staff-units">{assignments[category].map(v=><option key={v} value={v}/>)}</datalist>
         <p className="text-sm text-slate-600">Choose a suggestion or enter a custom assignment. Access follows the staff category.</p>
-        {editing && review(editing) && <p className="text-sm text-amber-800">Review this clinical assignment. Keep it if intentional.</p>}
+        {editing && review({...editing,department:draftUnit.trim()}) && <p className="text-sm text-amber-800">Review this clinical assignment. Keep it if intentional.</p>}
       </div>}
       {canProvision && <div className="rounded-xl border border-sky-200 bg-sky-50 p-4 sm:col-span-2">
         <label className="flex items-center gap-2 font-semibold text-sky-900">
@@ -189,6 +200,7 @@ function Roster() {
         </label>
         <InitialPassword />
       </fieldset>}
+      {dirty && <p className="sm:col-span-2 text-sm font-semibold text-amber-800" role="status">Unsaved changes</p>}
       <div className="flex gap-4"><button className="clinical-primary" disabled={busy}>{canProvision && enableLogin ? 'Save & create account' : 'Save'}</button>
         <button type="button" disabled={busy} onClick={() => setEditor(null)}>Cancel</button></div>
     </form>}
