@@ -262,7 +262,10 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    await validate_session(payload)
+    # A passive OPD refresh must authenticate without extending the idle timeout.
+    passive = (request.method == "GET" and request.url.path.endswith("/encounters/")
+               and request.query_params.get("queue_poll") == "1")
+    await validate_session(payload, touch=not passive)
     hospital_id = str(user.hospital_id) if user.hospital_id else None
     if hospital_id != payload.get("hospital_id") or user.role != payload.get("role"):
         raise HTTPException(status_code=401, detail="Account membership changed; sign in again")

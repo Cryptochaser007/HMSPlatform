@@ -1,9 +1,10 @@
 """Pydantic v2 schemas for Encounters (OPD/IPD workflow)."""
 
 from datetime import UTC, date, datetime
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, computed_field
 
 from app.core.config import get_settings
 
@@ -32,7 +33,17 @@ class AssignableDoctor(BaseModel):
     full_name: str
 
 
+class TokenResolution(BaseModel):
+    patient_id: UUID
+    arrival: AwareDatetime
+    token_number: int | None
+    action: Literal["NO_SHOW", "CANCELLED", "REISSUE"]
+    reason: str = Field(min_length=1, max_length=40)
+
+
 class EncounterResponse(BaseModel):
+    patient_name: str | None = None
+    uhid: str | None = None
     model_config = ConfigDict(from_attributes=True)
     id: str
     patient_id: str

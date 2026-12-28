@@ -47,7 +47,7 @@ api.interceptors.response.use(
   async (error) => {
     const originalRequest = error.config as (typeof error.config & { _sessionRetry?: boolean }) | undefined;
     const authPath = String(originalRequest?.url || '');
-    if (error.response?.status === 401 && originalRequest && !originalRequest._sessionRetry
+    if (error.response?.status === 401 && originalRequest && !originalRequest._sessionRetry && !originalRequest.params?.queue_poll
         && !authPath.includes('/auth/login') && !authPath.includes('/auth/refresh')
         && !authPath.includes('/auth/signup')) {
       originalRequest._sessionRetry = true;
@@ -138,11 +138,18 @@ export const patientsApi = {
 };
 
 export const encountersApi = {
+  resolveToken: async (visit: Encounter, action: string, reason: string) => {
+    const result = await api.post<{token_number: number | null}>(`/encounters/${visit.id}/resolve-token`, {
+      patient_id: visit.patient_id, token_number: visit.token_number ?? null,
+      arrival: visit.check_in_time || visit.appointment_time || visit.created_at, action, reason,
+    });
+    return result.data;
+  },
   listAssignableDoctors: async (): Promise<AssignableDoctor[]> => {
     const res = await api.get('/encounters/assignable-doctors');
     return res.data;
   },
-  list: async (params?: { waiting_scope?: 'today' | 'earlier'; page?: number; doctor_id?: string; status_filter?: string; encounter_type?: string; target_date?: string; page_size?: number }): Promise<{ items: Encounter[]; total: number }> => {
+  list: async (params?: { waiting_scope?: 'today' | 'earlier'; queue_poll?: 1; page?: number; doctor_id?: string; status_filter?: string; encounter_type?: string; target_date?: string; page_size?: number }): Promise<{ items: Encounter[]; total: number }> => {
     const res = await api.get('/encounters/', { params: { page_size: 50, ...params } });
     return res.data;
   },

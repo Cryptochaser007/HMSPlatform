@@ -4,7 +4,8 @@ from datetime import date
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import AuditAction, get_audit_logger
@@ -12,6 +13,7 @@ from app.core.database import get_db
 from app.core.dependencies import PaginationParams, get_pagination
 from app.core.rbac import Permission, Role
 from app.core.security import get_current_user, require_permissions
+from app.models.patient import Patient
 from app.schemas.clinical import ConsultationContext
 from app.schemas.encounter import (
     AppointmentSlot,
@@ -21,9 +23,11 @@ from app.schemas.encounter import (
     EncounterResponse,
     EncounterUpdate,
     QueueResponse,
+    TokenResolution,
 )
 from app.services.clinical_service import clinical_service
 from app.services.encounter_service import encounter_service
+from app.services.token_resolution import REVIEW_ROLES, resolve_token
 
 router = APIRouter(prefix="/encounters", tags=["OPD & IPD Encounters"])
 
@@ -60,6 +64,8 @@ async def create_encounter(
     dependencies=[Depends(require_permissions(Permission.ENCOUNTER_READ.value))],
 )
 async def list_encounters(
+    response: Response,
+    current_user: dict[str, Any] = Depends(get_current_user),
     department: str | None = Query(None),
     doctor_id: str | None = Query(None),
     encounter_type: str | None = Query(None),
@@ -81,8 +87,20 @@ async def list_encounters(
         date_filter=target_date,
         waiting_scope=waiting_scope,
     )
+    items = [EncounterResponse.model_validate(e) for e in res["items"]]
+    response.headers["Cache-Control"] = "private, no-store"
+    if items and waiting_scope == "earlier" and current_user["role"] in REVIEW_ROLES:
+        rows = await db.execute(select(
+            Patient.id, Patient.first_name, Patient.last_name, Patient.registration_number
+        ).where(Patient.hospital_id == current_user["hospital_id"], Patient.is_deleted.is_(False),
+                Patient.id.in_([item.patient_id for item in items])))
+        patients = {str(row.id): row for row in rows}
+        for item in items:
+            if patient := patients.get(str(item.patient_id)):
+                item.patient_name = f"{patient.first_name} {patient.last_name}".strip()
+                item.uhid = patient.registration_number
     return EncounterListResponse(
-        items=[EncounterResponse.model_validate(e) for e in res["items"]],
+        items=items,
         total=res["total"],
         page=res["page"],
         page_size=res["page_size"],
@@ -227,3 +245,13 @@ async def get_available_appointment_slots(
     slots = await encounter_service.get_appointment_slots(db, doctor_id, target_date)
     return AppointmentSlot(**slots)
 
+
+
+@router.post("/{encounter_id}/resolve-token",
+             dependencies=[Depends(require_permissions(Permission.ENCOUNTER_UPDATE.value))])
+async def resolve_prior_checkin(
+    encounter_id: UUID, data: TokenResolution,
+    current_user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    return await resolve_token(db, current_user, str(encounter_id), data)
