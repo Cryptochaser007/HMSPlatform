@@ -1,7 +1,7 @@
 """OPD and IPD Encounter management and clinic queue endpoints."""
 
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -65,6 +65,7 @@ async def list_encounters(
     encounter_type: str | None = Query(None),
     status_filter: str | None = Query(None),
     target_date: date | None = Query(None),
+    waiting_scope: Literal["today", "earlier"] | None = Query(None),
     pagination: PaginationParams = Depends(get_pagination),
     db: AsyncSession = Depends(get_db),
 ) -> EncounterListResponse:
@@ -78,6 +79,7 @@ async def list_encounters(
         encounter_type=encounter_type,
         status_filter=status_filter,
         date_filter=target_date,
+        waiting_scope=waiting_scope,
     )
     return EncounterListResponse(
         items=[EncounterResponse.model_validate(e) for e in res["items"]],

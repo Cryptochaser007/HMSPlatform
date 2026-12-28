@@ -1,3 +1,4 @@
+import { isEarlierWait, visitDay, useOpdDay, opdDay } from '../opdDay';
 import { vitalFields, VitalsHistory } from './NursingVitals';
 import { useEffect, useState } from 'react';
 import { isAxiosError } from 'axios';
@@ -33,6 +34,8 @@ export function DoctorEMR() {
   const [encounters, setEncounters] = useState<Encounter[]>();
   const [error, setError] = useState('');
   const requested = params.get('encounter_id');
+  // Keep the open patient stable if the IST date changes during documentation.
+  const [selectionDay] = useState(() => opdDay());
   useEffect(() => {
     let cancelled = false;
     encountersApi.list({ doctor_id: user?.role === 'DOCTOR' ? user.id : undefined }).then(result => {
@@ -40,7 +43,10 @@ export function DoctorEMR() {
     }).catch((failure: unknown) => { if (!cancelled) setError(patientError(failure)); });
     return () => { cancelled = true; };
   }, [user?.id, user?.role]);
-  const selected = requested ?? encounters?.find(visit => visit.status !== 'COMPLETED')?.id ?? '';
+  const today = useOpdDay();
+  const selected = requested ?? encounters?.find(visit => visit.status === 'IN_PROGRESS' ||
+    (visit.status === 'CHECKED_IN' && (visit.encounter_type !== 'OPD' || visitDay(visit) === selectionDay)))?.id ?? '';
+  const chosen = encounters?.find(v => v.id === selected);
   return <div className="space-y-5">
     <header className="clinical-pagebar">
       <div><Link className="text-sm font-semibold text-brand-700" to="/queue">Back to OPD Queue</Link>
@@ -52,12 +58,15 @@ export function DoctorEMR() {
           <option value="">Select a visit</option>
           {selected && !encounters?.some(visit => visit.id === selected) && <option value={selected}>Selected visit</option>}
           {encounters?.map(visit => <option key={visit.id} value={visit.id}>
-            {['Token ' + (visit.token_number ?? '—'), visit.department, visit.status].join(' · ')}
+            {['Token ' + (visit.token_number ?? '—'), visit.department, visitDay(visit), isEarlierWait(visit, today) ? 'Earlier check-in' : visit.status].join(' · ')}
           </option>)}
         </select>
       </label>
     </header>
     {error && <p role="alert" className="text-sm text-rose-700">{error}</p>}
+    {chosen && isEarlierWait(chosen, today) && <p role="status" className="rounded-lg bg-amber-50 p-3 text-amber-900">
+      Earlier OPD check-in · {visitDay(chosen)} IST. Confirm the patient and visit date before starting.
+    </p>}
     {selected ? <ConsultationWorkspace key={selected} id={selected} /> : encounters
       ? <EmptyState title="No consultation selected">Open a visit from the OPD queue.</EmptyState>
       : !error && <Skeleton label="Loading consultation queue" />}
