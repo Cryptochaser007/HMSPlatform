@@ -68,6 +68,8 @@ export type EncounterStatus =
   | 'DISCHARGED';
 
 export interface Encounter {
+  patient_name?: string | null;
+  uhid?: string | null;
   id: string;
   patient_id: string;
   doctor_id: string;

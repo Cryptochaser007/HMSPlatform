@@ -135,3 +135,11 @@ The reviewer confirmed department filtering and issued a synthetic walk-in token
 Implemented for Pilot review on hms-cura/opd-stale-tokens. The dashboard counts checked-in OPD visits for today in IST. Admin and Front Desk can review earlier waiting entries separately. Existing encounters stay intact, including overnight consultations. The EMR avoids auto-selecting a prior-day waiting visit on open. No automatic cancellation, token reissue, billing change or migration.
 
 ABDM impact review against 78d446e: only encounter list filtering and local presentation changed. No change to identity, consent, Gateway, M1-M4, FHIR or external exchange. Isolated regression passed 212 backend tests, 20 frontend tests and desktop/mobile queue checks. No live integration testing.
+
+### Earlier OPD check-in management | Pilot review
+
+- [x] Show name, UHID and age of earlier waits to Front Desk and admins. Refresh today's visible queue every 45 seconds without extending the idle session. Separate admin collection and dues cards.
+- [x] After identity confirmation, choose a reason and confirm no-show, cancellation or same-visit return. Record the previous arrival and token, decision, reason and actor in the encounter audit trail. Walk-in no-shows use the closed CANCELLED encounter state with a distinct NO_SHOW audit action. Bookings also record NO_SHOW on the appointment.
+- [x] Reissue a daily token on the original encounter. Keep the appointment slot history and the existing invoice. Do not reissue for new complaints or a new consultation.
+- [x] Block changes for existing clinical notes or started visits. Only admins can close invoiced visits, and only for a single unpaid consultation charge without payment history. No automatic refunds or overnight closures.
+- [ ] Obtain Pilot sign-off before any Production promotion.

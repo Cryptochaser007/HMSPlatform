@@ -29,6 +29,11 @@ async function run(browser, width, role) {
       return route.fulfill({path:path.join(dist,file)});
     }
     const key = url.pathname.replace(/^\/api\/v1/,'');
+    if(req.method()==='POST' && key.endsWith('/resolve-token')){
+      const payload=req.postDataJSON();
+      if(payload.action!=='NO_SHOW'||payload.reason!=='NOT_PRESENT'||payload.token_number!==91) errors.push(key);
+      return route.fulfill({json:{action:'NO_SHOW',status:'CANCELLED'}});
+    }
     if(req.method()!=='GET'||key.includes('assignable-doctors')) errors.push(key);
     const respond=json=>route.fulfill({json});
     if(key==='/auth/me')return respond({id:'synthetic',hospital_id:'pilot',full_name:'Test Staff',role,is_active:true});
@@ -38,7 +43,7 @@ async function run(browser, width, role) {
       if(scope){
         const earlier=scope==='earlier';
         const second=url.searchParams.get('page')==='2';
-        const row={...visit,token_number:earlier?(second?91:90):51,
+        const row={...visit,patient_name:'Synthetic Tester',uhid:'UHID-TEST',token_number:earlier?(second?91:90):51,
           check_in_time:earlier?'2026-12-21T03:00:00Z':new Date().toISOString(),opd_wait_minutes:earlier?7318:3};
         return respond({items:[row],total:earlier?6:1});
       }
@@ -73,6 +78,12 @@ async function run(browser, width, role) {
     await panel.getByText(/#90/).waitFor();
     await panel.getByRole('button',{name:'Next'}).click();
     await panel.getByText(/#91/).waitFor();
+    await panel.getByLabel('Check-in action').selectOption('NO_SHOW');
+    const confirm=panel.getByRole('button',{name:/Confirm/});
+    if(await confirm.isEnabled()) errors.push('Missing reason allowed');
+    await panel.getByLabel('Reason').selectOption('NOT_PRESENT');
+    await confirm.click();
+    await page.getByText('No-show recorded.').waitFor();
     assert.doesNotMatch(await page.locator('body').innerText(),/7318/);
   }
   assert.deepEqual(errors,[]);

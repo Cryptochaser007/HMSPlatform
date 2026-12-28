@@ -195,6 +195,13 @@ class EncounterService:
                 new_status = EncounterStatus(update_data["status"])
             except ValueError as exc:
                 raise HTTPException(422, "Invalid encounter status") from exc
+            if encounter.encounter_type == EncounterType.OPD and new_status != encounter.status:
+                arrival = encounter.check_in_time or encounter.appointment_time or encounter.created_at
+                if encounter.status == EncounterStatus.CANCELLED or (
+                    encounter.status == EncounterStatus.CHECKED_IN
+                    and arrival.astimezone(OPD_TIMEZONE).date() < datetime.now(OPD_TIMEZONE).date()
+                ):
+                    raise HTTPException(409, "Review the earlier OPD check-in first.")
             managed = await db.scalar(text("""
                 SELECT EXISTS (SELECT 1 FROM public.appointments
                 WHERE hospital_id=:hospital AND encounter_id=:encounter)
@@ -267,7 +274,7 @@ class EncounterService:
                                 if slot["status"] == "AVAILABLE"],
         }
 
-    async def _get_next_token(self, db: AsyncSession, department: str, hospital: str) -> int:
+    async def _get_next_token(self, db: AsyncSession, department: str, hospital: str, *, exclude: int | None = None) -> int:
         today = datetime.now(OPD_TIMEZONE).date()
         key = f"opd:token:{hospital}:{today}:{department}"
         await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"), {"key": key})
@@ -282,9 +289,10 @@ class EncounterService:
             token = await cache.incr(key)
             await cache.expire(key, 172800)
             # A cache restart between the read and increment cannot reuse a committed token.
-            return max(token, floor + 1)
+            token = max(token, floor + 1)
         except RedisError:
-            return floor + 1
+            token = floor + 1
+        return token + int(token == exclude)
 
 
 encounter_service = EncounterService()

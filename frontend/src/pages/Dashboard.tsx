@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { displayTime, useOpdDay, arrival } from '../opdDay';
+import { displayTime, visitDay, useOpdDay, arrival } from '../opdDay';
 import { billingApi } from '../api';
 import { Link } from 'react-router-dom';
 import { ArrowUpRight, BedDouble, Clock, CreditCard, LayoutGrid, ShieldCheck, Stethoscope, Users } from 'lucide-react';
@@ -78,7 +78,62 @@ export function Dashboard() {
   const { user } = useAuth();
   return user?.role==='BILLING_CLERK'?<BillingConsole/>:<GeneralDashboard/>;
 }
+const choices = {
+  REISSUE: { label: 'Issue today’s token', reasons: [['RETURNED_FOR_VISIT', 'Patient returned for the same visit']] },
+  NO_SHOW: { label: 'Mark no-show', reasons: [['NOT_PRESENT', 'Absent when called'], ['LEFT_BEFORE_CONSULTATION', 'Left before consultation']] },
+  CANCELLED: { label: 'Cancel check-in', reasons: [['PATIENT_REQUEST', 'Patient requested cancellation'], ['DUPLICATE_CHECK_IN', 'Duplicate check-in']] },
+} as const;
+
+function EarlierActions({ visit, today, done }: {visit: Encounter; today: string; done: (message:string)=>void}) {
+  const [action, choose] = useState<keyof typeof choices | ''>('');
+  const [reason, select] = useState('');
+  const [busy, lock] = useState(false);
+  const [error, report] = useState('');
+  const days = Math.round((Date.parse(today) - Date.parse(visitDay(visit))) / 86400000);
+  async function confirm() {
+    if (!action || !reason || busy) return;
+    lock(true);
+    report('');
+    try {
+      const result = await encountersApi.resolveToken(visit, action, reason);
+      done(action === 'REISSUE' ? 'Today’s token issued · #' + result.token_number :
+        action === 'NO_SHOW' ? 'No-show recorded.' : 'Check-in cancelled.');
+    } catch (err) {
+      const detail = (err as {response?: {data?: {detail?: unknown}}})?.response?.data?.detail;
+      report(typeof detail === 'string' ? detail : 'Unable to confirm. Refresh and check the queue before retrying.');
+    } finally { lock(false); }
+  }
+  return <div className="mt-2 space-y-2">
+    <div className="flex flex-wrap items-center gap-2">
+      <span>{visit.patient_name} · {visit.uhid}</span>
+      <StatusPill tone="warning">{days === 1 ? 'Yesterday' : days + ' days ago'}</StatusPill>
+    </div>
+    {visit.uhid && <fieldset className="flex flex-wrap items-center gap-2" disabled={busy}>
+      <select aria-label="Check-in action" className="clinical-button" value={action}
+        onChange={e => { choose(e.target.value as typeof action); select(''); report(''); }}>
+        <option value="">Choose action</option>
+        {Object.entries(choices).map(([key, item]) => <option key={key} value={key}>{item.label}</option>)}
+      </select>
+      {action && <>
+        <select aria-label="Reason" className="clinical-button max-w-full" value={reason} onChange={e => select(e.target.value)}>
+          <option value="">Select reason</option>
+          {choices[action].reasons.map(([key,label]) => <option key={key} value={key}>{label}</option>)}
+        </select>
+        <p className="w-full text-slate-700">{action === 'REISSUE'
+          ? 'Confirm the patient is here. This keeps the same visit, doctor and invoice.'
+          : 'This closes the visit. Admin confirmation also cancels any eligible unpaid consultation invoice. No refund is issued.'}</p>
+        <button type="button" className="clinical-button" disabled={!reason} onClick={confirm}>
+          {busy ? 'Saving…' : 'Confirm · ' + choices[action].label}
+        </button>
+        <button type="button" onClick={() => { choose(''); select(''); report(''); }}>Dismiss</button>
+      </>}
+    </fieldset>}
+    {error && <p role="alert" className="text-red-800">{error}</p>}
+  </div>;
+}
+
 function GeneralDashboard() {
+  const [notice, notify] = useState('');
   const { user } = useAuth();
   const abdmEnabled = useAbdmEnabled();
   const metrics = useFocusGroup();
@@ -105,14 +160,23 @@ function GeneralDashboard() {
     let active = true;
     const controller = new AbortController();
     setData(null);
+    let fetching = true;
+    const timer = window.setInterval(async () => {
+      if (document.hidden || fetching) return;
+      fetching = true;
+      const result = await encountersApi.list({ waiting_scope: 'today', page_size: 5, queue_poll: 1 }).catch(() => null);
+      if (active) setData(old => old && ({ ...old, waiting: result?.total ?? null, queue: result?.items ?? [] }));
+      fetching = false;
+    }, 45000);
     void Promise.all([
       patientsApi.list().catch(() => null),
       encountersApi.list({ waiting_scope: 'today', page_size: 5 }).catch(() => null),
       canSeeBeds ? wardsApi.getOccupancy(controller.signal).catch(() => null) : Promise.resolve(null),
     ]).then(([registry, queue, beds]) => {
+      fetching = false;
       if (active) setData({ patients: registry?.total ?? null, waiting: queue?.total ?? null, queue: queue?.items ?? [], beds });
     });
-    return () => { active = false; controller.abort(); };
+    return () => { active = false; controller.abort(); window.clearInterval(timer); };
   }, [canSeeBeds, today, revision, user?.id]);
 
   const admin = user?.role === 'HOSPITAL_ADMIN';
@@ -123,7 +187,7 @@ function GeneralDashboard() {
     billingApi.read<{total_collected:string;total_pending:string}>('/summary', undefined, controller.signal)
       .then(setMoney).catch(() => { if (!controller.signal.aborted) setMoney(undefined); });
     return () => controller.abort();
-  }, [admin, user?.id]);
+  }, [admin, user?.id, revision, today]);
   const quickActions = [
     { id: 'registry', title: 'Patient registry', text: 'Find a patient or register a new UHID.', href: '/patients', Icon: Users },
     { id: 'wards', title: 'Bed inventory', text: 'Review capacity by ward and floor.', href: '/wards', Icon: BedDouble },
@@ -154,7 +218,7 @@ function GeneralDashboard() {
     </header>
     {admin && <div className="grid gap-3 sm:grid-cols-2">
       {([['Today’s net collection',money?.total_collected],['Pending dues',money?.total_pending]] as const)
-        .map(([title,value]) => <Link key={title} to="/billing" className="clinical-panel flex flex-wrap items-center justify-between gap-2 p-4 hover:border-indigo-400">
+        .map(([title,value]) => <Link key={title} to="/billing" className="rounded-2xl border border-slate-200 bg-white shadow-sm flex flex-wrap items-center justify-between gap-3 p-5 hover:border-indigo-400">
           <span className="font-medium text-slate-700">{title}</span>
           <strong className="text-xl tabular-nums text-indigo-900">{value == null ? '—' : Number(value).toLocaleString('en-IN',{style:'currency',currency:'INR'})}</strong>
         </Link>)}
@@ -194,13 +258,17 @@ function GeneralDashboard() {
             </StatusPill>
           </li>)}
         </ul> : <EmptyState title={data.waiting === null ? 'Queue activity unavailable' : 'No waiting OPD tokens today'} />}
+        {notice && <p role="status" className="text-emerald-800">{notice}</p>}
         {review && earlier === null && <p role="alert">Earlier check-ins could not load. Refresh to retry.</p>}
         {review && earlier && earlier.total > 0 && <details open={expanded} onToggle={e => setExpanded(e.currentTarget.open)} className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm">
           <summary className="cursor-pointer font-semibold">Earlier OPD check-ins ({earlier.total})</summary>
-          <p className="my-2 text-slate-600">Still marked waiting. Excluded from today’s count. Review only.</p>
+          <p className="my-2 text-slate-600">Still marked waiting. Excluded from today’s count. Confirm patient identity before taking action.</p>
           <ul className="divide-y">{earlier.items.map(v => <li key={v.id} className="py-2">
             <strong>#{v.token_number ?? '—'} · {v.department}</strong>
             <div>{displayTime(v, true)} IST · {v.doctor_name || 'Doctor unavailable'}</div>
+            <EarlierActions visit={v} today={today} done={message => {
+              notify(message); setPage(1); refresh(n => n + 1);
+            }}/>
           </li>)}</ul>
           {earlier.total > 5 && <div className="flex items-center justify-between">
             <button className="clinical-button" disabled={page === 1} onClick={() => setPage(page - 1)}>Previous</button>

@@ -34,7 +34,7 @@ if(require.main===module) (async()=>{
       const errors=[];
       page.on('pageerror',e=>errors.push(e.message));
       const root='https://demo.invalid';
-      const visit= {id:'visit',patient_id:'test',doctor_id:portal,status:'CHECKED_IN',department:'General',priority:'NORMAL',token_number:12};
+      const visit= {id:'visit',encounter_type:'OPD',check_in_time:new Date().toISOString(),patient_id:'test',doctor_id:portal,status:'CHECKED_IN',department:'General',priority:'NORMAL',token_number:12};
       await page.route('**/*',route=>{
         const url=new URL(route.request().url());
         if(url.origin!==root)return route.abort();
@@ -49,7 +49,7 @@ if(require.main===module) (async()=>{
           '/clinical/triage':[{id:'visit',patient_id:'test',handover_at:'2026-12-01T09:00:00Z',started_at:visit.status==='IN_PROGRESS'?new Date(Date.now()-600000).toISOString():null,ready:role==='DOCTOR',name:'Synthetic',uhid:'DEMO',token:12,
             doctor_id:'doctor',doctor:'Test Doctor',department:'General',arrived:new Date().toISOString()}],
           '/patients/':{items:[],total:0},'/abdm/status':{integration_enabled:false},
-          '/encounters/':{items:[visit,{...visit,id:'other',doctor_id:'other',token_number:99}],total:2}
+          '/encounters/':url.searchParams.get('waiting_scope')==='earlier'?{items:[],total:0}:{items:[visit,{...visit,id:'other',doctor_id:'other',token_number:99}],total:2}
         };
         if(!(key in data))errors.push(key);
         return route.fulfill({json:data[key]||{}});

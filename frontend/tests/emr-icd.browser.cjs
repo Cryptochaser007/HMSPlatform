@@ -12,7 +12,7 @@ assert.equal(codes.length,12221);
 assert.equal(new Set(codes).size,codes.length);
 assert.ok(codes.every(c => /^[A-Z]\d{2}(\.[A-Z0-9]{1,4})?$/.test(c)));
 const origin='https://test.invalid';
-const context={id:'visit',doctor_id:'doctor',status:'IN_PROGRESS',department:'Synthetic',
+const context={id:'visit',encounter_type:'OPD',check_in_time:new Date().toISOString(),doctor_id:'doctor',status:'IN_PROGRESS',department:'Synthetic',
   patient:{id:'patient',registration_number:'TEST',first_name:'Synthetic',last_name:'Patient',
     date_of_birth:'1990-01-01',gender:'OTHER',allergies:[]},signed_prescriptions:[]};
 (async()=>{
