@@ -135,10 +135,11 @@ async def search(
         sql = " UNION ".join(
             f"""(SELECT d.id FROM public.drugs d WHERE {VISIBLE}
                  AND d.{field} >= :start AND d.{field} < :stop AND d.{field} LIKE :pattern
-                 ORDER BY d.{field} LIMIT {CANDIDATE_LIMIT})"""
+                 ORDER BY d.{field} LIMIT :window_size)"""
             for field in ("name", "generic_name")
         )
-        hits = await fetch(db, sql, hospital=hospital, start=start, stop=stop, pattern=start + "%")
+        hits = await fetch(db, sql, hospital=hospital, start=start, stop=stop,
+                           pattern=start + "%", window_size=max(20, limit))
         ids = [hit["id"] for hit in hits] or None
     prefix_hits = bool(ids)
     cache = None if in_stock or prefix_hits else await get_redis()
