@@ -111,8 +111,9 @@ async def search_mode(db: AsyncSession, hospital: str) -> bool:
 
 async def search(
     db: AsyncSession, hospital: str, query: str, in_stock: bool, limit: int,
-    *, actor: str | None = None, inhouse: bool | None = None,
+    *, actor: str | None = None, inhouse: bool | None = None, quick: bool = False,
 ) -> list[dict]:
+    original = query
     query = normalize(query)
     if len(query) < 2 or not any(ch.isalnum() for ch in query):
         raise HTTPException(422, "Enter at least two characters to search for a medicine")
@@ -125,8 +126,22 @@ async def search(
                               "prefix": escape_like(query) + "%", "contains": "%" + escape_like(query) + "%"}
     # Cache catalog candidates only. Availability and inventory-based ordering are read on every request.
     key = f"rx:search:{hospital}:{hashlib.sha256(query.encode()).hexdigest()}:{int(in_stock)}"
-    cache = None if in_stock else await get_redis()
+    # Bound common autocomplete reads on existing name indexes. Full searches
+    # retain fuzzy and substance matching, including on an empty prefix result.
     ids = None
+    if quick and not in_stock and query.isascii() and query.isalpha():
+        start = query.capitalize()
+        stop = start[:-1] + chr(ord(start[-1]) + 1)
+        sql = " UNION ".join(
+            f"""(SELECT d.id FROM public.drugs d WHERE {VISIBLE}
+                 AND d.{field} >= :start AND d.{field} < :stop AND d.{field} LIKE :pattern
+                 ORDER BY d.{field} LIMIT {CANDIDATE_LIMIT})"""
+            for field in ("name", "generic_name")
+        )
+        hits = await fetch(db, sql, hospital=hospital, start=start, stop=stop, pattern=start + "%")
+        ids = [hit["id"] for hit in hits] or None
+    prefix_hits = bool(ids)
+    cache = None if in_stock or prefix_hits else await get_redis()
     try:
         raw = await cache.get(key) if cache else None
         if raw is not None:
@@ -157,7 +172,7 @@ async def search(
                  OR d.dose_form ILIKE :form ESCAPE '!' OR d.drug_type::text ILIKE :form ESCAPE '!')
         """
         params.update(strength=strength, form="%" + escape_like(form) + "%")
-    return await fetch(db, f"""
+    rows = await fetch(db, f"""
         WITH stock AS MATERIALIZED ({STOCK}), favorites AS MATERIALIZED (
             SELECT drug_id FROM public.doctor_favorite_drugs WHERE hospital_id=:hospital AND doctor_id=:actor
         ),
@@ -179,6 +194,9 @@ async def search(
                  {score} DESC,lower(d.name) LIKE :prefix ESCAPE '!' DESC,d.name,d.id
         LIMIT :limit
     """, **params, ids=ids, in_stock=in_stock, limit=limit, actor=actor, inhouse=inhouse)
+    if prefix_hits and not rows:
+        return await search(db, hospital, original, in_stock, limit, actor=actor, inhouse=inhouse)
+    return rows
 
 
 async def suggestions(

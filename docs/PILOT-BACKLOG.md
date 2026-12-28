@@ -149,3 +149,7 @@ ABDM impact review against 78d446e: only encounter list filtering and local pres
 - Explicit labelled strengths are filtered before stock and favourite ranking. No dose conversions. Stock and clinic mode remain live. A missing match can reflect the limited catalogue candidate set.
 - Show strength and form in the picker. Enter selects a highlighted result. Free text remains available via Add medicine.
 - Release check on Pilot: record initial and repeated request latency separately against the 300 ms target. Verify exact labelled strengths, low and replenished stock, clinic mode, allergy check, signing and PDF. No external ABDM or email activity.
+
+- F.1. Fit medicine suggestions above or below the input, clear the signing bar, and scroll keyboard selection into view.
+- F.2. Disable repeated catalogue entries and reject duplicate IDs server-side. Require review for identical recorded ingredient and labelled strength across products. Free text and incomplete metadata need clinician review.
+- F.3. Use bounded indexed prefix suggestions with live inventory. Search full catalogue restores the broader fuzzy lookup. A prefix miss also tries the broader lookup. Benchmark separately from autocomplete debounce and browser network time.

@@ -230,9 +230,9 @@ class ClinicalService:
                 detail="Only draft prescriptions can be signed",
             )
         review = await rx_allergy.check(db, prescription.encounter_id, prescription.items)
-        if review.warnings and review.allergy_review != allergy_review:
+        if (review.warnings or review.overlaps) and review.allergy_review != allergy_review:
             raise HTTPException(409, {
-                "message": "Review the recorded allergy matches before signing.",
+                "message": "Review the medication warnings before signing.",
                 **review.model_dump(),
             })
         prescription.status = PrescriptionStatus.SIGNED

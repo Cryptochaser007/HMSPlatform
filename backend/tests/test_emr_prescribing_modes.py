@@ -95,6 +95,12 @@ async def test_allergy_review_signed_repeat_and_print():
             await conn.execute("UPDATE public.patients SET allergies='[\"DUMMYCYCLINE\"]'::jsonb WHERE id=$1", UUID(patient["id"]))
             details = {"drug_id": drug, "drug_name": "Alternate submitted label"}
             check = {"encounter_id": visit["id"], "items": [details]}
+            endpoint = PRESCRIPTIONS + "/check-allergies"
+            await call(doctor, "POST", endpoint, {**check, "items": [details, details]}, 422)
+            other = await global_drug(conn, "Second brand", "Dummycycline", str(uuid4().int)[:16])
+            pair = [details, {**details, "drug_id": other}]
+            review = await call(doctor, "POST", endpoint, {**check, "items": pair})
+            assert len(review["overlaps"]) == 1
             allergy = await call(doctor, "POST", PRESCRIPTIONS + "/check-allergies", check)
             assert allergy["warnings"] == [{"drug_id": drug, "drug_name": "Synthetic prescription brand",
                                            "recorded_allergy": "DUMMYCYCLINE"}]
@@ -104,6 +110,10 @@ async def test_allergy_review_signed_repeat_and_print():
                 "meal_timing": ["After Food", "With Water"], "instructions": "Synthetic instructions",
             }], "clinical_context": {"diagnosis": "Synthetic diagnosis <example>", "icd10_codes": ["Z00.0"],
                                      "follow_up_date": "2027-01-15", "vitals": {"pulse": 72}}}
+            combined = {**payload, "items": [{**payload["items"][0], **item} for item in pair]}
+            double = await call(doctor, "POST", PRESCRIPTIONS, combined, 201)
+            await call(doctor, "PUT", PRESCRIPTIONS + "/" + double["id"] + "/sign",
+                       {"allergy_review": allergy["allergy_review"]}, 409)
             draft = await call(doctor, "POST", PRESCRIPTIONS, payload, 201)
             await call(doctor, "GET", PRESCRIPTIONS + "/" + draft["id"] + "/pdf", status=404)
             latest = f"{CLINICAL}/patients/{patient['id']}/last-prescription"

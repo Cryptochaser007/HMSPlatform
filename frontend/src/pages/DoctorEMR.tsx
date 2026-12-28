@@ -147,7 +147,7 @@ function ConsultationWorkspace({ id }: { id: string }) {
     }
     if (!rxDraft.ready) {
       setTab('Prescription');
-      setError('Review the prescription. Add any selected medicine, complete the regimen, and acknowledge any allergy matches.');
+      setError('Review the prescription. Add any selected medicine, complete the regimen, and acknowledge any medication warnings.');
       return;
     }
     setBusy(true);
@@ -165,7 +165,7 @@ function ConsultationWorkspace({ id }: { id: string }) {
       if (isAxiosError(failure) && [401, 403].includes(failure.response?.status ?? 0) && !await verifySession()) return;
       const detail = isAxiosError(failure) && failure.response?.status === 409 ? failure.response.data?.detail : null;
       if (detail && Array.isArray(detail.warnings) && typeof detail.allergy_review === 'string') {
-        setUpdatedReview(detail); setTab('Prescription'); setError('Review the recorded allergy matches before signing.');
+        setUpdatedReview(detail); setTab('Prescription'); setError('Review the medication warnings before signing.');
       } else setError(patientError(failure));
     } finally { setBusy(false); }
   }
@@ -262,7 +262,7 @@ function ConsultationWorkspace({ id }: { id: string }) {
       ? <HIULongitudinalPanel key={id} encounterId={id} />
       : <p>Only the assigned doctor can request history during an active consultation.</p>)}
 
-    <footer className="clinical-surface sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-3 p-4">
+    <footer data-consultation-footer className="clinical-surface sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-3 p-4">
       <label className="text-sm font-semibold">Follow-up date
         <input type="date" value={followUp} disabled={!canEdit || busy} className="clinical-field ml-2"
           onChange={event => setFollowUp(event.target.value)} />
@@ -271,7 +271,7 @@ function ConsultationWorkspace({ id }: { id: string }) {
         {canEdit && !icdCode && !diagnosis.trim() && Object.values(soap).every(value => !value.trim()) &&
           <p role="status" className="text-sm text-amber-900">No SOAP notes or diagnosis entered. Signing will finalise this visit without them.</p>}
         {canEdit && <span className="text-xs text-slate-600">{rxDraft.items.length} Rx · {labs.length} lab · {scans.length} radiology</span>}
-        {canEdit && <button type="button" className="clinical-primary" disabled={busy} onClick={() => void complete()}>
+        {canEdit && <button type="button" className="clinical-primary" disabled={busy || rxDraft.pendingSelection} onClick={() => void complete()}>
           {busy ? 'Signing…' : 'Complete & sign consultation'}
         </button>}
         {completed && <StatusPill tone="positive">{context.latest_note?.finalized_at ? 'Signed consultation' : 'Completed visit'}</StatusPill>}

@@ -207,7 +207,7 @@ async def create_prescription(
         new_value={"item_count": len(prescription.items)},
     )
     return PrescriptionResponse.model_validate(prescription).model_copy(
-        update={"warnings": review.warnings, "allergy_review": review.allergy_review},
+        update={"warnings": review.warnings, "overlaps": review.overlaps, "allergy_review": review.allergy_review},
     )
 
 
@@ -280,7 +280,7 @@ async def sign_prescription(
         new_value={"status": "SIGNED", "allergy_warning_count": len(review.warnings)},
     )
     return PrescriptionResponse.model_validate(prescription).model_copy(
-        update={"warnings": review.warnings, "allergy_review": review.allergy_review},
+        update={"warnings": review.warnings, "overlaps": review.overlaps, "allergy_review": review.allergy_review},
     )
 
 

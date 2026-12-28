@@ -185,9 +185,9 @@ export type StockBatch = {
 };
 
 export const pharmacyApi = {
-  async searchDrugs(q: string, inStockOnly = false, signal?: AbortSignal) {
+  async searchDrugs(q: string, inStockOnly = false, signal?: AbortSignal, quick = false) {
     return (await api.get<PharmacyMode & { items: MedicineMatch[] }>('/pharmacy/drugs/search', {
-      params: { q, in_stock_only: inStockOnly, include_metadata: true }, signal,
+      params: { q, in_stock_only: inStockOnly, include_metadata: true, quick }, signal,
     })).data;
   },
   async setFavorite(id: string, selected: boolean) {

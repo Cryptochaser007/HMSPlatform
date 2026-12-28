@@ -39,7 +39,7 @@ function medicineItem(item: DiagnosisSuggestion): PrescriptionItem {
   };
 }
 
-export type ConsultationRxDraft = { items: PrescriptionItem[]; acknowledged: string | null; ready: boolean };
+export type ConsultationRxDraft = { items: PrescriptionItem[]; acknowledged: string | null; pendingSelection?: boolean; ready: boolean };
 
 export function PrescriptionEditor({ encounterId, patientId, assessment, doctorName, department, canPrescribe, focused, onFocus,
   inhouse, allowFavorites, vitals, defaultFollowUp, onConsultationDraft, signedPrescription, updatedReview,
@@ -104,7 +104,7 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
     item.quantity && item.quantity > 0 && item.quantity <= 10000 && Number.isInteger(item.quantity));
 
   useEffect(() => {
-    onConsultationDraft?.({ items, acknowledged, ready: !draft.drug_name.trim() && (
+    onConsultationDraft?.({ items, acknowledged, pendingSelection: !!draft.drug_name.trim(), ready: !draft.drug_name.trim() && (
       !items.length || (readyToSign && (!review.allergy_review || review.allergy_review === acknowledged))
     ) });
   }, [onConsultationDraft, items, acknowledged, draft.drug_name, readyToSign, review.allergy_review]);
@@ -184,7 +184,7 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
         identifier = saved.id;
         setDraftId(identifier);
         setItems(saved.items);
-        setReview({ warnings: saved.warnings ?? [], allergy_review: saved.allergy_review ?? null });
+        setReview({ overlaps: saved.overlaps, warnings: saved.warnings ?? [], allergy_review: saved.allergy_review ?? null });
         if (saved.allergy_review && saved.allergy_review !== acknowledged) return;
       }
       const result = await clinicalApi.signPrescription(identifier, acknowledged);
@@ -257,15 +257,19 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
     {canPrescribe && !onConsultationDraft && <label className="block text-sm font-semibold">Follow-up date
       <input type="date" className="clinical-field ml-2" value={followUp} disabled={blocked} onChange={event => setFollowUp(event.target.value)} />
     </label>}
-    {!!review.warnings.length && <aside className="space-y-2 rounded-xl border border-amber-400 bg-amber-50 p-3 text-amber-950">
-      <p role="alert" className="font-semibold">Recorded allergy match</p>
+    {(!!review.warnings?.length || !!review.overlaps?.length) && <aside className="space-y-2 rounded-xl border border-amber-400 bg-amber-50 p-3 text-amber-950">
+      {review.overlaps?.map(pair => <div role="alert" key={JSON.stringify(pair)}>
+        <strong>Possible duplicate ingredient · {pair.ingredient} · {pair.strength}</strong>
+        <p>{pair.first_name} and {pair.second_name}. Remove one or confirm both are intentional.</p>
+      </div>)}
+      {!!review.warnings?.length && <p role="alert" className="font-semibold">Recorded allergy match</p>}
       <ul className="list-inside list-disc text-sm">
         {review.warnings.map(warning => <li key={JSON.stringify(warning)}>{warning.drug_name} matches {warning.recorded_allergy}</li>)}
       </ul>
       {!signed && <label className="flex items-center gap-2 text-sm font-semibold">
         <input type="checkbox" checked={!!review.allergy_review && acknowledged === review.allergy_review} disabled={busy}
           onChange={event => setAcknowledged(event.target.checked ? review.allergy_review : null)} />
-        I reviewed the recorded allergy matches and verified this prescription.
+        I reviewed all medication warnings and verified this prescription.
       </label>}
     </aside>}
     {allergyStatus && !signed && <p role="status" className="text-sm text-amber-800">{allergyStatus}</p>}
@@ -305,7 +309,7 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
       </li>)}
     </ul>}
     {!blocked && <form onSubmit={addEntry} className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
-      <MedicineCatalog value={draft.drug_name} selected={draft.drug_id} onPick={addCatalog} inhouse={inhouse} favorites={allowFavorites}
+      <MedicineCatalog added={items} value={draft.drug_name} selected={draft.drug_id} onPick={addCatalog} inhouse={inhouse} favorites={allowFavorites}
         onChange={value => setDraft(current => ({ ...current, drug_name: value, drug_id: undefined, snomed_ct_code: undefined,
           route: current.drug_id ? '' : current.route }))} />
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -328,7 +332,7 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
         <button className="clinical-button" type="button" disabled={busy} onClick={() => void printPdf()}><Printer className="h-4 w-4" aria-hidden /> Print Rx PDF</button>
       </div>}
       {canPrescribe && !onConsultationDraft && <button className="clinical-primary" type="button"
-        disabled={busy || signed || !readyToSign || (!!draftId && !!review.allergy_review && acknowledged !== review.allergy_review)}
+        disabled={busy || signed || !!draft.drug_name.trim() || !readyToSign || (!!draftId && !!review.allergy_review && acknowledged !== review.allergy_review)}
         onClick={() => void sign()}>
         {signed ? 'Signed' : draftId ? 'Retry signing' : 'Save and sign prescription'}
       </button>}

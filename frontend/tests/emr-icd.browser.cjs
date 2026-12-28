@@ -32,6 +32,9 @@ const context={id:'visit',encounter_type:'OPD',check_in_time:new Date().toISOStr
       if(key.endsWith('/check-allergies'))return send({warnings:[],allergy_review:null});
       if(key.endsWith('/drugs/search')){
         const term=url.searchParams.get('q');
+        if(term==='Many') return send({has_inhouse_pharmacy:true,items:Array.from({length:15},(_,i)=>({
+          id:'test'+i,name:'Example '+i,strength:'1 g',drug_type:'TABLET',stock_status:'EXTERNAL_RX'
+        }))});
         if(term==='Synth') return new Promise(resolve=>setTimeout(()=>resolve(send({
           has_inhouse_pharmacy:true,items:[{id:'old',name:'Old result',strength:'1 g'}]})),600));
         return send({has_inhouse_pharmacy:true,items:[{id:'current',name:'Synth tablet',strength:'500 mg',
@@ -68,7 +71,28 @@ const context={id:'visit',encounter_type:'OPD',check_in_time:new Date().toISOStr
     await medicine.press('Enter');
     assert.equal(await medicine.inputValue(),'Synth tablet');
     await page.getByText('Catalog medicine selected.').waitFor();
-    await medicine.fill('');
+    await page.getByRole('button',{name:/Add medicine/i}).click();
+    await medicine.fill('Synth 500 mg');
+    await option.waitFor();
+    assert.equal(await option.getAttribute('aria-disabled'),'true');
+    const bounds=await option.boundingBox();
+    assert.ok(bounds.y>=0 && bounds.y+bounds.height <= (await page.locator('[data-consultation-footer]').boundingBox()).y);
+    await medicine.press('ArrowDown');
+    await medicine.press('Enter');
+    assert.equal(await medicine.inputValue(),'Synth 500 mg');
+    await medicine.fill('Many');
+    await page.getByText('Example 14',{exact:true}).waitFor();
+    for(let i=0;i<15;i++) await medicine.press('ArrowDown');
+    const last=await page.getByRole('option',{selected:true,name:/Example 14/}).boundingBox();
+    const list=await page.getByRole('listbox',{name:'Medicines'}).boundingBox();
+    assert.ok(last.y>=list.y-1 && last.y+last.height<=list.y+list.height+1);
+    const full=page.waitForRequest(req=>req.url().includes('quick=false'));
+    await page.getByRole('button',{name:'Search full catalogue'}).click();
+    await full;
+    await medicine.press('Escape');
+    assert.equal(await medicine.getAttribute('aria-expanded'),'false');
+    await load();
+    await page.getByText(/No SOAP notes/).waitFor();
     await sign();
     assert.deepEqual(writes[0].icd_codes,[]);
     await load();

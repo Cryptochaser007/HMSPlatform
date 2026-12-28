@@ -188,7 +188,7 @@ async def test_strength_before_stock_limit_and_form():
     async with AsyncClient(transport=transport, base_url="https://test") as admin:
         await tenant(admin)
         await call(admin, "PATCH", "/api/v1/tenants/settings", {"has_inhouse_pharmacy": True})
-        name = "Synth" + uuid4().hex[:8]
+        name = "Synth" + "".join(chr(97 + i % 26) for i in uuid4().bytes[:8])
         for strength in ("1 g", "500 mg/mL", "500 mg + 10 mg", "1500 mg", "0.500 mg", "500 mg"):
             drug = await call(admin, "POST", "/api/v1/pharmacy/drugs", {
                 "name": name + " " + strength, "generic_name": name, "drug_type": "TABLET", "strength": strength,
@@ -200,6 +200,7 @@ async def test_strength_before_stock_limit_and_form():
             "strength": "5 mg + 5 mL",
         }, 201)
         liquid_hits = await call(admin, "GET", SEARCH + "?q=" + quote(name + " 5mg/5ml"))
+        assert await call(admin, "GET", SEARCH + "?quick=true&q=" + quote(name + " 5mg/5ml")) == liquid_hits
         assert [(item["id"], item["strength"]) for item in liquid_hits] == [(liquid["id"], "5 mg/5 mL")]
         assert not await call(admin, "GET", SEARCH + "?q=" + quote(name + " 5mg"))
         url = SEARCH + "?limit=1&q=" + name

@@ -124,7 +124,17 @@ class AllergyWarning(BaseModel):
     recorded_allergy: str
 
 
+class MedicineOverlap(BaseModel):
+    first_id: str
+    second_id: str
+    first_name: str
+    second_name: str
+    ingredient: str
+    strength: str
+
+
 class AllergyReview(BaseModel):
+    overlaps: list[MedicineOverlap] = Field(default_factory=list)
     warnings: list[AllergyWarning] = Field(default_factory=list)
     allergy_review: str | None = None
 
