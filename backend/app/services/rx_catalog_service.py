@@ -28,8 +28,16 @@ STOCK = """
         AND quantity_in_stock>0 AND expiry_date>CURRENT_DATE
     GROUP BY drug_id
 """
+# A legacy import joined numerator and denominator with "+". Only use
+# a ratio copied verbatim from a single-strength source label, never infer it.
+LABEL_STRENGTH = r"""CASE WHEN d.name LIKE '%/%' AND d.name NOT LIKE '%+%'
+    AND d.name NOT ILIKE '% and %' AND d.strength NOT LIKE '%/%'
+    AND (d.strength NOT LIKE '%+%' OR d.strength ~* '[0-9][ ]*ml$')
+    THEN coalesce(substring(d.name FROM
+        '(?i)(?:^|[^0-9.,])((?:[0-9]+[.])?[0-9]+[ ]*(mcg|mg|g|iu|units?)[ ]*/[ ]*(?:(?:[0-9]+[.])?[0-9]+[ ]*)?ml)\M'),
+        d.strength) ELSE d.strength END"""
 MEDICINE = f"""
-    d.id,d.name,d.generic_name,d.brand_name,d.substance_name,d.strength,d.drug_type,d.dose_form,
+    d.id,d.name,d.generic_name,d.brand_name,d.substance_name,{LABEL_STRENGTH} AS strength,d.drug_type,d.dose_form,
     d.route_of_administration,d.snomed_ct_code,{LIVE_FORMULARY} AS is_hospital_formulary,
     coalesce(s.qty,0) AS available_qty,s.mrp,
     CASE WHEN s.qty IS NULL THEN 'EXTERNAL_RX'
@@ -141,8 +149,8 @@ async def search(
     # Candidate IDs can be shared across strengths. Availability is always live.
     strength_filter = ""
     if strength:
-        strength_filter = """
-            AND replace(replace(replace(lower(d.strength),' ',''),'μg','mcg'),'µg','mcg')=:strength
+        strength_filter = f"""
+            AND replace(replace(replace(lower({LABEL_STRENGTH}),' ',''),'μg','mcg'),'µg','mcg')=:strength
             AND (d.name ILIKE :contains ESCAPE '!' OR d.generic_name ILIKE :contains ESCAPE '!'
                  OR d.substance_name ILIKE :contains ESCAPE '!' OR d.brand_name ILIKE :contains ESCAPE '!')
             AND (d.name ILIKE :form ESCAPE '!' OR d.generic_name ILIKE :form ESCAPE '!'

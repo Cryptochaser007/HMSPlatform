@@ -195,6 +195,13 @@ async def test_strength_before_stock_limit_and_form():
             }, 201)
             if strength != "500 mg":
                 await inventory(admin, drug["id"])
+        liquid = await call(admin, "POST", "/api/v1/pharmacy/drugs", {
+            "name": name + " 5 mg/5 mL oral syrup", "generic_name": name, "drug_type": "SYRUP",
+            "strength": "5 mg + 5 mL",
+        }, 201)
+        liquid_hits = await call(admin, "GET", SEARCH + "?q=" + quote(name + " 5mg/5ml"))
+        assert [(item["id"], item["strength"]) for item in liquid_hits] == [(liquid["id"], "5 mg/5 mL")]
+        assert not await call(admin, "GET", SEARCH + "?q=" + quote(name + " 5mg"))
         url = SEARCH + "?limit=1&q=" + name
         assert (await call(admin, "GET", url))[0]["stock_status"] == "IN_STOCK"
         for term in ("500 mg", "500MG", "500 mg tablet", "500mg"):
