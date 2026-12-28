@@ -133,9 +133,13 @@ async def search(
         start = query.capitalize()
         stop = start[:-1] + chr(ord(start[-1]) + 1)
         sql = " UNION ".join(
-            f"""(SELECT d.id FROM public.drugs d WHERE {VISIBLE}
-                 AND d.{field} >= :start AND d.{field} < :stop AND d.{field} LIKE :pattern
-                 ORDER BY d.{field} LIMIT :window_size)"""
+            # Apply LIKE after LIMIT. Combining it with the range under RLS
+            # can force a bitmap scan of thousands of generic product rows.
+            f"""SELECT hit.id FROM (
+                    SELECT d.id, d.{field} AS label FROM public.drugs d WHERE {VISIBLE}
+                    AND d.{field} >= :start AND d.{field} < :stop
+                    ORDER BY d.{field} LIMIT :window_size
+                ) hit WHERE hit.label LIKE :pattern"""
             for field in ("name", "generic_name")
         )
         hits = await fetch(db, sql, hospital=hospital, start=start, stop=stop,

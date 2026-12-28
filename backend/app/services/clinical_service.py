@@ -209,6 +209,7 @@ class ClinicalService:
 
     async def sign_prescription(
         self, db: AsyncSession, prescription_id: str, doctor_id: str, allergy_review: str | None = None,
+        overlap_reason: str | None = None,
     ) -> tuple[Prescription, AllergyReview]:
         result = await db.execute(
             select(Prescription).options(selectinload(Prescription.items.and_(PrescriptionItem.is_deleted.is_(False)))).where(
@@ -235,6 +236,10 @@ class ClinicalService:
                 "message": "Review the medication warnings before signing.",
                 **review.model_dump(),
             })
+        if review.overlaps and overlap_reason and overlap_reason.strip():
+            prescription.clinical_context = {
+                **(prescription.clinical_context or {}), "overlap_reason": overlap_reason.strip(),
+            }
         prescription.status = PrescriptionStatus.SIGNED
         prescription.signed_at = datetime.now(UTC)
         await db.flush()
@@ -441,7 +446,8 @@ class ClinicalService:
                     vitals=data.vitals, follow_up_date=data.follow_up_date,
                 ),
             ), doctor_id)
-            _, review = await self.sign_prescription(db, prescription.id, doctor_id, data.allergy_review)
+            _, review = await self.sign_prescription(db, prescription.id, doctor_id, data.allergy_review,
+                                                     data.overlap_reason)
         else:
             prescription, review = None, None
         labs = []

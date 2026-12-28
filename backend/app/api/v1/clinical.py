@@ -268,6 +268,7 @@ async def sign_prescription(
     prescription, review = await clinical_service.sign_prescription(
         db, str(prescription_id), doctor_id=current_user["user_id"],
         allergy_review=data.allergy_review if data else None,
+        overlap_reason=data.overlap_reason if data else None,
     )
 
     logger = await get_audit_logger()

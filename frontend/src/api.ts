@@ -225,7 +225,7 @@ export type ConsultationLabOrder = { test_id: string; priority: string };
 export type ConsultationRadiologyOrder = { modality: string; body_part: string; priority: string };
 export type ConsultationCompletion = {
   request_id: string; subjective: string; objective: string; assessment: string; plan: string; icd_codes: string[];
-  vitals: RecordedVitals; follow_up_date: string | null; prescription: PrescriptionItem[]; allergy_review: string | null;
+  vitals: RecordedVitals; follow_up_date: string | null; prescription: PrescriptionItem[]; overlap_reason?: string; allergy_review: string | null;
   labs: ConsultationLabOrder[]; radiology: ConsultationRadiologyOrder[];
 };
 
@@ -269,8 +269,8 @@ export const clinicalApi = {
   async saveDiagnosisTemplate(payload: DiagnosisTemplate) {
     return (await api.post<{ template_ids: string[] }>('/clinical/diagnosis-suggestions', payload)).data;
   },
-  async signPrescription(id: string, allergyReview?: string | null): Promise<Prescription> {
-    return (await api.put<Prescription>(`/clinical/prescriptions/${id}/sign`, { allergy_review: allergyReview })).data;
+  async signPrescription(id: string, allergyReview?: string | null, overlapReason?: string): Promise<Prescription> {
+    return (await api.put<Prescription>(`/clinical/prescriptions/${id}/sign`, { allergy_review: allergyReview, overlap_reason: overlapReason })).data;
   },
   async checkAllergies(encounterId: string, items: Pick<PrescriptionItem, 'drug_id' | 'drug_name'>[], signal?: AbortSignal) {
     return (await api.post<AllergyReview>('/clinical/prescriptions/check-allergies', { encounter_id: encounterId, items }, { signal })).data;

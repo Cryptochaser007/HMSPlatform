@@ -160,7 +160,7 @@ export function MedicineCatalog({ added = [], value, selected, onChange, onPick,
         {results.map((medicine, i) => <li key={medicine.id} role="presentation"
           className={`flex items-start border-b border-slate-100 last:border-0 ${i === index ? 'bg-sky-100' : 'hover:bg-sky-50'}`}>
           <div id={id + '-' + i} role="option" aria-disabled={duplicate(medicine)} aria-selected={i === index} className="min-w-0 flex-1 cursor-pointer px-3 py-2"
-            onMouseEnter={() => !duplicate(medicine) && setIndex(i)} onMouseDown={event => event.preventDefault()} onClick={() => select(medicine)}>
+            onMouseDown={event => event.preventDefault()} onClick={() => select(medicine)}>
           <p className="text-sm font-semibold text-slate-900">{medicine.name} {duplicate(medicine) && <StatusPill>Already added</StatusPill>}</p>
           <p className="text-xs text-slate-700">{[medicine.generic_name !== medicine.name && medicine.generic_name, medicine.substance_name].filter(Boolean).join(' · ')}</p>
           <p className="text-xs text-slate-600">{[medicine.dose_form || medicine.drug_type, medicine.route_of_administration].filter(Boolean).join(' · ')}</p>

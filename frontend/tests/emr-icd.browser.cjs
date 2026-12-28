@@ -29,7 +29,13 @@ const context={id:'visit',encounter_type:'OPD',check_in_time:new Date().toISOStr
       const send=json=>route.fulfill({json});
       if(key.endsWith('/auth/me'))return send({id:'doctor',hospital_id:'hospital',role:'DOCTOR',is_active:true,full_name:'Synthetic'});
       if(key.endsWith('/abdm/status'))return send({integration_enabled:false});
-      if(key.endsWith('/check-allergies'))return send({warnings:[],allergy_review:null});
+      if(key.endsWith('/check-allergies')){
+        const pair=req.postDataJSON().items;
+        return send(pair.length===2 && pair[1].drug_id==='test0'
+          ? {warnings:[],allergy_review:'a'.repeat(64),overlaps:[{first_id:'current',second_id:'test0',
+            first_name:'Synth tablet',second_name:'Example 0',ingredient:'Synthetic',strength:'1 g'}]}
+          : {warnings:[],allergy_review:null});
+      }
       if(key.endsWith('/drugs/search')){
         const term=url.searchParams.get('q');
         if(term==='Many') return send({has_inhouse_pharmacy:true,items:Array.from({length:15},(_,i)=>({
@@ -91,6 +97,27 @@ const context={id:'visit',encounter_type:'OPD',check_in_time:new Date().toISOStr
     await full;
     await medicine.press('Escape');
     assert.equal(await medicine.getAttribute('aria-expanded'),'false');
+    const signButton=page.getByRole('button',{name:/Complete & sign consultation/i});
+    assert.ok(await signButton.isDisabled());
+    await medicine.click();
+    await page.getByRole('option',{name:/Example 0/}).click();
+    await page.getByRole('button',{name:/Add medicine/i}).click();
+    const ack=page.getByRole('checkbox',{name:/I reviewed/});
+    await ack.waitFor();
+    assert.ok(await ack.isDisabled());
+    assert.equal(await page.locator('li.border-amber-500').count(),2);
+    for(const [field,value] of Object.entries({dosage:'Test',frequency:'Test',route:'Test',Days:'2',Quantity:'3'})){
+      const inputs=page.getByLabel(field,{exact:true});
+      for(const input of await inputs.all()) if(await input.evaluate(el=>el.tagName==='INPUT')) await input.fill(value);
+    }
+    await page.getByLabel(/Clinical justification/).fill('Synthetic rationale');
+    await ack.check();
+    await page.waitForFunction(()=>!document.querySelector('[data-consultation-footer] .clinical-primary').disabled);
+    await page.getByLabel('Quantity',{exact:true}).first().fill('4');
+    assert.ok(!await ack.isChecked() && await signButton.isDisabled());
+    await page.getByRole('button',{name:'Remove duplicate Example 0'}).click();
+    await ack.waitFor({state:'detached'});
+    assert.equal(await page.locator('li.border-amber-500').count(),0);
     await load();
     await page.getByText(/No SOAP notes/).waitFor();
     await sign();

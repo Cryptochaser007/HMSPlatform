@@ -100,5 +100,10 @@ async def check(
     if not findings and not overlaps:
         return AllergyReview()
     serialized = sorted(json.dumps(warning.model_dump(), sort_keys=True) for warning in [*findings, *overlaps])
-    stamp = hashlib.sha256(json.dumps([encounter_id, serialized]).encode()).hexdigest()
+    # Bind acknowledgement to the full regimen, independent of database row order.
+    fields = ("dosage", "frequency", "route", "duration_days", "quantity", "instructions",
+              "meal_timing", "is_substitutable")
+    regimen = sorted(json.dumps([item.drug_id or item.drug_name,
+                                 *[getattr(item, field, None) for field in fields]]) for item in selections)
+    stamp = hashlib.sha256(json.dumps([encounter_id, serialized, regimen]).encode()).hexdigest()
     return AllergyReview(warnings=findings, overlaps=overlaps, allergy_review=stamp)

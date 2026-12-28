@@ -118,7 +118,7 @@ export interface ClinicalNote {
 export type RecordedVitals = Omit<Vitals, 'systolic' | 'diastolic'> & { bp_systolic?: number; bp_diastolic?: number };
 export type MealTiming = 'Before Food' | 'After Food' | 'With Water';
 export type AllergyReview = {
-  overlaps?: { first_name: string; second_name: string; ingredient: string; strength: string }[];
+  overlaps?: { first_id: string; second_id: string; first_name: string; second_name: string; ingredient: string; strength: string }[];
   warnings: { drug_id?: string | null; drug_name: string; recorded_allergy: string }[];
   allergy_review: string | null;
 };

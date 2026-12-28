@@ -155,7 +155,7 @@ function ConsultationWorkspace({ id }: { id: string }) {
       if (!await verifySession()) return;
       const signed = await clinicalApi.completeConsultation(id, {
         ...soap, assessment, request_id: requestId, icd_codes: code ? [code] : [], vitals: { ...vitals, bmi }, follow_up_date: followUp || null,
-        prescription: rxDraft.items, allergy_review: rxDraft.acknowledged, labs, radiology: scans,
+        prescription: rxDraft.items, overlap_reason: rxDraft.reason, allergy_review: rxDraft.acknowledged, labs, radiology: scans,
       });
       setContext(current => current ? { ...current, ...signed.encounter, patient: current.patient, latest_note: signed.note } : current);
       setSoap(current => ({ ...current, assessment: signed.note.assessment ?? '' }));
@@ -244,6 +244,7 @@ function ConsultationWorkspace({ id }: { id: string }) {
     <nav className="clinical-tabs" aria-label="Consultation orders and history">
       {[...orderTabs, ...(abdmEnabled ? ['ABDM History' as const] : [])].map(name =>
         <FocusCard key={name} itemId={name} selectedId={focus.selected} onSelect={() => { focus.toggle(name); setTab(name); }}
+          style={tab === name ? { color: 'white' } : undefined}
           className={tab === name ? 'clinical-primary' : 'clinical-button'}>{name}</FocusCard>)}
     </nav>
     <div hidden={tab !== 'Prescription'}>
@@ -262,16 +263,21 @@ function ConsultationWorkspace({ id }: { id: string }) {
       ? <HIULongitudinalPanel key={id} encounterId={id} />
       : <p>Only the assigned doctor can request history during an active consultation.</p>)}
 
-    <footer data-consultation-footer className="clinical-surface sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-3 p-4">
+    <footer data-consultation-footer className={`clinical-surface flex flex-wrap items-center justify-between gap-3 p-4 ${canEdit && tab === 'Prescription' ? '' : 'sticky bottom-0 z-10'}`}>
       <label className="text-sm font-semibold">Follow-up date
         <input type="date" value={followUp} disabled={!canEdit || busy} className="clinical-field ml-2"
           onChange={event => setFollowUp(event.target.value)} />
       </label>
       <div className="flex flex-wrap items-center gap-2">
-        {canEdit && !icdCode && !diagnosis.trim() && Object.values(soap).every(value => !value.trim()) &&
+        {canEdit && !rxDraft.ready && <button type="button" className="text-sm font-semibold text-amber-900 underline"
+          onClick={() => {
+            setTab('Prescription');
+            requestAnimationFrame(() => document.getElementById('digital-prescription')?.scrollIntoView({block:'start'}));
+          }}>{rxDraft.blocker}</button>}
+        {canEdit && rxDraft.ready && !icdCode && !diagnosis.trim() && Object.values(soap).every(value => !value.trim()) &&
           <p role="status" className="text-sm text-amber-900">No SOAP notes or diagnosis entered. Signing will finalise this visit without them.</p>}
         {canEdit && <span className="text-xs text-slate-600">{rxDraft.items.length} Rx · {labs.length} lab · {scans.length} radiology</span>}
-        {canEdit && <button type="button" className="clinical-primary" disabled={busy || rxDraft.pendingSelection} onClick={() => void complete()}>
+        {canEdit && <button type="button" className="clinical-primary" disabled={busy || !rxDraft.ready} onClick={() => void complete()}>
           {busy ? 'Signing…' : 'Complete & sign consultation'}
         </button>}
         {completed && <StatusPill tone="positive">{context.latest_note?.finalized_at ? 'Signed consultation' : 'Completed visit'}</StatusPill>}
