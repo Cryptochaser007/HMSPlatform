@@ -18,7 +18,8 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
   const id = useId();
   const [focused, setFocused] = useState(false);
   const [inStock, setInStock] = useState(false);
-  const [results, setResults] = useState<MedicineMatch[]>([]);
+  const [response, setResponse] = useState<{key: string; items: MedicineMatch[]}>();
+  const [picked, setPicked] = useState<MedicineMatch>();
   const [index, setIndex] = useState(-1);
   const [status, setStatus] = useState('');
   const [favoriteError, setFavoriteError] = useState('');
@@ -28,9 +29,11 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
   const showStock = serverMode ?? inhouse;
   const filterStock = showStock && allowStockFilter && inStock;
   const query = value.trim();
+  const resultKey = JSON.stringify([query, filterStock, reload]);
+  const results = response?.key === resultKey ? response.items : [];
   const open = focused && !selected && query.length >= 2;
   useEffect(() => {
-    setResults([]); setIndex(-1); setStatus('');
+    setResponse(undefined); setIndex(-1); setStatus('');
     if (!open) return;
     const abort = new AbortController();
     const timer = window.setTimeout(async () => {
@@ -39,15 +42,17 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
         const found = await pharmacyApi.searchDrugs(query, filterStock, abort.signal);
         if (!abort.signal.aborted) {
           setServerMode(found.has_inhouse_pharmacy);
-          setResults(found.items);
-          setStatus(found.items.length ? '' : 'No matching medicines.');
+          setResponse({key: resultKey, items: found.items});
+          setStatus(found.items.length ? '' : filterStock
+            ? 'No matching stock. Clear In-stock only to search the full catalogue.'
+            : 'No match. Check the medicine name, strength and units.');
         }
       } catch (failure) {
         if (!abort.signal.aborted) setStatus(patientError(failure));
       }
-    }, 200);
+    }, 140);
     return () => { clearTimeout(timer); abort.abort(); };
-  }, [query, filterStock, open, reload]);
+  }, [query, filterStock, open, resultKey]);
 
   async function toggleFavorite(medicine: MedicineMatch) {
     setSavingFavorite(medicine.id);
@@ -61,6 +66,7 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
   }
 
   function select(medicine: MedicineMatch) {
+    setPicked(medicine);
     onPick(medicine);
     setFocused(false);
   }
@@ -75,9 +81,9 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
       if (results.length) setIndex(previous => event.key === 'ArrowDown'
         ? Math.min(previous + 1, results.length - 1) : Math.max(0, previous - 1));
     }
-    if (event.key === 'Enter' && open && index >= 0 && results[index]) {
+    if (event.key === 'Enter' && open && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      select(results[index]);
+      if (index >= 0 && results[index]) select(results[index]);
     }
   }
 
@@ -96,9 +102,12 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
     <input id={id} className="clinical-field w-full" role="combobox" aria-autocomplete="list"
       aria-expanded={open} aria-controls={id + '-results'}
       aria-activedescendant={open && index >= 0 ? id + '-' + index : undefined}
-      required maxLength={255} value={value} autoComplete="off" placeholder="Search by name, ingredient or SNOMED CT code"
+      required maxLength={255} value={value} autoComplete="off" placeholder="Name, ingredient, strength or SNOMED CT code"
       onFocus={() => setFocused(true)} onKeyDown={keyboard}
       onChange={event => { setFocused(true); onChange(event.target.value); }} />
+    {selected && picked?.id === selected && <p role="status" className="text-sm text-sky-900">
+      <strong>{picked.strength || 'Strength unavailable'}</strong> · {picked.dose_form || picked.drug_type}
+    </p>}
     {open && <div className="absolute inset-x-0 top-full z-30 mt-1 rounded-xl border border-slate-300 bg-white shadow-xl">
       {status && <p role="status" className="px-3 py-2 text-sm text-slate-700">{status}</p>}
       {favoriteError && <p role="alert" className="px-3 py-2 text-sm text-rose-800">{favoriteError}</p>}
@@ -111,6 +120,7 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
           <p className="text-xs text-slate-700">{[medicine.generic_name !== medicine.name && medicine.generic_name, medicine.substance_name].filter(Boolean).join(' · ')}</p>
           <p className="text-xs text-slate-600">{[medicine.dose_form || medicine.drug_type, medicine.route_of_administration].filter(Boolean).join(' · ')}</p>
           <div className="mt-1 flex flex-wrap gap-2">
+            <StatusPill tone="info">{medicine.strength || 'Strength unavailable'}</StatusPill>
             {showStock && <MedicineStock medicine={medicine} />}
             {medicine.snomed_ct_code && <StatusPill>SNOMED CT {medicine.snomed_ct_code}</StatusPill>}
           </div></div>

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import unicodedata
 from typing import Any
 from uuid import UUID
@@ -66,6 +67,40 @@ async def pharmacy_mode(db: AsyncSession, hospital: str) -> bool:
                                 {"hospital": hospital}))
 
 
+# Match explicit labelled strengths only. Never convert units, infer doses or
+# equate a single ingredient with a combination or a concentration.
+_AMOUNT = r"(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)"
+_UNIT = r"(?:mcg|μg|ug|mg|ng|kg|g|ml|l|iu|units?|%)"
+_STRENGTH = re.compile(
+    rf"(?<![\d.,]){_AMOUNT}\s*{_UNIT}(?:\s*/\s*(?:{_AMOUNT}\s*)?{_UNIT})?(?!\w)"
+)
+
+
+def strength_key(value: str) -> str:
+    return re.sub(r"\s+", "", value).replace("μg", "mcg")
+
+
+def split_strength(value: str) -> tuple[str, str, str]:
+    found = list(_STRENGTH.finditer(value))
+    if not found:
+        return value, "", ""
+    first, last = found[0], found[-1]
+    name, rest = value[:first.start()].strip(), value[last.end():].strip()
+    if not name:
+        name, rest = rest, ""
+    if len(name) < 2 or rest.startswith(("/", "+")):
+        raise HTTPException(422, "Enter the medicine name and complete strength with units.")
+    return name, strength_key(value[first.start():last.end()]), rest
+
+
+async def search_mode(db: AsyncSession, hospital: str) -> bool:
+    # Resolve mode and transaction-local pg_trgm search path in one round trip.
+    return bool(await db.scalar(text("""
+        SELECT has_inhouse_pharmacy, set_config('search_path','pg_catalog,public,extensions',true)
+        FROM public.hospitals WHERE id=:hospital
+    """), {"hospital": hospital}))
+
+
 async def search(
     db: AsyncSession, hospital: str, query: str, in_stock: bool, limit: int,
     *, actor: str | None = None, inhouse: bool | None = None,
@@ -73,19 +108,19 @@ async def search(
     query = normalize(query)
     if len(query) < 2 or not any(ch.isalnum() for ch in query):
         raise HTTPException(422, "Enter at least two characters to search for a medicine")
-    await db.execute(text("SET LOCAL search_path=pg_catalog,public,extensions"))
+    query, strength, form = split_strength(query)
     if inhouse is None:
-        inhouse = await pharmacy_mode(db, hospital)
+        inhouse = await search_mode(db, hospital)
     in_stock = bool(inhouse and in_stock)
     match, score = conditions(query)
     params: dict[str, Any] = {"hospital": hospital, "query": query,
                               "prefix": escape_like(query) + "%", "contains": "%" + escape_like(query) + "%"}
     # Cache catalog candidates only. Availability and inventory-based ordering are read on every request.
     key = f"rx:search:{hospital}:{hashlib.sha256(query.encode()).hexdigest()}:{int(in_stock)}"
-    cache = await get_redis()
+    cache = None if in_stock else await get_redis()
     ids = None
     try:
-        raw = await cache.get(key)
+        raw = await cache.get(key) if cache else None
         if raw is not None:
             cached = json.loads(raw)
             if isinstance(cached, list) and len(cached) <= CANDIDATE_LIMIT:
@@ -98,9 +133,22 @@ async def search(
         )
         ids = [row["id"] for row in result]
         try:
-            await cache.set(key, json.dumps([str(identifier) for identifier in ids]), ex=60)
+            if cache and ids:
+                await cache.set(key, json.dumps([str(identifier) for identifier in ids]), ex=60)
         except RedisError:
             pass
+    # Apply the strength constraint to every source before ranking and pagination.
+    # Candidate IDs can be shared across strengths. Availability is always live.
+    strength_filter = ""
+    if strength:
+        strength_filter = """
+            AND replace(replace(replace(lower(d.strength),' ',''),'μg','mcg'),'µg','mcg')=:strength
+            AND (d.name ILIKE :contains ESCAPE '!' OR d.generic_name ILIKE :contains ESCAPE '!'
+                 OR d.substance_name ILIKE :contains ESCAPE '!' OR d.brand_name ILIKE :contains ESCAPE '!')
+            AND (d.name ILIKE :form ESCAPE '!' OR d.generic_name ILIKE :form ESCAPE '!'
+                 OR d.dose_form ILIKE :form ESCAPE '!' OR d.drug_type::text ILIKE :form ESCAPE '!')
+        """
+        params.update(strength=strength, form="%" + escape_like(form) + "%")
     return await fetch(db, f"""
         WITH stock AS MATERIALIZED ({STOCK}), favorites AS MATERIALIZED (
             SELECT drug_id FROM public.doctor_favorite_drugs WHERE hospital_id=:hospital AND doctor_id=:actor
@@ -118,6 +166,7 @@ async def search(
         FROM candidates c JOIN public.drugs d ON d.id=c.id LEFT JOIN stock s ON s.drug_id=d.id
         LEFT JOIN favorites f ON f.drug_id=d.id
         WHERE {VISIBLE} AND (NOT :in_stock OR s.qty IS NOT NULL)
+        {strength_filter}
         ORDER BY (s.qty IS NOT NULL) DESC,(f.drug_id IS NOT NULL) DESC,
                  {score} DESC,lower(d.name) LIKE :prefix ESCAPE '!' DESC,d.name,d.id
         LIMIT :limit

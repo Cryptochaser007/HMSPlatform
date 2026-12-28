@@ -29,6 +29,14 @@ const context={id:'visit',encounter_type:'OPD',check_in_time:new Date().toISOStr
       const send=json=>route.fulfill({json});
       if(key.endsWith('/auth/me'))return send({id:'doctor',hospital_id:'hospital',role:'DOCTOR',is_active:true,full_name:'Synthetic'});
       if(key.endsWith('/abdm/status'))return send({integration_enabled:false});
+      if(key.endsWith('/check-allergies'))return send({warnings:[],allergy_review:null});
+      if(key.endsWith('/drugs/search')){
+        const term=url.searchParams.get('q');
+        if(term==='Synth') return new Promise(resolve=>setTimeout(()=>resolve(send({
+          has_inhouse_pharmacy:true,items:[{id:'old',name:'Old result',strength:'1 g'}]})),600));
+        return send({has_inhouse_pharmacy:true,items:[{id:'current',name:'Synth tablet',strength:'500 mg',
+          drug_type:'TABLET',stock_status:'LOW_STOCK',available_qty:2}]});
+      }
       if(key.endsWith('/context'))return send(context);
       if(key.endsWith('/complete')){
         writes.push(req.postDataJSON());
@@ -44,6 +52,23 @@ const context={id:'visit',encounter_type:'OPD',check_in_time:new Date().toISOStr
     };
     await load();
     await page.getByText(/No SOAP notes/).waitFor();
+    const medicine=page.getByRole('combobox',{name:'Medicine',exact:true});
+    const pending=page.waitForRequest(req=>req.url().includes('/drugs/search?'));
+    await medicine.fill('Synth');
+    await pending;
+    await medicine.press('Enter');
+    assert.equal(await medicine.inputValue(),'Synth');
+    await medicine.fill('Synth 500 mg');
+    const option=page.getByRole('option',{name:/Synth tablet/});
+    await option.waitFor();
+    await page.waitForTimeout(650);
+    assert.equal(await page.getByText('Old result').count(),0);
+    assert.match(await option.innerText(),/500 mg/);
+    await medicine.press('ArrowDown');
+    await medicine.press('Enter');
+    assert.equal(await medicine.inputValue(),'Synth tablet');
+    await page.getByText('Catalog medicine selected.').waitFor();
+    await medicine.fill('');
     await sign();
     assert.deepEqual(writes[0].icd_codes,[]);
     await load();

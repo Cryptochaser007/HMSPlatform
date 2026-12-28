@@ -143,3 +143,9 @@ ABDM impact review against 78d446e: only encounter list filtering and local pres
 - [x] Reissue a daily token on the original encounter. Keep the appointment slot history and the existing invoice. Do not reissue for new complaints or a new consultation.
 - [x] Block changes for existing clinical notes or started visits. Only admins can close invoiced visits, and only for a single unpaid consultation charge without payment history. No automatic refunds or overnight closures.
 - [ ] Obtain Pilot sign-off before any Production promotion.
+
+## Phase F - Medicine search and prescription reliability
+
+- Explicit labelled strengths are filtered before stock and favourite ranking. No dose conversions. Stock and clinic mode remain live. A missing match can reflect the limited catalogue candidate set.
+- Show strength and form in the picker. Enter selects a highlighted result. Free text remains available via Add medicine.
+- Release check on Pilot: record initial and repeated request latency separately against the 300 ms target. Verify exact labelled strengths, low and replenished stock, clinic mode, allergy check, signing and PDF. No external ABDM or email activity.

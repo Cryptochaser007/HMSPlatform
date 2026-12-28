@@ -42,7 +42,8 @@ async def medicine_autocomplete(
     limit: int = Query(20, ge=1, le=50),
 ) -> dict | list[dict]:
     hospital = current_user["hospital_id"]
-    inhouse = await rx_catalog_service.pharmacy_mode(db, hospital)
+    response.headers["Cache-Control"] = "private, no-store"
+    inhouse = await rx_catalog_service.search_mode(db, hospital)
     response.headers["X-Has-Inhouse-Pharmacy"] = str(inhouse).lower()
     items = await rx_catalog_service.search(db, hospital, q, in_stock_only, limit,
                                             actor=current_user["user_id"], inhouse=inhouse)
