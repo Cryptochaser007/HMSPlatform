@@ -383,11 +383,19 @@ async def bed_status(db: AsyncSession, user: dict, bid: Any, status: str):
 
 
 async def ledger(db: AsyncSession, hid: str, aid: Any) -> dict:
+    # Serialize the snapshot with transfers and billing closure (same lock order).
+    await one(db, """
+        SELECT id FROM public.admissions WHERE hospital_id=:hid AND id=:aid FOR SHARE
+    """, "Inpatient ledger not found", hid=hid, aid=aid)
     header = await one(
         db,
         """
-        SELECT b.id,b.bill_number,b.total_amount,b.payment_status,c.billing_stopped_at
+        SELECT statement_timestamp() AS estimated_at,a.admission_date,
+          (SELECT max(transferred_at) FROM public.bed_transfer_logs
+           WHERE hospital_id=:hid AND admission_id=:aid) AS last_transfer_at,
+          b.id,b.bill_number,b.total_amount,b.payment_status,c.billing_stopped_at
         FROM public.ipd_cases c JOIN public.bills b ON (b.hospital_id,b.id)=(c.hospital_id,c.bill_id)
+        JOIN public.admissions a ON (a.hospital_id,a.id)=(c.hospital_id,c.admission_id)
         WHERE c.hospital_id=:hid AND c.admission_id=:aid
     """,
         "Inpatient ledger not found",
@@ -406,7 +414,31 @@ async def ledger(db: AsyncSession, hid: str, aid: Any) -> dict:
     )
     from app.services.finance import document_label
     header["bill_number"]=document_label(header["bill_number"])
-    header["estimated_unposted_stay"] = await billing_service.estimate_open_stay(db, bid)
+    intervals = await rows(db, """
+        SELECT s.id,w.name AS ward,b.bed_number,s.started_at,s.ended_at,s.bed_daily,s.nursing_daily
+        FROM public.ipd_bed_stays s
+        JOIN public.beds b ON (b.hospital_id,b.id)=(s.hospital_id,s.bed_id)
+        JOIN public.wards w ON (w.hospital_id,w.id)=(b.hospital_id,b.ward_id)
+        WHERE s.hospital_id=:hid AND s.admission_id=:aid ORDER BY s.started_at,s.id
+    """, hid=hid, aid=aid)
+    posted = await rows(db, """
+        SELECT i.reference_id,i.ipd_source AS code,a.base-a.discount AS base,
+          i.is_package_included AS included,CASE WHEN i.is_package_included THEN 0 ELSE a.tax END AS gst,
+          i.total
+        FROM public.bill_items i CROSS JOIN LATERAL public.rcm_line_amounts(
+          i.quantity,i.unit_price,i.discount_percent,i.tax_percent,i.tax_inclusive) a
+        WHERE i.hospital_id=:hid AND i.bill_id=:bid AND NOT i.is_deleted
+          AND i.ipd_source IN ('BED_CHARGE','NURSING') ORDER BY i.ipd_source
+    """, hid=hid, bid=bid)
+    current = await billing_service.open_stay_lines(db, bid, header["estimated_at"])
+    by_stay: dict[str, list[dict]] = {}
+    for line in posted:
+        by_stay.setdefault(str(line.pop("reference_id")), []).append(line)
+    for stay in intervals:
+        key = str(stay.pop("id"))
+        stay["lines"] = by_stay.get(key, []) if stay["ended_at"] else current
+    header["stays"] = intervals
+    header["estimated_unposted_stay"] = sum((line["total"] for line in current), Decimal(0))
     header["payers"] = await payer_balances(db, header["id"], header["total_amount"])
     return header
 

@@ -9,6 +9,12 @@ import { useAuth } from '../context/AuthContext';
 type Bed = { id: string; bed_number: string; ward: string; floor: number; bed_type: string; status: string; admission_id: string | null; daily_charge: number; nursing_daily?: number|null; started_at?: string; admission_date?:string; stay_bed?:number; stay_nursing?:number };
 type Entry = { id: string; name: string; price: number; registration_number: string; department: string; full_name: string };
 type Bill = {
+  estimated_at: string; admission_date: string; last_transfer_at: string | null;
+  stays: {
+    ward: string; bed_number: string; started_at: string; ended_at: string | null;
+    bed_daily: number; nursing_daily: number;
+    lines: { code: string; base: number; gst: number; included: boolean; total: number }[];
+  }[];
   bill_number: string; total_amount: number; estimated_unposted_stay: number; billing_stopped_at: string | null;
   items: { id: string; description: string; total: number; ipd_charge_code: string; is_package_included: boolean; ipd_unpriced: boolean }[];
   payers: { payer: string; share_bps: number; paid: number; allocated: number; balance_due:number }[];
@@ -30,6 +36,44 @@ const input = 'clinical-field';
 const human = (value: string) => value.toLowerCase().replace(/_/g,' ').replace(/^./,c=>c.toUpperCase());
 const money = (amount: number) => new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR'}).format(amount);
 const dateIST = (date:string) => new Date(date).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST';
+function elapsed(start: string, end: string) {
+  const minutes = Math.max(0, Math.floor((Date.parse(end) - Date.parse(start)) / 60000));
+  return minutes < 1 ? 'Under 1 min' : [Math.floor(minutes / 1440) + 'd',
+    Math.floor(minutes / 60) % 24 + 'h', minutes % 60 + 'm'].filter(v => !v.startsWith('0')).join(' ');
+}
+
+function StayHistory({bill}: {bill: Bill}) {
+  if (!bill.stays?.length) return null;
+  return <section className="space-y-3 rounded-xl border border-slate-200 p-4 text-sm tabular-nums">
+    <div className="flex flex-wrap justify-between gap-2">
+      <h3 className="font-semibold">Bed stay history</h3>
+      <span>As of {dateIST(bill.estimated_at)}</span>
+    </div>
+    <p>Admitted {dateIST(bill.admission_date)} ({elapsed(bill.admission_date,bill.estimated_at)}) ·
+      {bill.last_transfer_at ? ' Last transfer ' + dateIST(bill.last_transfer_at) : ' No transfers'}</p>
+    {bill.stays.slice().reverse().map(stay =>
+      <details key={stay.started_at} open={!stay.ended_at} className="rounded-lg bg-slate-50 p-3">
+        <summary className="cursor-pointer">
+          <strong>{stay.ward} · {stay.bed_number}</strong> · {stay.ended_at ? 'Posted' : 'Unposted estimate'}
+          {' '}{stay.lines.length ? money(stay.lines.reduce((n,l) => n + Number(l.total),0)) : 'Breakdown unavailable'}
+          <span className="block text-xs text-slate-600">{dateIST(stay.started_at)} to {stay.ended_at ? dateIST(stay.ended_at) : 'now'}
+            {' ' }({elapsed(stay.started_at,stay.ended_at ?? bill.estimated_at)})</span>
+        </summary>
+        {stay.lines.map(line => {
+          const bed = line.code === 'BED_CHARGE';
+          const rate = bed ? stay.bed_daily : stay.nursing_daily;
+          return <div key={line.code} className="mt-2 flex flex-wrap justify-between gap-2 border-t pt-2">
+            <div>{bed ? 'Bed' : 'Nursing'} · {money(rate)}/day · {money(Number(rate)/24)}/hr
+              <p className="text-xs text-slate-600">Prorated {money(line.base)} · GST {money(line.gst)}
+                {line.included && <span className="text-emerald-800"> · Package covers {money(line.base)}</span>}</p>
+            </div>
+            <strong>{money(line.total)}</strong>
+          </div>;
+        })}
+      </details>)}
+  </section>;
+}
+
 function BedRates({bed, destination=false}:{bed:Bed; destination?:boolean}) {
   const active = !!bed.started_at && !destination;
   const daily = active ? bed.stay_bed : bed.daily_charge;
@@ -370,13 +414,13 @@ export function IPDCenter() {
         <StatusPill tone={Number(a.threshold)>=100?'danger':'warning'}>{a.threshold===100?'Approved cap exceeded':a.threshold+'% of approved cap reached'}</StatusPill>
       </li>)}</ul></Panel>}
       {aid && verified && bill && <><Panel title="Running bill">
-        {selected && <BedRates bed={selected}/>}
         <p className="font-semibold tabular-nums">Due now {money(bill.payers.reduce((sum,p)=>sum+Number(p.balance_due),0))} · Projected charges {money(Number(bill.total_amount)+Number(bill.estimated_unposted_stay))}</p>
         <p className="text-sm">Estimates post on transfer or billing closure. Refresh for the latest estimate.</p>
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="rounded-xl bg-sky-50 p-4"><p className="text-sm text-sky-900">Posted charges</p><strong className="text-2xl">{money(bill.total_amount)}</strong></div>
           <div className="rounded-xl bg-slate-100 p-4"><p className="text-sm text-slate-700">Current stay estimate</p><strong className="text-2xl">{money(bill.estimated_unposted_stay)}</strong></div>
         </div>
+        <StayHistory bill={bill}/>
         <p className="text-sm text-slate-600">{bill.bill_number}</p>
         <div className="overflow-x-auto"><table className="clinical-table">
           <thead><tr><th className="px-3 py-2.5">Charge</th><th className="px-3 py-2.5 text-right">Amount</th></tr></thead>

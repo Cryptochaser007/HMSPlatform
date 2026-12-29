@@ -45,7 +45,8 @@ async def login(client, email):
 
 
 @pytest.mark.asyncio
-async def test_ipd_admission_billing_emar_and_discharge():
+@pytest.mark.parametrize("icu_only", [False, True])
+async def test_ipd_admission_billing_emar_and_discharge(icu_only):
     transport = ASGITransport(app=app)
     async with (
         AsyncClient(transport=transport, base_url="https://test") as admin,
@@ -133,6 +134,47 @@ async def test_ipd_admission_billing_emar_and_discharge():
                 201,
             )
         )["id"]
+        await call(admin, "PUT", base + f"/beds/{target['id']}/tariff",
+                   {"bed_daily": "500", "nursing_daily": "0"})
+        if icu_only:
+            from datetime import datetime, timedelta
+            from decimal import Decimal
+
+            from app.services.billing_service import billing_service
+
+            admission = await call(admin, "POST", base + "/admissions",
+                                   {"encounter_id": encounter, "bed_id": target["id"]}, 201)
+            case = base + "/admissions/" + admission["admission_id"]
+            await call(admin, "PUT", base + "/charge-tariffs", {"code": "SUPPLY:TEST", "price": "169.82"})
+            await call(nurse, "POST", case + "/supplies",
+                       {"event_id": str(uuid4()), "code": "TEST", "quantity": 1}, 201)
+            initial = await call(admin, "GET", case + "/bill")
+            assert initial["total_amount"] == initial["payers"][0]["allocated"] == 169.82
+            assert initial["last_transfer_at"] is None
+            clock = datetime.fromisoformat(initial["stays"][0]["started_at"]) + timedelta(minutes=5)
+            owner = await asyncpg.connect(OWNER)
+            try:
+                tenant = str(await owner.fetchval("SELECT hospital_id FROM users WHERE id=$1", admin_id))
+            finally:
+                await owner.close()
+
+            async def five_minutes():
+                async with async_session_factory() as session:
+                    await session.execute(text("SELECT set_config('app.current_hospital_id',:hid,true)"),
+                                          {"hid": tenant})
+                    return await billing_service.open_stay_lines(session, initial["id"], clock)
+
+            bed, nursing = await five_minutes()
+            assert bed["total"] == Decimal("1.74") and nursing["total"] == bed["gst"] == 0
+            await call(admin, "PUT", "/api/v1/billing/tariffs",
+                       {"service_code": "BED_CHARGE", "service_name": "Synthetic bed",
+                        "category": "IPD_BED", "unit_price": 500, "gst_percentage": 5})
+            bed, nursing = await five_minutes()
+            assert bed["gst"] == Decimal("0.09") and bed["total"] == Decimal("1.83")
+            refreshed = await call(admin, "GET", case + "/bill")
+            assert refreshed["items"] == initial["items"] and refreshed["payers"] == initial["payers"]
+            return
+
         package = (
             await call(
                 admin,
@@ -203,6 +245,12 @@ async def test_ipd_admission_billing_emar_and_discharge():
             await call(nurse, "PUT", base + f"/beds/{first['id']}/status", {"status": "CLEANING"})
             await call(nurse, "PUT", base + f"/beds/{first['id']}/status", {"status": "COMPLETE"})
             amounts = await call(admin, "GET", case + "/bill")
+            previous, current = amounts["stays"]
+            assert previous["ended_at"] == amounts["last_transfer_at"] == current["started_at"]
+            assert current["ended_at"] is None
+            assert previous["lines"][1]["included"] and previous["lines"][1]["total"] == 0
+            assert previous["lines"][0]["total"] == pytest.approx(600, abs=0.05)
+            assert sum(line["total"] for line in current["lines"]) == amounts["estimated_unposted_stay"]
             lines = {row["ipd_charge_code"]: row for row in amounts["items"]}
             assert lines["BED_CHARGE"]["total"] == pytest.approx(600, abs=0.05)
             assert lines["NURSING"]["is_package_included"] and lines["NURSING"]["total"] == 0
