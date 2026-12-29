@@ -60,6 +60,8 @@ interface Receipt {
   receipt_number: string; payment_date:string; transaction_reference?:string;
 }
 interface Credit {
+  refunded_at: string;
+  refund_method: string;
   payment_id: string;
   id: string;
   amount: Amount;
@@ -166,11 +168,16 @@ export function Billing() {
 function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin: boolean }) {
   const metrics = useFocusGroup();
   const invoices = useFocusGroup();
+  const [quickPay, setQuickPay] = useState(false);
+  const openInvoice = (id: string, pay = false) => {
+    setQuickPay(pay);
+    invoices.select(id);
+  };
   const [params, setParams] = useSearchParams();
   const requestedPatient = params.get('patient');
   const [summary, setSummary] = useState<Summary | null>(null);
   const [queue, setQueue] = useState<Queue | null>(null);
-  const [filters, setFilters] = useState({ department: '', payment_status: params.get('status')||'', search: '', payment_method:'', page: 1 });
+  const [filters, setFilters] = useState({ doctor_id: '', department: '', payment_status: params.get('status')||'', search: '', payment_method:'', page: 1 });
   const [range,update]=useState({date_from:params.get('date_from')||'',date_to:params.get('date_to')||''})
   const dates=range.date_from&&range.date_to?range:undefined
   const [revision, setRevision] = useState(0);
@@ -207,10 +214,33 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
   }, [filters, revision, requestedPatient,range,view]);
 
   const refresh = () => setRevision(value => value + 1);
-  const changeFilter = (name: 'department' | 'payment_status' | 'search' | 'payment_method', value: string) => {
+  const changeFilter = (name: 'doctor_id' | 'department' | 'payment_status' | 'search' | 'payment_method', value: string) => {
     invoices.clear();
     setFilters(previous => ({ ...previous, [name]: value, page: 1 }));
   };
+  const [invoiceDoctors, setInvoiceDoctors] = useState<AssignableDoctor[]>([]);
+  const [doctorUnavailable, setDoctorUnavailable] = useState(false);
+  const searchBox = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (view !== 'queue') return;
+    const controller = new AbortController();
+    billingApi.read<AssignableDoctor[]>('/invoice-doctors', undefined, controller.signal)
+      .then(list => {
+        if (!controller.signal.aborted) {
+          setInvoiceDoctors(list);
+          setDoctorUnavailable(false);
+        }
+      }).catch(() => { if (!controller.signal.aborted) setDoctorUnavailable(true); });
+    const shortcut = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented ||
+          document.querySelector('dialog[open], [aria-modal="true"]') ||
+          (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable]'))) return;
+      e.preventDefault();
+      searchBox.current?.focus();
+    };
+    window.addEventListener('keydown', shortcut);
+    return () => { controller.abort(); window.removeEventListener('keydown', shortcut); };
+  }, [view, revision]);
   const metricCards = [
     { name: dates?'Net collections':"Today's net collection" , value: summary && money(summary.total_collected) },
     { name: 'Pending dues', value: summary && money(summary.total_pending) },
@@ -243,9 +273,10 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
           <strong className="mt-2 block break-words text-xl tabular-nums text-slate-950">{value ?? 'Unavailable'}</strong>
         </FocusCard>)}
       </section>
-      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(25rem,1fr)]">
+      <div className="min-w-0">
         <section className="clinical-panel space-y-4 p-4" aria-label="Invoice queue">
           <h2 className="text-lg font-semibold text-slate-900">Invoice queue</h2>
+          <p className="text-sm text-slate-700">For walk-ins, the consultation charge appears after the doctor signs the visit. Issuing a token alone does not create the charge.</p>
           {requestedPatient && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 p-2 text-sm">
             <span>Showing invoices for the selected patient.</span>
             <button type="button" className="clinical-button" onClick={() => {
@@ -256,10 +287,17 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
             {(['department','payment_status'] as const).map(k=><div key={k} className="sm:col-span-2 flex flex-wrap gap-1.5" role="group" aria-label={k==='department'?'Department':'Payment status'}>
               {['',...(k==='department'?departments:statuses)].map(v=><button key={v} aria-pressed={filters[k]===v} className={'rounded-full border px-3 py-2 text-xs font-semibold '+(filters[k]===v?'bg-sky-800 text-white':'bg-white text-slate-700')} onClick={()=>changeFilter(k,v)}>{v?statusText(v):k==='department'?'All departments':'All statuses'}</button>)}
             </div>)}
+            <Field label="Consulting doctor">
+              <select className={inputClass} value={filters.doctor_id} onChange={e=>changeFilter('doctor_id',e.target.value)}>
+                <option value="">All doctors</option>
+                {invoiceDoctors.map(d=><option key={d.id} value={d.id}>{d.full_name}{d.department && ' / '+d.department}</option>)}
+              </select>
+              {doctorUnavailable && <span role="alert">Doctor list unavailable. Reload to retry.</span>}
+            </Field>
             <Field label="Payment method"><select className={inputClass} value={filters.payment_method} onChange={e=>changeFilter('payment_method',e.target.value)}><option value="">All methods</option><Options values={methods}/></select></Field>
             <label className="space-y-1 text-sm font-medium sm:col-span-2">
               <span>Invoice, receipt, UHID or full name</span>
-              <input className={inputClass} value={filters.search}
+              <input ref={searchBox} aria-keyshortcuts="/" className={inputClass} value={filters.search}
                 onChange={event => changeFilter('search', event.target.value)} type="search" maxLength={150} />
             </label>
           </div>
@@ -268,9 +306,16 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
           </div>}
           {!queue && !error && <Skeleton label="Loading invoices" />}
           {queue && queue.items.length === 0 && <EmptyState title="No invoices found">Try a different search or filter.</EmptyState>}
-          <div className="space-y-2">{queue?.items.map(invoice => <article key={invoice.id} className="rounded-xl border border-slate-200"><FocusCard key={invoice.id}
-            itemId={invoice.id} selectedId={invoices.selected} onSelect={invoices.toggle}
-            className="flex w-full flex-wrap items-center justify-between gap-2 p-3 text-left">
+          <p className="hidden text-xs text-slate-700 sm:block">/ Search &middot; Up and Down move between invoices &middot; Enter selects &middot; Esc closes</p>
+          <div className="space-y-2" onKeyDown={event => {
+            if (!(event.target instanceof HTMLElement) || !event.target.matches('[data-invoice]') ||
+                !['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+            const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-invoice]'));
+            event.preventDefault();
+            rows[rows.indexOf(event.target) + (event.key === 'ArrowDown' ? 1 : -1)]?.focus();
+          }}>{queue?.items.map(invoice => <article key={invoice.id} className="rounded-xl border border-l-4 border-slate-200 bg-white focus-within:border-l-sky-700 focus-within:shadow-sm has-[[aria-pressed=true]]:border-l-sky-700"><FocusCard key={invoice.id}
+            data-invoice={invoice.id} aria-haspopup="dialog" itemId={invoice.id} selectedId={invoices.selected} onSelect={openInvoice}
+            className="flex w-full flex-wrap items-center justify-between gap-2 p-3 text-left !opacity-100 !filter-none aria-pressed:bg-sky-50 focus-visible:ring-2 focus-visible:ring-sky-700">
             <span className="min-w-0">
               <strong className="block break-words">{invoice.patient_name || 'Patient record'}</strong>
               <span className="block text-sm text-slate-600">{invoice.bill_number} · {invoice.uhid || 'UHID unavailable'} · {invoice.bill_type} · Issued {dateFormat.format(new Date(invoice.created_at))}</span>
@@ -281,8 +326,8 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
               <strong className="tabular-nums">{money(invoice.balance_due)} due</strong>
             </span>
           </FocusCard><div className="flex flex-wrap gap-3 px-3 pb-3 text-sm font-semibold text-sky-800">
-          <button onClick={()=>{if(invoices.selected!==invoice.id)invoices.toggle(invoice.id)}}>View invoice</button>
-          {paise(invoice.balance_due)>0&&<button onClick={()=>{if(invoices.selected!==invoice.id)invoices.toggle(invoice.id);else document.getElementById('quick-pay')?.click()}}>Record payment</button>}
+          <button aria-haspopup="dialog" onClick={()=>openInvoice(invoice.id)}>View invoice</button>
+          {paise(invoice.balance_due)>0 && !invoice.has_unpriced_items && <button aria-haspopup="dialog" onClick={()=>openInvoice(invoice.id,true)}>Record payment</button>}
           <button onClick={()=>billingApi.pdf(invoice.id).then(b=>saveFile(b,invoice.bill_number+'.pdf')).catch(()=>setError('Download failed'))}>Download PDF</button></div></article>)}</div>
           {queue && queue.total > queue.page_size && <nav className="flex flex-wrap items-center justify-between gap-2" aria-label="Invoice pages">
             <button type="button" className="clinical-button" disabled={filters.page === 1}
@@ -292,18 +337,18 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
               onClick={() => { invoices.clear(); setFilters(p => ({ ...p, page: p.page + 1 })); }}>Next</button>
           </nav>}
         </section>
-        {invoices.selected
-          ? <InvoiceDrawer key={invoices.selected} billId={invoices.selected} canUpdate={canUpdate} isAdmin={isAdmin} close={invoices.clear} refreshQueue={refresh} />
-          : <EmptyState title="Select an invoice">See its charges, payer balances, receipts, and available actions here.</EmptyState>}
+        {invoices.selected && <InvoiceDrawer key={invoices.selected} billId={invoices.selected} quickPay={quickPay}
+          canUpdate={canUpdate} isAdmin={isAdmin} close={invoices.clear} refreshQueue={refresh} />}
       </div>
     </>}
   </section>;
 }
 
-function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
+function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue, quickPay }: {
+  quickPay?: boolean;
   billId: string; canUpdate: boolean; isAdmin: boolean; close: () => void; refreshQueue: () => void;
 }) {
-  const { verifySession } = useAuth();
+  const { verifySession, sessionIssue } = useAuth();
   const [ledger, setLedger] = useState<Ledger | null>(null);
   const [refundReceipt,setRefundReceipt] = useState('');
   const [refundAmount,setRefundAmount] = useState('');
@@ -316,10 +361,33 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
   const [tariffId, setTariffId] = useState('');
   const [showQr, setShowQr] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState('CASH');
+  const [amount, setAmount] = useState('');
   const [paymentPayer, setPaymentPayer] = useState('SELF_PAY');
   const requestId = useRef(crypto.randomUUID());
   const base = '/bills/' + billId;
-  const panel = useRef<HTMLElement>(null);
+  const panel = useRef<HTMLDialogElement>(null);
+  const paymentInput = useRef<HTMLInputElement>(null);
+  const [jump, setJump] = useState<'payer' | 'amount' | null>(quickPay ? 'amount' : null);
+  useEffect(() => {
+    const dialog = panel.current;
+    if (!dialog || sessionIssue) return;
+    const opener = document.activeElement;
+    dialog.showModal();
+    return () => {
+      dialog.close();
+      const target = opener instanceof HTMLElement && opener.isConnected
+        ? opener : document.querySelector<HTMLElement>(`[data-invoice="${billId}"]`) ?? document.querySelector<HTMLElement>('input[aria-keyshortcuts="/"]');
+      target?.focus({preventScroll:true});
+    };
+  }, [billId, sessionIssue]);
+
+  useEffect(() => {
+    if (!jump || !ledger || sessionIssue) return;
+    const target = jump === 'payer' ? panel.current?.querySelector<HTMLSelectElement>('select[name=payer]') : paymentInput.current;
+    target?.scrollIntoView({block:'center'});
+    target?.focus({preventScroll:true});
+    setJump(null);
+  }, [jump, ledger, sessionIssue]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -327,7 +395,6 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
       .then(setLedger).catch((failure: unknown) => {
         if (!controller.signal.aborted) setError(errorMessage(failure));
       });
-    panel.current?.scrollIntoView({ block: 'nearest' });
     return () => controller.abort();
   }, [base]);
 
@@ -354,6 +421,7 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
         });
         setUnpriced(null);
       } else if (action === 'Pay') {
+        if (!withinBalance(value('amount')) || value('payer') !== selectedPayer?.payer) return;
         await billingApi.write('post', base + '/payments', {
           amount: value('amount'), payment_method: value('method'), payer: value('payer'),
           transaction_reference: optional('reference'),
@@ -381,6 +449,7 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
       }
       requestId.current = crypto.randomUUID();
       form.reset();
+      setAmount('');
       setShowQr(false);
       setRefundAmount('');
       setNotice('Saved to the invoice.');
@@ -405,10 +474,20 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
     } catch (failure) { setError(errorMessage(failure)); }
   }
 
-  if (!ledger) return <aside ref={panel} className="clinical-panel p-4">
+  useEffect(() => {
+    if (ledger && panel.current && document.activeElement === document.body) {
+      panel.current.querySelector<HTMLButtonElement>('button[aria-label="Close invoice"]')?.focus({preventScroll:true});
+    }
+  }, [ledger]);
+  const dismiss = () => { if (!busy) close(); };
+  const dialogProps = {
+    ref: panel, className: 'invoice-dialog', 'aria-label': 'Invoice details',
+    onCancel: (event: React.SyntheticEvent) => { event.preventDefault(); dismiss(); },
+  };
+  if (!ledger) return <dialog {...dialogProps}><div className="p-5">
     {error ? <p role="alert">{error}</p> : <Skeleton label="Loading invoice" />}
     <button type="button" className="clinical-button mt-2" onClick={close}>Close invoice</button>
-  </aside>;
+  </div></dialog>;
   const { bill, payments, refunds, payers } = ledger;
   const open = bill.payment_status !== 'CANCELLED' && bill.payment_status !== 'REFUNDED';
   const unpaid = open && Number(bill.balance_due) > 0 && !bill.has_unpriced_items;
@@ -416,6 +495,15 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
     (map[item.rcm_department || bill.bill_type] ??= []).push(item);
     return map;
   }, {});
+  const due = payers.filter(p=>paise(p.balance_due)>0);
+  const selectedPayer = due.find(p=>p.payer===paymentPayer) ?? due[0];
+  const withinBalance = (amount: string) => !!selectedPayer && /^\d+(?:\.\d{1,2})?$/.test(amount) &&
+    paise(amount)>0 && paise(amount)<=paise(selectedPayer.balance_due);
+  const validPayment = withinBalance(amount);
+  const timeline = [
+    ...payments.map(payment => ({at:payment.payment_date, payment, refund:null})),
+    ...refunds.map(refund => ({at:refund.refunded_at, refund, payment:payments.find(p=>p.id===refund.payment_id)})),
+  ].sort((a,b)=>Date.parse(b.at)-Date.parse(a.at));
   const original = payments.find(p=>p.id===refundReceipt) ?? payments[0];
   const remaining = original ? paise(original.amount)-refunds.filter(r=>r.payment_id===original.id)
     .reduce((n,r)=>n+paise(r.amount),0) : 0;
@@ -431,24 +519,64 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
     mode === 'Refund' ? isAdmin && payments.length > 0 : open && bill.payment_status !== 'PAID' && payments.length === 0
   )));
 
-  return <aside ref={panel} className="invoice-panel clinical-panel space-y-4 p-4 xl:sticky xl:top-20 xl:max-h-[calc(100dvh-6rem)] xl:overflow-auto"
-    aria-labelledby="billing-invoice-title">
-    <header className="flex flex-wrap items-start justify-between gap-3">
-      <div className="min-w-0">
-        <p className="text-sm font-bold text-sky-800">{ledger.context?.hospital} · TAX INVOICE</p>
-        <p className="text-xs">{[ledger.context?.address,ledger.context?.phone,ledger.context?.email,ledger.context?.gstin].filter(Boolean).join(' · ')}</p>
-        <p className="text-sm">{[ledger.context?.age!=null?ledger.context.age+' yrs':'',ledger.context?.gender,ledger.context?.abha,ledger.context?.department,ledger.context?.doctor].filter(Boolean).join(' · ')}</p>
-        <h2 id="billing-invoice-title"  className="text-lg font-semibold">{bill.patient_name || 'Patient invoice'}</h2>
-        <p className="break-all text-sm text-slate-600">{bill.uhid} · {bill.bill_number}{bill.created_at && ' · Issued '+new Date(bill.created_at).toLocaleString('en-IN',{dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Kolkata'})+' IST'}</p>
-        <Visit invoice={bill}/>
+  const total = paise(bill.total_amount);
+  const progress = open && total > 0 && !bill.has_unpriced_items
+    ? Math.min(paise(bill.balance_due)>0 ? 99 : 100, Math.max(0, Math.round(paise(bill.paid_amount)*100/total))) : null;
+  const doctor = bill.visit_doctor || ledger.context?.doctor;
+  const department = bill.visit_department || ledger.context?.department;
+  const stamp = (date: string) => new Date(date).toLocaleString('en-IN', {
+    dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Kolkata',
+  }) + ' IST';
+  return <dialog {...dialogProps}>
+    <section className="invoice-panel flex max-h-[92dvh] flex-col">
+    <header className="shrink-0 space-y-3 border-b border-slate-200 bg-slate-50 p-3 sm:p-5">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0 [overflow-wrap:anywhere]">
+          <h2 id="billing-invoice-title" className="text-lg font-bold">{bill.patient_name || 'Patient invoice'}</h2>
+          <p className="text-xs text-slate-700 sm:text-sm">{bill.uhid} &middot; {bill.bill_number}</p>
+        </div>
+        <button type="button" className="clinical-button shrink-0" disabled={busy} onClick={dismiss} aria-label="Close invoice">Close &times;</button>
       </div>
-      <button type="button" className="clinical-button" onClick={close}>Close invoice</button>
+      <dl className="grid grid-cols-3 gap-2 text-xs text-slate-700 sm:text-sm">
+        <div><dt>Invoice total</dt><dd className="invoice-value">{money(bill.total_amount)}</dd></div>
+        <div><dt>Net received</dt><dd className="invoice-value text-emerald-800">{money(bill.paid_amount)}</dd></div>
+        <div><dt>Outstanding</dt><dd className={'invoice-value '+(unpaid?'text-amber-800':'')}>{money(bill.balance_due)}</dd></div>
+      </dl>
+      {progress !== null && <div className="flex items-center gap-3">
+        <progress aria-label="Payment progress" value={progress} max={100} className="h-2 min-w-0 flex-1 overflow-hidden rounded-full accent-emerald-600"/>
+        <span className="text-xs font-semibold text-emerald-800">{progress}% paid</span>
+      </div>}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <InvoiceStatus invoice={bill} />
+        {unpaid && selectedPayer && <button type="button" disabled={busy} className="clinical-primary"
+          onClick={()=>{
+            setUnpriced(null);
+            setAction('Pay');
+            if (due.length === 1) setAmount((paise(selectedPayer.balance_due)/100).toFixed(2));
+            setJump(due.length > 1 ? 'payer' : 'amount');
+          }}>
+          {due.length>1 ? 'Choose payer' : 'Pay remaining '+money(selectedPayer.balance_due)}
+        </button>}
+      </div>
     </header>
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-100 p-3">
-      <InvoiceStatus invoice={bill} />
-      <strong className="tabular-nums">{money(bill.balance_due)} due</strong>
-      <button type="button" className="clinical-button" onClick={() => void download(bill.bill_number)}>Download invoice PDF</button>
-    </div>
+    <div className="invoice-scroll min-h-0 space-y-4 overflow-y-auto overscroll-contain p-3 sm:p-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <p className="text-sm font-bold text-sky-800">{ledger.context?.hospital} &middot; TAX INVOICE</p>
+          <p className="text-xs">{[ledger.context?.address,ledger.context?.phone,ledger.context?.email,ledger.context?.gstin].filter(Boolean).join(' / ')}</p>
+        </div>
+        <button type="button" className="clinical-button" onClick={() => void download(bill.bill_number)}>Download invoice PDF</button>
+      </div>
+      <div className="grid gap-3 border-b border-slate-200 pb-4 text-sm sm:grid-cols-2">
+        <div><h3 className="font-semibold">Patient details</h3>
+          <p>{[ledger.context?.age!=null?ledger.context.age+' yrs':'',ledger.context?.gender,ledger.context?.abha].filter(Boolean).join(' / ')}</p>
+          {bill.created_at && <p>Issued {stamp(bill.created_at)}</p>}
+        </div>
+        <div><h3 className="font-semibold">Consulting doctor</h3>
+          <p>{[doctor,department].filter(Boolean).join(' / ') || 'Not recorded'}</p>
+          {bill.visit_at && <p>Visit {stamp(bill.visit_at)}</p>}
+        </div>
+      </div>
     {Number(ledger.estimated_unposted_stay) > 0 && <p className="rounded-lg bg-sky-50 p-3 text-sm text-slate-800">
       Bed and nursing accrual since the last transfer is estimated at <strong>{money(ledger.estimated_unposted_stay)}</strong>.
       This amount posts at the next transfer or when the stay is closed for billing.
@@ -470,7 +598,7 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
       <h3 className="font-semibold text-slate-900">{department}</h3>
       <ul className="divide-y divide-slate-200">
         {items.map((item,index) => <li key={item.id} className="flex flex-wrap items-start justify-between gap-2 py-2 text-sm">
-          <span><b className="text-slate-500">{index+1}. </b>{item.description}<span className="block text-slate-600">
+          <span><b className="text-slate-500">{index+1}. </b>{item.description.replace(/\bOPD_CONSULT\b/gi,'OPD consultation')}<span className="block text-slate-600">
             Qty {item.quantity} · {money(item.unit_price)} · GST {item.tax_percent}%{item.hsn_sac_code && ' · HSN/SAC ' + item.hsn_sac_code}
           </span></span>
           {item.ipd_unpriced ? (
@@ -494,20 +622,28 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
         <strong>Total received {money(gross/100)}</strong><span>Total refunded {money(returned/100)}</span>
         <strong>Net received {money((gross-returned)/100)}</strong>
       </div>
-      <ul className="divide-y divide-slate-200 text-sm">
-        {payments.map(payment => <li key={payment.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-          <span>{payment.receipt_number} · {payment.payment_method} · <strong>{money(payment.amount)}</strong></span>
-          <button type="button" className="clinical-button" onClick={() => void download(payment.receipt_number, { receipt_id: payment.id })}>Receipt PDF</button>
+      <h4 className="font-semibold">Payment history</h4>
+      <ol className="divide-y divide-slate-200 text-sm" aria-label="Payment history">
+        {timeline.map(({at, payment, refund}) => <li key={refund?.id ?? payment!.id}
+          className="flex flex-wrap items-center justify-between gap-2 py-3">
+          <div className="min-w-0 break-words">
+            <strong className={refund ? 'text-rose-800' : 'text-emerald-800'}>
+              {refund ? money(refund.amount)+' refunded' : money(payment!.amount)+' received'}
+            </strong> &middot; {refund?.refund_method ?? payment?.payment_method}
+            {payment?.payer && ' / '+statusText(payment.payer)}
+            <p>{payment?.receipt_number || 'Original receipt unavailable'}</p>
+            {refund && <p>{refund.credit_note_number} &middot; {money(refund.credit_amount)} credit</p>}
+            <time className="text-xs text-slate-700" dateTime={at}>{new Date(at).toLocaleString('en-IN',
+              {timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'short'})} IST</time>
+          </div>
+          {refund ? <button type="button" className="clinical-button" onClick={()=>void download(refund.credit_note_number,{credit_id:refund.id})}>Refund PDF</button>
+            : payment && <button type="button" className="clinical-button" onClick={()=>void download(payment.receipt_number,{receipt_id:payment.id})}>Receipt PDF</button>}
         </li>)}
-        {refunds.map(refund => <li key={refund.id} className="flex flex-wrap justify-between gap-2 py-2">
-          <span>{refund.credit_note_number}</span><strong>{money(refund.amount)} refunded · {money(refund.credit_amount)} credit</strong>
-          <button type="button" className="clinical-button" onClick={() => void download(refund.credit_note_number, { credit_id: refund.id })}>Refund PDF</button>
-        </li>)}
-      </ul>
+      </ol>
     </section>}
     <div className="flex flex-wrap gap-2" aria-label="Invoice actions">
-      {available.map(mode => <button id={mode==='Pay'?'quick-pay':undefined} key={mode} type="button"  className={!unpriced && action === mode ? primary : "clinical-button"} aria-pressed={!unpriced && action === mode}
-        disabled={busy} onClick={() => { setRefundAmount(''); setAction(mode); setUnpriced(null); setShowQr(false); setError(''); setNotice(''); }}>{mode}</button>)}
+      {available.map(mode => <button id={mode==='Pay'?'quick-pay':undefined} key={mode} type="button"  className={mode === 'Refund' ? 'clinical-button !border-rose-300 !text-rose-800 aria-pressed:!bg-rose-50 aria-pressed:ring-2 aria-pressed:ring-rose-600' : !unpriced && action === mode ? primary : "clinical-button"} aria-pressed={!unpriced && action === mode}
+        disabled={busy} onClick={() => { setAmount(''); setRefundAmount(''); setAction(mode); setUnpriced(null); setShowQr(false); setError(''); setNotice(''); }}>{mode}</button>)}
     </div>
     {error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
     {notice && <p role="status" className="rounded-lg bg-emerald-50 p-2 text-sm text-emerald-800">{notice}</p>}
@@ -543,19 +679,28 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
                 value={refundAmount} onChange={e=>setRefundAmount(e.target.value)}/>
               <span aria-live="polite">Refundable {money(remaining/100)}</span>
               {refundAmount && !validRefund && <span role="alert" className="block text-rose-800">Enter a positive amount within the receipt balance.</span>}
-            </Field> : <Field label="Payment amount"><CurrencyInput /></Field>}
+            </Field> : <div className="min-w-0 space-y-1">
+              <Field label="Payment amount">
+                <input ref={paymentInput} type="number" name="amount" inputMode="decimal" required min="0.01" step="0.01"
+                  max={selectedPayer?.balance_due ?? 0} value={amount} className={inputClass} onChange={e=>setAmount(e.target.value)}/>
+              </Field>
+              {selectedPayer && <button className="clinical-button w-full !border-sky-300 !bg-sky-50 !text-sky-900" type="button" disabled={busy}
+                onClick={()=>setAmount((paise(selectedPayer.balance_due)/100).toFixed(2))}>
+                Pay full {money(selectedPayer.balance_due)} / {statusText(selectedPayer.payer)}
+              </button>}
+              {amount && !validPayment && <p role="alert">Enter a positive amount within this payer's balance.</p>}
+            </div>}
             <Field label="Payment method"><select className={inputClass} name="method" value={action === 'Pay' ? paymentMethod : undefined}
               onChange={event => { if (action === 'Pay') setPaymentMethod(event.target.value); setShowQr(false); }}><Options values={methods} /></select></Field>
             {action === 'Pay' ? <>
-              <Field label="Payer"><select className={inputClass} name="payer" value={payers.some(p => p.payer === paymentPayer && Number(p.balance_due) > 0)
-                ? paymentPayer : payers.find(p => Number(p.balance_due) > 0)?.payer} onChange={event => {
-                setPaymentPayer(event.target.value); setShowQr(false);
+              <Field label="Payer"><select className={inputClass} name="payer" disabled={busy} value={selectedPayer?.payer ?? ''} onChange={event => {
+                setAmount(''); setPaymentPayer(event.target.value); setShowQr(false);
               }}>
                 {payers.filter(payer => Number(payer.balance_due) > 0).map(payer =>
                   <option key={payer.payer} value={payer.payer}>{statusText(payer.payer)} · {money(payer.balance_due)} due</option>)}
               </select></Field>
               <Field label="Transaction reference (optional)"><input className={inputClass} name="reference" maxLength={96} /></Field>
-              {paymentMethod === 'UPI' && paymentPayer === 'SELF_PAY' && payers.some(p => p.payer === 'SELF_PAY' && Number(p.balance_due) > 0) &&
+              {paymentMethod === 'UPI' && selectedPayer?.payer === 'SELF_PAY' && payers.some(p => p.payer === 'SELF_PAY' && Number(p.balance_due) > 0) &&
                 <div className="sm:col-span-2">
                   <button type="button" className="clinical-button" onClick={() => setShowQr(value => !value)}>
                     {showQr ? 'Hide UPI QR' : 'Scan & pay UPI'}
@@ -572,11 +717,13 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
               </label>
             </>}
           </>}
-        <button type="submit" className={primary + ' sm:col-span-2'} disabled={busy || (!unpriced && action==='Refund' && !validRefund)}>
+        <button type="submit" className={primary + ' sm:col-span-2'} disabled={busy || (!unpriced && action==='Pay' && !validPayment) || (!unpriced && action==='Refund' && !validRefund)}>
           {busy ? 'Saving…' : unpriced ? 'Save price' : action === 'Pay' ? 'Record payment' : action === 'Refund' ? 'Record refund' : 'Save ' + action.toLowerCase()}
         </button>
       </form>}
-  </aside>;
+    </div>
+    </section>
+  </dialog>;
 }
 
 function UpiQr({ billId, due }: { billId: string; due: Amount }) {

@@ -2,12 +2,12 @@
 
 ## Release register · 29 Dec 2026
 
-Production source aeeb7ef matches main 047a938. This register supersedes old demo labels. The numbered scenarios below remain acceptance and regression references.
+Production source d1fb635 matches main 8a270ba. This register supersedes old demo labels. The numbered scenarios below remain acceptance and regression references.
 
 | Area | Delivered baseline | Remaining |
 | --- | --- | --- |
 | Patients and OPD (1–2, 11, E) | Details, edit and assigned doctor, nursing handover, stale queue and audited token actions | Regression coverage on every release |
-| Appointments (3, 10) | Separate status labels, check-in guidance, schedule save feedback | G and G.4 in Pilot review. Verify walk-in name and UHID, role actions, wait and consultation times, status counts, filters and refresh. Weekly calendar deferred to L |
+| Appointments (3, 10) | Separate status labels, check-in guidance, schedule save feedback | G through G.4 released via PR #5. Weekly calendar deferred to L |
 | Billing (4–7, 9) | Hospital-specific numbering and prefixes, filters, receipts, EOD, credits, refunds, outstanding filter and cancellation watermark | H and K below |
 | Staff (A–D) | Account lifecycle, archival, activity history and optional cashier permissions | Role dashboard refinements in M |
 | IPD (8) | Current and destination rates, estimated and posted charges, payer balances | I below |
@@ -15,8 +15,8 @@ Production source aeeb7ef matches main 047a938. This register supersedes old dem
 
 ## Remaining work in recommended order
 
-- [ ] G · Validate follow-up quotes and expiry, daily counts across pages, permitted dues, cancellation reasons and duplicate prevention. Pilot only pending review.
-- [ ] H · Add payer-specific Pay full, doctor filter, receipt/refund timeline, keyboard controls, queue contrast and walk-in invoicing guidance. Verify split refunds on mobile and reconcile EOD and CSV by IST payment date.
+- [x] G through G.4 released. Follow-up quotes, counts, cancellation, duplicate prevention and live OPD queue identity and actions.
+- [ ] H (local implementation, Pilot review pending) · Add payer-specific Pay full, doctor filter, receipt/refund timeline, keyboard controls, queue contrast and walk-in invoicing guidance. Verify split refunds on mobile and reconcile EOD and CSV by IST payment date.
 - [ ] I · Stay intervals, transfer clocks, estimate timestamps, five-minute ICU fixture, GST and package reconciliation. Prioritise earlier if inpatient operations begin.
 - [ ] J · Benchmark initial, repeated and full catalogue misses separately against 300 ms. Keep stock live.
 - [ ] K · Review financial and prescription PDF spacing, patient and clinician columns, UHID, grayscale, A4/A5 and multi-page printing.

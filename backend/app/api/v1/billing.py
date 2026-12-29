@@ -92,11 +92,17 @@ async def generate_bill(
     return (await billing_service.present_bills(db, [bill]))[0]
 
 
+@router.get("/invoice-doctors", dependencies=[can_read])
+async def invoice_doctors(db=Depends(get_db)):
+    return await billing_service.invoice_doctors(db)
+
+
 @router.get("/bills", dependencies=[can_read])
 async def list_bills(
     patient_id: UUID | None = None,
     payment_status: PaymentStatus | Literal["OUTSTANDING"] | None = None,
     department: BillType | None = None,
+    doctor_id: UUID | None = None,
     bill_type: BillType | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
@@ -111,6 +117,7 @@ async def list_bills(
         page_size=pagination.page_size,
         patient_id=str(patient_id) if patient_id else None,
         payment_status=payment_status,
+        doctor_id=doctor_id,
         department=bill_type or department,
         search=search,
         date_from=date_from,
@@ -505,6 +512,7 @@ async def export_csv(
     kind: Literal["invoices", "receipts"] = "invoices",
     date_from: date | None = None,
     date_to: date | None = None,
+    doctor_id: UUID | None = None,
     bill_type: BillType | None = None,
     department: BillType | None = None,
     payment_status: PaymentStatus | Literal["OUTSTANDING"] | None = None,
@@ -551,6 +559,7 @@ async def export_csv(
         payment_method=payment_method,
         search=search,
         payment_status=payment_status,
+        doctor_id=doctor_id,
         department=bill_type or department,
         patient_id=str(patient_id) if patient_id else None,
         page_size=5001,

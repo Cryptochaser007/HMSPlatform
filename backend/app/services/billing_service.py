@@ -87,6 +87,16 @@ async def billing_audit(db, actor, entity, entity_id, values, action=AuditAction
     )
 
 
+# Prefer the clinician assigned to the encounter after check-in.
+INVOICE_DOCTORS = """
+    SELECT b.id AS bill_id, COALESCE(e.doctor_id, a.doctor_id) AS doctor_id
+    FROM public.bills b
+    LEFT JOIN public.encounters e ON e.hospital_id=b.hospital_id AND e.id=b.encounter_id
+    LEFT JOIN public.appointments a ON a.hospital_id=b.hospital_id AND a.bill_id=b.id
+    WHERE b.hospital_id=public.hms_current_hospital_id() AND NOT b.is_deleted
+"""
+
+
 class BillingService:
     async def capture_opd_consultation(
         self, db: AsyncSession, encounter: Encounter, tariff: dict, price: Decimal,
@@ -185,12 +195,21 @@ class BillingService:
             raise HTTPException(404, "Bill not found")
         return bill
 
+    async def invoice_doctors(self, db: AsyncSession) -> list[dict]:
+        rows = await db.execute(text("""
+            SELECT DISTINCT u.id, u.full_name, u.department
+            FROM public.users u JOIN (""" + INVOICE_DOCTORS + """) v ON v.doctor_id=u.id
+            WHERE u.hospital_id=public.hms_current_hospital_id()
+            ORDER BY u.full_name, u.id
+        """))
+        return [dict(row) for row in rows.mappings()]
+
     async def list_bills(
         self, db: AsyncSession, page: int = 1, page_size: int = 20,
         patient_id: str | None = None, payment_status: PaymentStatus | str | None = None,
         department: BillType | None = None, search: str | None = None,
         date_from: date | None = None, date_to: date | None = None,
-        payment_method: PaymentMethod | None = None, receipts: bool = False,
+        payment_method: PaymentMethod | None = None, receipts: bool = False, doctor_id: UUID | None = None,
     ) -> dict:
         query: Select = select(Bill).where(Bill.hospital_id == TENANT, Bill.is_deleted.is_(False))
         start,stop=bounds(date_from,date_to)
@@ -198,6 +217,10 @@ class BillingService:
             query=select(Bill,Payment).join(Payment,Payment.bill_id==Bill.id).where(
                 Bill.hospital_id==TENANT, Payment.hospital_id==TENANT,
                 Bill.is_deleted.is_(False),Payment.is_deleted.is_(False))
+        if doctor_id:
+            query = query.where(text(
+                "bills.id IN (SELECT bill_id FROM (" + INVOICE_DOCTORS + ") v WHERE v.doctor_id=:filter_doctor)"
+            ).bindparams(filter_doctor=doctor_id))
         stamp=Payment.payment_date if receipts else Bill.created_at
         if start: query=query.where(stamp>=start)
         if stop: query=query.where(stamp<stop)
@@ -269,12 +292,14 @@ class BillingService:
             GROUP BY bill_id
         """), {"ids": [b.id for b in bills]})).mappings()
         visit_rows = (await db.execute(text("""
-            SELECT a.bill_id::text AS bid,a.slot_start AS visit_at,u.full_name AS visit_doctor,
-                   d.name AS visit_department
-            FROM public.appointments a
-            LEFT JOIN public.users u ON (u.hospital_id,u.id)=(a.hospital_id,a.doctor_id)
+            SELECT b.id::text AS bid,COALESCE(a.slot_start,e.check_in_time,e.appointment_time,e.created_at) AS visit_at,
+                   u.full_name AS visit_doctor,COALESCE(e.department,d.name) AS visit_department
+            FROM public.bills b
+            LEFT JOIN public.appointments a ON (a.hospital_id,a.bill_id)=(b.hospital_id,b.id)
+            LEFT JOIN public.encounters e ON (e.hospital_id,e.id)=(b.hospital_id,b.encounter_id)
+            LEFT JOIN public.users u ON (u.hospital_id,u.id)=(b.hospital_id,COALESCE(e.doctor_id,a.doctor_id))
             LEFT JOIN public.departments d ON (d.hospital_id,d.id)=(a.hospital_id,a.department_id)
-            WHERE a.hospital_id=public.hms_current_hospital_id() AND a.bill_id=ANY(CAST(:ids AS uuid[]))
+            WHERE b.hospital_id=public.hms_current_hospital_id() AND b.id=ANY(CAST(:ids AS uuid[]))
         """), {"ids": [b.id for b in bills]})).mappings()
         visits = {r["bid"]: {k: r[k] for k in ("visit_at", "visit_doctor", "visit_department")}
                   for r in visit_rows}
