@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import AuditAction, get_audit_logger
 from app.core.database import get_db
 from app.core.dependencies import PaginationParams, get_pagination
-from app.core.rbac import Permission, Role
+from app.core.rbac import Permission, Role, has_permission
 from app.core.security import get_current_user, require_permissions
 from app.models.patient import Patient
 from app.schemas.clinical import ConsultationContext
@@ -89,7 +89,13 @@ async def list_encounters(
     )
     items = [EncounterResponse.model_validate(e) for e in res["items"]]
     response.headers["Cache-Control"] = "private, no-store"
-    if items and waiting_scope == "earlier" and current_user["role"] in REVIEW_ROLES:
+    role = Role(current_user["role"])
+    live_queue = (
+        encounter_type == "OPD" and target_date is not None and waiting_scope is None
+        and role in REVIEW_ROLES | {Role.DOCTOR, Role.NURSE}
+        and has_permission(role, Permission.PATIENT_READ)
+    )
+    if items and (live_queue or (waiting_scope == "earlier" and role in REVIEW_ROLES)):
         rows = await db.execute(select(
             Patient.id, Patient.first_name, Patient.last_name, Patient.registration_number
         ).where(Patient.hospital_id == current_user["hospital_id"], Patient.is_deleted.is_(False),

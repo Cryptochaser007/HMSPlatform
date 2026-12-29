@@ -1,21 +1,31 @@
 # OCI Pilot functional testing
 
-## Demo release status · v1.0.0-demo
+## Release register · 29 Dec 2026
 
-Scope below records the original requests. This table supersedes their original queue labels. P0 covers wrong-patient and financial safety. P1 covers the client walkthrough. Remaining enhancements are explicitly deferred.
+Production source aeeb7ef matches main 047a938. This register supersedes old demo labels. The numbered scenarios below remain acceptance and regression references.
 
-| Section | Completed for demo | Deferred |
+| Area | Delivered baseline | Remaining |
 | --- | --- | --- |
-| 1–2 | P0 · Patient details, edit and assigned doctor verified by reviewer | None |
-| 3, 10 | P1 · Distinct appointment, payment and visit labels, visit date, doctor, check-in hint, eligibility feedback and visible session save message. Added preview vs booked follow-up regression. | P2 · Reproduce missing badge in original account, outstanding balance, calendar counts and cancellation reasons. P3 · Weekly grid and icons |
-| 4 | UUID links and existing numbers preserved | P2 · Tenant-specific sequential numbers require concurrency testing and migration review |
-| 5–6 | P0 · Gross by method, credit adjustment, received, refunded and net, receipt-specific limit and invalid refund guard. Existing server limit remains authoritative. | P2 · Extra mobile and split-refund visual checks |
-| 7 | P1 · Cancelled watermark on each page, no-payment message, distinct issue and appointment dates. Four status variants covered in PDF tests. | P2 · Full visual redesign and grayscale print review |
-| 8 | P1 · Single UHID prefix, active rate snapshot and destination rates, hourly costs, unset nursing indication, future rate editor, projected charges and payer dues | P2 · Stay interval history, transfer/elapsed clocks, estimate timestamp, five-minute ICU fixture, GST/package reconciliation |
-| 9 | P1 · Visit date and clinician on appointments, active payment action, zero posted IPD dues distinguished, previous cancellation fix retained | P2 · Filters, receipt search, Pay full, keyboard shortcuts, timeline and queue contrast |
-| 11 | P1 · Assigned patient, persistent nursing status, IST handover and elapsed consultation timer. Backend and narrow-screen refresh checks added. | None |
+| Patients and OPD (1–2, 11, E) | Details, edit and assigned doctor, nursing handover, stale queue and audited token actions | Regression coverage on every release |
+| Appointments (3, 10) | Separate status labels, check-in guidance, schedule save feedback | G and G.4 in Pilot review. Verify walk-in name and UHID, role actions, wait and consultation times, status counts, filters and refresh. Weekly calendar deferred to L |
+| Billing (4–7, 9) | Hospital-specific numbering and prefixes, filters, receipts, EOD, credits, refunds, outstanding filter and cancellation watermark | H and K below |
+| Staff (A–D) | Account lifecycle, archival, activity history and optional cashier permissions | Role dashboard refinements in M |
+| IPD (8) | Current and destination rates, estimated and posted charges, payer balances | I below |
+| EMR (F through F.4) | Strength matching, picker, duplicate review and signing checks | J below |
 
-Remaining release risk · budget 300 ms for end-to-end medicine search. Record actual timings separately from correct stock ranking. Avoid stale cached stock.
+## Remaining work in recommended order
+
+- [ ] G · Validate follow-up quotes and expiry, daily counts across pages, permitted dues, cancellation reasons and duplicate prevention. Pilot only pending review.
+- [ ] H · Add payer-specific Pay full, doctor filter, receipt/refund timeline, keyboard controls, queue contrast and walk-in invoicing guidance. Verify split refunds on mobile and reconcile EOD and CSV by IST payment date.
+- [ ] I · Stay intervals, transfer clocks, estimate timestamps, five-minute ICU fixture, GST and package reconciliation. Prioritise earlier if inpatient operations begin.
+- [ ] J · Benchmark initial, repeated and full catalogue misses separately against 300 ms. Keep stock live.
+- [ ] K · Review financial and prescription PDF spacing, patient and clinician columns, UHID, grayscale, A4/A5 and multi-page printing.
+- [ ] L · Daily and weekly doctor calendars and availability navigation.
+- [ ] M · Role-specific shortcuts, operational counters and empty states.
+- [ ] N · Finance tooltips, payment mix labels, date consistency and chart drill-downs.
+- [ ] O · Responsive layout, keyboard focus, contrast, feedback and terminology.
+
+Keep Brevo and ABHA disabled pending separate approval. Recheck tenant isolation, offline ABDM safeguards and the current rollback target before promotion.
 
 ## 1. Patient search → View Details → Edit
 
@@ -49,21 +59,18 @@ The reviewer confirmed department filtering and issued a synthetic walk-in token
 
 ## 3. Appointment booking and status clarity
 
-**Queued for a later Pilot update**
 
 - Investigate why the booking form did not show follow-up eligibility although the saved visit shows Follow up. Compare the pre-booking eligibility response with the final visit type for the same synthetic patient, doctor and date. Check loading, errors, eligibility window and paid versus free follow-ups. Add regression coverage before releasing any fix.
 - Label the booking card statuses independently. Use “Appointment booked”, “Payment pending” and “Visit type · Follow-up” with distinct icons, accessible contrast and narrow-screen wrapping. Verify paid, cancelled and pending states as well. Keep billing rules unchanged.
 
 ## 4. Sequential invoice numbers
 
-**Queued for a later Pilot update**
 
 - Retain UUIDs internally and assign new invoices a human-readable number such as `INV-202612-00001`. Keep sequences independent per hospital. Preserve existing invoice numbers and links.
 - Show the same number in Billing, invoice search, PDFs and related payment records. Verify concurrent issuance, retries, hospital isolation and historical lookups. Never reuse a cancelled invoice number.
 
 ## 5. Receipts and credits payment summary
 
-**Queued for the next Billing UI upgrade**
 
 - Add a **Credit adjustment** line to the invoice summary. Show ₹500 original charges, −₹100 applied credit and ₹400 adjusted total in the pilot example. Keep the refund separate and verify ₹0 due after refresh. A refund without a matching credit must leave this adjustment unchanged.
 
@@ -72,7 +79,6 @@ The reviewer confirmed department filtering and issued a synthetic walk-in token
 
 ## 6. Refund form safeguards
 
-**Queued for the next Billing UI upgrade**
 
 - Show the remaining refundable amount for the selected receipt. Recalculate when the receipt changes or a refund succeeds.
 - Show an inline warning when the amount exceeds that limit. Disable **Record refund** for empty, invalid, non-positive or excessive amounts.
@@ -80,7 +86,6 @@ The reviewer confirmed department filtering and issued a synthetic walk-in token
 
 ## 7. Invoice PDF layout and cancellation watermark
 
-**Queued for the next Billing PDF upgrade after Pilot check 6.39**
 
 - Add a prominent CANCELLED watermark on every page of cancelled invoices only. Keep the printed status and show “No payment due” beside the zero balance. Verify grayscale printing, multi-page output and unobscured line items.
 - Redesign the invoice with a hospital header, clear status badge, separate patient and invoice details, and distinct issue and scheduled visit dates when applicable. Align monetary columns, improve spacing and group GST, credits, payments and refunds in a readable summary with the balance due emphasized.
@@ -88,7 +93,6 @@ The reviewer confirmed department filtering and issued a synthetic walk-in token
 
 ## 8. IPD Bed Inspector and running bill
 
-**Queued for the next IPD UI upgrade**
 
 - Show the UHID prefix exactly once. Keep the selected ward, bed and patient visible when switching between Census and Billing.
 - Show admission date and time, total length of stay, last transfer time (or no transfer), current stay start and elapsed billable duration. Label the time zone.
@@ -105,7 +109,6 @@ The reviewer confirmed department filtering and issued a synthetic walk-in token
 
 ## 9. Billing queue and payment controls
 
-**Queued for the next Billing UI upgrade**
 
 - Label invoice issue date and scheduled consultation date/time separately in the queue and detail panel. Show doctor and department. Rescheduling must update only the visit time.
 - Improve contrast of unselected invoices. Clearly highlight the selected Pay, Charge, Discount or Payers action and provide keyboard shortcuts and visible focus. Make the active Invoices view obvious.
@@ -114,7 +117,6 @@ The reviewer confirmed department filtering and issued a synthetic walk-in token
 
 ## 10. Appointment list and schedule feedback
 
-**Queued for a later Pilot update alongside section 3**
 
 - Separate doctor, department and time, use consistent dates such as 25 Dec 2026, and show outstanding amounts beside payment status. Explain when check-in becomes available.
 - Add counts for total, waiting, checked-in, completed and cancelled visits, optional daily and weekly doctor calendars, and structured cancellation reasons.
@@ -122,7 +124,6 @@ The reviewer confirmed department filtering and issued a synthetic walk-in token
 
 ## 11. Doctor Console visit cards and nursing handover
 
-**Queued after Pilot check 7.6**
 
 - Show patient name and UHID alongside the token for each visit assigned to the signed-in doctor.
 - For visits with a nursing handover, show **Vitals ready** while waiting and **Vitals recorded** throughout the consultation. Use the saved handover even after the visit leaves the nursing queue.
@@ -142,7 +143,7 @@ ABDM impact review against 78d446e: only encounter list filtering and local pres
 - [x] After identity confirmation, choose a reason and confirm no-show, cancellation or same-visit return. Record the previous arrival and token, decision, reason and actor in the encounter audit trail. Walk-in no-shows use the closed CANCELLED encounter state with a distinct NO_SHOW audit action. Bookings also record NO_SHOW on the appointment.
 - [x] Reissue a daily token on the original encounter. Keep the appointment slot history and the existing invoice. Do not reissue for new complaints or a new consultation.
 - [x] Block changes for existing clinical notes or started visits. Only admins can close invoiced visits, and only for a single unpaid consultation charge without payment history. No automatic refunds or overnight closures.
-- [ ] Obtain Pilot sign-off before any Production promotion.
+- [x] Phase E reviewed, promoted and synchronised before Phase F.
 
 ## Phase F - Medicine search and prescription reliability
 

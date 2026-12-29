@@ -95,7 +95,7 @@ export type Appointment = {
   doctor_name: string | null; department_id: string | null; department: string | null;
   encounter_id: string | null; bill_id: string | null; preferred_date: string; slot_start: string | null;
   slot_end: string | null; token_number: number | null; status: AppointmentStatus; visit_type: string;
-  followup_eligible: boolean; free_visit: boolean; payment_status: string | null; total_amount: number | string | null;
+  balance_due?: number | string | null; followup_eligible: boolean; free_visit: boolean; payment_status: string | null; total_amount: number | string | null;
   cash_change?: number | string; request_note?: string | null;
 };
 export type AppointmentTariff = { service_name: string; unit_price: number | string; gst_percentage: number | string };
@@ -112,11 +112,13 @@ export type AppointmentFilters = {
 };
 export type Referrer = { id: string; name: string };
 
+type AppointmentList = { items: Appointment[]; has_more: boolean; counts?: Record<string, number> };
+
 export const appointmentApi = {
   async list(params: AppointmentFilters = {}, query = '', signal?: AbortSignal) {
-    const response = query.trim() ? await api.post<{ items: Appointment[]; has_more: boolean }>(
+    const response = query.trim() ? await api.post<AppointmentList>(
       '/appointments/search', { query: query.trim() }, { params, signal },
-    ) : await api.get<{ items: Appointment[]; has_more: boolean }>('/appointments/', { params, signal });
+    ) : await api.get<AppointmentList>('/appointments/', { params, signal });
     return response.data;
   },
   async read<T>(path: string, params?: object, signal?: AbortSignal): Promise<T> {

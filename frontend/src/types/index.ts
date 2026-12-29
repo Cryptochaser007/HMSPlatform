@@ -83,6 +83,7 @@ export interface Encounter {
   follow_up_date?: string;
   check_in_time?: string | null;
   appointment_time?: string | null;
+  start_time?: string | null;
   opd_wait_minutes?: number | null;
   opd_tat_breached?: boolean;
   priority: 'NORMAL' | 'URGENT' | 'EMERGENCY';

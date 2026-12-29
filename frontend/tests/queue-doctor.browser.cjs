@@ -14,11 +14,11 @@ async function run(browser, width, role) {
   const visit = {
     id:'walk-in', patient_id:'synthetic', encounter_type:'OPD', priority:'NORMAL',
     token_number:51, doctor_id:'doctor-a', doctor_name:'Dr Synthetic One',
-    department:'General Medicine', status:'CHECKED_IN'
+    patient_name:'Walk In',uhid:'UHID-51',department:'General Medicine', status:'CHECKED_IN'
   };
   const items = [
     visit,
-    {...visit,id:'booked',token_number:52,status:'IN_PROGRESS',doctor_id:'doctor-b',doctor_name:'Dr Synthetic Two'},
+    {...visit,id:'booked',token_number:52,status:'IN_PROGRESS',opd_wait_minutes:1,start_time:new Date(Date.now()-300000).toISOString(),doctor_id:'doctor-b',doctor_name:'Dr Synthetic Two'},
     {...visit,id:'legacy',token_number:53,status:'COMPLETED',doctor_id:'doctor-c',doctor_name:null}
   ];
   await page.route('**/*', route => {
@@ -36,7 +36,7 @@ async function run(browser, width, role) {
     }
     if(req.method()!=='GET'||key.includes('assignable-doctors')) errors.push(key);
     const respond=json=>route.fulfill({json});
-    if(key==='/auth/me')return respond({id:'synthetic',hospital_id:'pilot',full_name:'Test Staff',role,is_active:true});
+    if(key==='/auth/me')return respond({id:role==='DOCTOR'?'doctor-b':'synthetic',hospital_id:'pilot',full_name:'Test Staff',role,is_active:true});
     if(key==='/abdm/status')return respond({integration_enabled:false});
     if(key==='/encounters/'){
       const scope=url.searchParams.get('waiting_scope');
@@ -65,9 +65,22 @@ async function run(browser, width, role) {
     if(refresh)await page.reload();
     assert.match(await cell(51).innerText(),/Dr Synthetic One\s+General Medicine/);
     assert.match(await cell(52).innerText(),/Dr Synthetic Two[\s\S]*follow up · paid/);
+    assert.match(await table.innerText(),/Walk In[\s\S]*UHID-51/);
+    assert.match(await table.innerText(),/Waited 1 min[\s\S]*Consulting for 5 min/);
+    assert.equal(await table.getByText('Resume consultation').count(),role==='DOCTOR'?1:0);
+    assert.equal(await table.getByText('Consult',{exact:true}).count(),0);
+    const action = {NURSE:'Review vitals',FRONT_DESK:'View status',HOSPITAL_ADMIN:'View visit'}[role];
+    if(action) assert.equal(await table.getByText(action,{exact:true}).count(),2);
+    await page.getByLabel('Filter doctor').selectOption('doctor-b');
+    assert.equal(await cell(51).count(),0);
+    await page.getByText('Reset filters').click();
+    assert.equal(await cell(53).count(),0);
+    await page.getByRole('button',{name:'1 Completed'}).click();
     assert.match(await cell(53).innerText(),/Doctor name unavailable/);
     assert.doesNotMatch(await table.innerText(),/Previous Assignment|doctor-c/);
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    await page.getByText('Reset filters').click();
+    await page.getByRole('button',{name:'Refresh',exact:true}).click();
     if(width<500) assert.ok(await cell(51).evaluate(el=>el.scrollWidth<=el.clientWidth+1));
   }
   if(role==='HOSPITAL_ADMIN'){
@@ -96,5 +109,7 @@ async function run(browser, width, role) {
   try {
     await run(browser,1366,'HOSPITAL_ADMIN');
     await run(browser,390,'NURSE');
+    await run(browser,1366,'DOCTOR');
+    await run(browser,1366,'FRONT_DESK');
   } finally {await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

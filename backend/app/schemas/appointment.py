@@ -19,7 +19,12 @@ class SlotSelection(BaseModel):
     slot_start: AwareDatetime
 
 
+class Cancellation(BaseModel):
+    reason: Literal["PATIENT_REQUEST", "DOCTOR_UNAVAILABLE", "DUPLICATE", "SCHEDULING_ERROR", "OTHER"]
+
+
 class AppointmentBooking(SlotSelection):
+    preview_key: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
     request_id: UUID
     doctor_id: UUID
     department_id: UUID

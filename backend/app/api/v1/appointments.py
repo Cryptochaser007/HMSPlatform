@@ -20,6 +20,7 @@ from app.core.security import get_current_user, require_permissions
 from app.models.appointment import AppointmentActor, AppointmentStatus
 from app.schemas.appointment import (
     AppointmentBooking,
+    Cancellation,
     DepartmentSettings,
     DoctorSettings,
     ExternalReferrerInput,
@@ -54,7 +55,7 @@ Actor = Annotated[AppointmentActor, Depends(caller)]
 def visit_view(user: AppointmentActor, item: dict) -> dict:
     if user["role"] in {Role.SUPER_ADMIN, Role.HOSPITAL_ADMIN, Role.BILLING_CLERK}:
         return item
-    return {k: v for k, v in item.items() if k not in {"bill_id", "total_amount", "cash_change"}}
+    return {k: v for k, v in item.items() if k not in {"bill_id", "total_amount", "balance_due", "cash_change"}}
 
 
 
@@ -85,15 +86,8 @@ async def follow_up(patient_id: UUID, doctor_id: UUID, visit_date: date, user: A
     hospital = user["hospital_id"]
     patient = await patient_service.get_patient(db, str(patient_id), summary=True)
     profile = await appointment_service.doctor(db, hospital, str(doctor_id))
-    eligible, free = await appointment_service.followup(db, hospital, patient.id, profile, visit_date)
-    fee = None
-    if eligible and profile["followup_tariff_id"]:
-        fee = await one(db, """
-            SELECT service_name,unit_price,gst_percentage FROM public.service_tariffs
-            WHERE hospital_id=:hospital AND id=:id AND is_active AND category='OPD_CONSULT'
-        """, hospital=hospital, id=profile["followup_tariff_id"])
-    return {"eligible": eligible, "free": free, "tariff": fee,
-            "membership_discount_percent": patient.effective_discount}
+    _, quote = await appointment_service.quote(db, hospital, patient.id, profile, visit_date, patient.effective_discount)
+    return quote
 
 
 @router.get("/", dependencies=[Read])
@@ -102,10 +96,10 @@ async def list_appointments(
     doctor_id: UUID | None = None, status: AppointmentStatus | None = None,
     page: int = Query(1, ge=1, le=10000), visits_only: bool = False,
 ) -> dict:
-    items = await appointment_service.list(
+    items, counts = await appointment_service.list(
         db, user["hospital_id"], day, department_id, doctor_id, status, None, page, visits_only,
     )
-    return {"items": [visit_view(user, item) for item in items[:50]], "has_more": len(items) > 50}
+    return {"items": [visit_view(user, item) for item in items[:50]], "has_more": len(items) > 50, "counts": counts}
 
 
 @router.post("/search", dependencies=[Read])
@@ -114,10 +108,10 @@ async def search_appointments(
     doctor_id: UUID | None = None, status: AppointmentStatus | None = None,
     page: int = Query(1, ge=1, le=10000), visits_only: bool = False,
 ) -> dict:
-    items = await appointment_service.list(
+    items, counts = await appointment_service.list(
         db, user["hospital_id"], day, department_id, doctor_id, status, data.query, page, visits_only,
     )
-    return {"items": [visit_view(user, item) for item in items[:50]], "has_more": len(items) > 50}
+    return {"items": [visit_view(user, item) for item in items[:50]], "has_more": len(items) > 50, "counts": counts}
 
 
 @router.post("/", status_code=201, dependencies=[Book])
@@ -147,8 +141,9 @@ async def reschedule(appointment_id: UUID, data: SlotSelection, user: Actor, db:
 
 
 @router.post("/{appointment_id}/cancel", dependencies=[Update])
-async def cancel(appointment_id: UUID, user: Actor, db: Db) -> dict:
-    return visit_view(user, await appointment_service.act(db, user, appointment_id, "cancel"))
+async def cancel(appointment_id: UUID, user: Actor, db: Db, data: Cancellation | None = None) -> dict:
+    return visit_view(user, await appointment_service.act(db, user, appointment_id, "cancel",
+                                                         reason=data.reason if data else "UNSPECIFIED"))
 
 
 @router.post("/{appointment_id}/no-show", dependencies=[Update])

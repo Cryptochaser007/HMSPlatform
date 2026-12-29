@@ -60,7 +60,26 @@ export const Queue: React.FC = () => {
   const { user } = useAuth();
   const canAdmit = ['HOSPITAL_ADMIN','SUPER_ADMIN','DOCTOR','FRONT_DESK'].includes(user?.role ?? '');
   const canCheckIn = canAdmit || user?.role === 'NURSE';
+  const [scope, setScope] = useState('Active');
+  const [unit, setUnit] = useState('');
+  const [clinician, setClinician] = useState('');
+  const [updated, setUpdated] = useState<Date>();
+  const [details, setDetails] = useState('');
+  const choices = [...encounters, ...appointments.filter(a => a.status === 'BOOKED')];
+  const units = [...new Set(choices.map(v => v.department).filter((v): v is string => !!v))].sort();
+  const names = new Map<string,string>();
+  for (const visit of choices) {
+    if (visit.doctor_id && visit.doctor_name) names.set(visit.doctor_id, visit.doctor_name);
+  }
+  const matches = (v: Encounter | Appointment) =>
+    (!unit || unit === v.department) && (!clinician || clinician === v.doctor_id);
+  const filtered = encounters.filter(matches);
+  const scopes = [
+    ['Waiting', 'CHECKED_IN'], ['In consultation', 'IN_PROGRESS'], ['Completed', 'COMPLETED'],
+  ] as const;
+  const visible = filtered.filter(v => scope === 'Active' ? v.status !== 'COMPLETED' : v.status === scope);
   const scheduled = appointments.filter(appointment => appointment.status === 'BOOKED');
+  const bookings = scheduled.filter(matches);
   const selectedAppointment = scheduled.find(appointment => appointment.id === appointmentId);
   const appointmentByEncounter = new Map(appointments.map(appointment => [appointment.encounter_id, appointment]));
 
@@ -81,7 +100,14 @@ export const Queue: React.FC = () => {
       setLoadError('');
       const day = istDate.format(new Date());
       const [encountersRes, patientsRes] = await Promise.all([
-        encountersApi.list({ encounter_type: 'OPD', target_date: day, page_size: 100 }),
+        (async () => {
+          const items: Encounter[] = [];
+          for (let page = 1; ; page++) {
+            const result = await encountersApi.list({ encounter_type: 'OPD', target_date: day, page_size: 100, page });
+            items.push(...result.items);
+            if (!result.items.length || items.length >= result.total) return { items };
+          }
+        })(),
         patientsApi.list(),
         (async () => {
           setAppointmentError('');
@@ -93,9 +119,10 @@ export const Queue: React.FC = () => {
               if (!result.has_more) break;
             }
             setAppointments(list);
-          } catch (failure) { setAppointmentError(patientError(failure)); }
+          } catch (failure) { setAppointments([]); setAppointmentError(patientError(failure)); }
         })(),
       ]);
+      setUpdated(new Date());
       setEncounters(encountersRes.items.filter(enc => ['CHECKED_IN','IN_PROGRESS','COMPLETED'].includes(enc.status)));
       setPatients(current => {
         const listed = patientsRes.items || [];
@@ -232,21 +259,38 @@ export const Queue: React.FC = () => {
 
       <div className="clinical-surface flex flex-wrap items-center justify-between gap-3 p-3">
         <div className="flex flex-wrap gap-2 tabular-nums">
-          <StatusPill tone="info">{encounters.filter(e=>e.status==='IN_PROGRESS').length} in consultation</StatusPill>
-          <StatusPill tone="positive">{encounters.filter(e=>e.status==='CHECKED_IN').length} checked in</StatusPill>
-          <StatusPill>{scheduled.length} booked today</StatusPill>
+          {([...scopes, ['Booked', 'BOOKED']] as const).map(([label, status]) =>
+            <button key={status} type="button" aria-pressed={scope === status}
+              className="clinical-button aria-pressed:bg-sky-100 aria-pressed:ring-2 aria-pressed:ring-sky-600"
+              onClick={() => { setScope(scope === status ? 'Active' : status); setDetails(''); focus.clear(); }}>
+              <strong>{status === 'BOOKED' ? (appointmentError ? '—' : bookings.length) : filtered.filter(e => e.status === status).length}</strong> {label}
+            </button>)}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <select aria-label="Filter department" className="clinical-button max-w-full" value={unit} onChange={e=>setUnit(e.target.value)}>
+            <option value="">All departments</option>
+            {[...new Set([...units, unit].filter(Boolean))].map(u=><option key={u}>{u}</option>)}
+          </select>
+          <select aria-label="Filter doctor" className="clinical-button max-w-full" value={clinician} onChange={e=>setClinician(e.target.value)}>
+            <option value="">All doctors</option>
+            {clinician && !names.has(clinician) && <option value={clinician}>Selected doctor</option>}
+            {[...names].map(([id,name])=><option key={id} value={id}>{name}</option>)}
+          </select>
+          <button className="clinical-button" onClick={()=>{setScope('Active');setUnit('');setClinician('');setDetails('');focus.clear();}}>Reset filters</button>
+          {updated && <span>Updated {istTime.format(updated)} IST</span>}
+          <button className="clinical-button" disabled={loading} onClick={()=>void fetchData()}>Refresh</button>
         </div>
         {focus.selected && <ClearSelection onClick={focus.clear} />}
       </div>
 
       {appointmentError && <p className="text-sm text-rose-700" role="alert">{appointmentError}</p>}
-      {!!scheduled.length && <section className="clinical-surface space-y-2 p-4">
+      {(scope === 'Active' || scope === 'BOOKED') && !!bookings.length && <section className="clinical-surface space-y-2 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="font-semibold">Scheduled visits · Today</h3>
           <Link to="/appointments" className="clinical-button">View appointments</Link>
         </div>
         <ul className="divide-y divide-slate-200">
-          {scheduled.map(item => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+          {bookings.map(item => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
             <span><strong>{item.patient_name}</strong> · {item.uhid} · <span className="tabular-nums">{slotLabel(item.slot_start)}–{slotLabel(item.slot_end)}</span></span>
             <span>{item.doctor_name} · {item.department}</span>
             <span>{item.visit_type.replace(/_/g, ' ').toLowerCase()} · {item.payment_status?.toLowerCase() ?? 'unbilled'} · No token yet</span>
@@ -261,8 +305,8 @@ export const Queue: React.FC = () => {
         {loading ? <Skeleton label="Loading the OPD queue" rows={5} /> :
          loadError ? <div role="alert" className="flex flex-wrap items-center gap-3 p-5 text-sm text-rose-900">
            {loadError}<button type="button" className="clinical-button" onClick={()=>void fetchData()}>Retry</button>
-         </div> : encounters.length === 0 ? (
-          <EmptyState title="No encounters in the queue">Use Issue OPD Token to check in a registered patient.</EmptyState>
+         </div> : scope === 'BOOKED' && (bookings.length || appointmentError) ? null : visible.length === 0 ? (
+          <EmptyState title="No matching visits">Reset filters or choose another status to review today's visits.</EmptyState>
         ) : (
           <div className="overflow-x-auto">
             <table aria-label="OPD encounters" role="table" className="clinical-table clinical-table-stack">
@@ -278,21 +322,21 @@ export const Queue: React.FC = () => {
                 </tr>
               </thead>
               <tbody role="rowgroup" className="text-slate-800">
-                {encounters.map((enc) => (
+                {visible.map((enc) => (
                   <tr role="row" key={enc.id} {...cardFocusState(focus.selected,enc.id)} data-current={enc.status==='IN_PROGRESS' || undefined} className="focus-row">
                     <td role="cell" data-label="Token" className="py-3 px-4">
                       <button type="button" aria-pressed={focus.selected===enc.id}
                         aria-label={`Inspect token ${enc.token_number ?? 'unassigned'}`} onClick={()=>focus.toggle(enc.id)}
-                        className={`min-h-11 min-w-12 rounded-lg border px-2 font-semibold tabular-nums ${enc.status==='IN_PROGRESS' ? 'border-sky-200 bg-sky-50 text-sky-900' : 'border-slate-200 bg-slate-50 text-slate-900'}`}>
+                        className={`min-h-11 min-w-12 text-lg rounded-lg border px-2 font-semibold tabular-nums ${enc.status==='IN_PROGRESS' ? 'border-sky-200 bg-sky-50 text-sky-900' : 'border-slate-200 bg-slate-50 text-slate-900'}`}>
                         #{enc.token_number ?? '—'}
                       </button>
                     </td>
                     <td role="cell" data-label="Patient and UHID" className="py-3 px-4">
                       <div className="font-semibold text-slate-900">
-                        {appointmentByEncounter.get(enc.id)?.patient_name ?? (enc.patient ? `${enc.patient.first_name} ${enc.patient.last_name}` : 'Patient')}
+                        {enc.patient_name || appointmentByEncounter.get(enc.id)?.patient_name || 'Name unavailable'}
                       </div>
-                      <div className="text-xs font-mono text-slate-500">
-                        {appointmentByEncounter.get(enc.id)?.uhid ?? (enc.patient?.registration_number || enc.patient_id.slice(0, 8))}
+                      <div className="text-sm tabular-nums text-slate-700">
+                        {enc.uhid || appointmentByEncounter.get(enc.id)?.uhid || 'UHID unavailable'}
                       </div>
                     </td>
                     <QueueAssignment encounter={enc} appointment={appointmentByEncounter.get(enc.id)} />
@@ -302,21 +346,36 @@ export const Queue: React.FC = () => {
                     <td role="cell" data-label="Priority" className="py-3 px-4">{getPriorityBadge(enc.priority)}</td>
                     <td role="cell" data-label="Status" className="space-y-1 py-3 px-4">
                       <ClinicalStatus value={enc.status} label={enc.status==='IN_PROGRESS' ? 'In consultation' : enc.status==='CHECKED_IN' ? 'Waiting' : undefined} />
-                      {enc.opd_wait_minutes != null && <p className="text-xs tabular-nums text-slate-600">{enc.opd_wait_minutes} min wait</p>}
+                      {enc.opd_wait_minutes != null && <p className="text-xs tabular-nums text-slate-600">{enc.status === 'CHECKED_IN' ? `Waiting ${enc.opd_wait_minutes} min` : `Waited ${enc.opd_wait_minutes} min`}</p>}
+                      {enc.status === 'IN_PROGRESS' && enc.start_time && updated &&
+                        <p className="text-xs tabular-nums">Consulting for {Math.max(0, Math.floor((updated.getTime()-Date.parse(enc.start_time))/60000))} min</p>}
                       {enc.opd_tat_breached && <StatusPill tone="warning">OPD wait target exceeded</StatusPill>}
                     </td>
                     <td role="cell" data-label="Actions" className="space-x-2 py-3 px-4 text-right">
                       {canAdmit && ['CHECKED_IN','IN_PROGRESS'].includes(enc.status) &&
                         ['OPD','EMERGENCY'].includes(enc.encounter_type) &&
                         <Link className="text-xs font-semibold text-brand-700" to={'/ipd?encounter='+enc.id}>Admit to IPD</Link>}
-                      {enc.status !== 'COMPLETED' ? user?.role === 'NURSE' ? null : (
+                      {enc.status !== 'COMPLETED' ? user?.role === 'NURSE' ? (
+                        <Link to="/" className="clinical-button">Review vitals</Link>
+                      ) : user?.role === 'DOCTOR' && user.id === enc.doctor_id ? (
                         <button
                           onClick={() => navigate(`/emr?encounter_id=${enc.id}`)}
                           className="px-3 py-1.5 bg-brand-50 hover:bg-brand-100 text-brand-700 font-semibold rounded-lg text-xs transition-colors inline-flex items-center gap-1.5"
                         >
                           <Stethoscope className="w-3.5 h-3.5" />
-                          Consult
+                          {enc.status === 'IN_PROGRESS' ? 'Resume consultation' : 'Consult'}
                         </button>
+                      ) : (
+                        <div className="inline-block align-top">
+                          <button className="clinical-button" aria-expanded={details === enc.id}
+                            onClick={()=>setDetails(details === enc.id ? '' : enc.id)}>
+                            {user?.role === 'FRONT_DESK' ? 'View status' : 'View visit'}
+                          </button>
+                          {details === enc.id && <div className="mt-2 text-xs text-slate-700">
+                            <p>Checked in {slotLabel(enc.check_in_time ?? null)} IST</p>
+                            <p>{enc.start_time ? 'Started ' + slotLabel(enc.start_time) + ' IST' : 'Awaiting consultation'}</p>
+                          </div>}
+                        </div>
                       ) : (
                         <span className="text-xs text-slate-400 font-medium inline-flex items-center gap-1">
                           <CheckCircle className="w-3.5 h-3.5 text-emerald-500" /> Done
