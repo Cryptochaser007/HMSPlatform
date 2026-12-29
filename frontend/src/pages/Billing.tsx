@@ -60,6 +60,8 @@ interface Receipt {
   receipt_number: string; payment_date:string; transaction_reference?:string;
 }
 interface Credit {
+  refunded_at: string;
+  refund_method: string;
   payment_id: string;
   id: string;
   amount: Amount;
@@ -170,7 +172,7 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
   const requestedPatient = params.get('patient');
   const [summary, setSummary] = useState<Summary | null>(null);
   const [queue, setQueue] = useState<Queue | null>(null);
-  const [filters, setFilters] = useState({ department: '', payment_status: params.get('status')||'', search: '', payment_method:'', page: 1 });
+  const [filters, setFilters] = useState({ doctor_id: '', department: '', payment_status: params.get('status')||'', search: '', payment_method:'', page: 1 });
   const [range,update]=useState({date_from:params.get('date_from')||'',date_to:params.get('date_to')||''})
   const dates=range.date_from&&range.date_to?range:undefined
   const [revision, setRevision] = useState(0);
@@ -207,10 +209,33 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
   }, [filters, revision, requestedPatient,range,view]);
 
   const refresh = () => setRevision(value => value + 1);
-  const changeFilter = (name: 'department' | 'payment_status' | 'search' | 'payment_method', value: string) => {
+  const changeFilter = (name: 'doctor_id' | 'department' | 'payment_status' | 'search' | 'payment_method', value: string) => {
     invoices.clear();
     setFilters(previous => ({ ...previous, [name]: value, page: 1 }));
   };
+  const [invoiceDoctors, setInvoiceDoctors] = useState<AssignableDoctor[]>([]);
+  const [doctorUnavailable, setDoctorUnavailable] = useState(false);
+  const searchBox = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (view !== 'queue') return;
+    const controller = new AbortController();
+    billingApi.read<AssignableDoctor[]>('/invoice-doctors', undefined, controller.signal)
+      .then(list => {
+        if (!controller.signal.aborted) {
+          setInvoiceDoctors(list);
+          setDoctorUnavailable(false);
+        }
+      }).catch(() => { if (!controller.signal.aborted) setDoctorUnavailable(true); });
+    const shortcut = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented ||
+          document.querySelector('dialog[open], [aria-modal="true"]') ||
+          (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable]'))) return;
+      e.preventDefault();
+      searchBox.current?.focus();
+    };
+    window.addEventListener('keydown', shortcut);
+    return () => { controller.abort(); window.removeEventListener('keydown', shortcut); };
+  }, [view, revision]);
   const metricCards = [
     { name: dates?'Net collections':"Today's net collection" , value: summary && money(summary.total_collected) },
     { name: 'Pending dues', value: summary && money(summary.total_pending) },
@@ -246,6 +271,7 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
       <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(25rem,1fr)]">
         <section className="clinical-panel space-y-4 p-4" aria-label="Invoice queue">
           <h2 className="text-lg font-semibold text-slate-900">Invoice queue</h2>
+          <p className="text-sm text-slate-700">For walk-ins, the consultation charge appears after the doctor signs the visit. Issuing a token alone does not create the charge.</p>
           {requestedPatient && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 p-2 text-sm">
             <span>Showing invoices for the selected patient.</span>
             <button type="button" className="clinical-button" onClick={() => {
@@ -256,10 +282,17 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
             {(['department','payment_status'] as const).map(k=><div key={k} className="sm:col-span-2 flex flex-wrap gap-1.5" role="group" aria-label={k==='department'?'Department':'Payment status'}>
               {['',...(k==='department'?departments:statuses)].map(v=><button key={v} aria-pressed={filters[k]===v} className={'rounded-full border px-3 py-2 text-xs font-semibold '+(filters[k]===v?'bg-sky-800 text-white':'bg-white text-slate-700')} onClick={()=>changeFilter(k,v)}>{v?statusText(v):k==='department'?'All departments':'All statuses'}</button>)}
             </div>)}
+            <Field label="Consulting doctor">
+              <select className={inputClass} value={filters.doctor_id} onChange={e=>changeFilter('doctor_id',e.target.value)}>
+                <option value="">All doctors</option>
+                {invoiceDoctors.map(d=><option key={d.id} value={d.id}>{d.full_name}{d.department && ' / '+d.department}</option>)}
+              </select>
+              {doctorUnavailable && <span role="alert">Doctor list unavailable. Reload to retry.</span>}
+            </Field>
             <Field label="Payment method"><select className={inputClass} value={filters.payment_method} onChange={e=>changeFilter('payment_method',e.target.value)}><option value="">All methods</option><Options values={methods}/></select></Field>
             <label className="space-y-1 text-sm font-medium sm:col-span-2">
               <span>Invoice, receipt, UHID or full name</span>
-              <input className={inputClass} value={filters.search}
+              <input ref={searchBox} aria-keyshortcuts="/" className={inputClass} value={filters.search}
                 onChange={event => changeFilter('search', event.target.value)} type="search" maxLength={150} />
             </label>
           </div>
@@ -268,9 +301,16 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
           </div>}
           {!queue && !error && <Skeleton label="Loading invoices" />}
           {queue && queue.items.length === 0 && <EmptyState title="No invoices found">Try a different search or filter.</EmptyState>}
-          <div className="space-y-2">{queue?.items.map(invoice => <article key={invoice.id} className="rounded-xl border border-slate-200"><FocusCard key={invoice.id}
-            itemId={invoice.id} selectedId={invoices.selected} onSelect={invoices.toggle}
-            className="flex w-full flex-wrap items-center justify-between gap-2 p-3 text-left">
+          <p className="hidden text-xs text-slate-700 sm:block">/ Search &middot; Up and Down move between invoices &middot; Enter selects &middot; Esc closes</p>
+          <div className="space-y-2" onKeyDown={event => {
+            if (!(event.target instanceof HTMLElement) || !event.target.matches('[data-invoice]') ||
+                !['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+            const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-invoice]'));
+            event.preventDefault();
+            rows[rows.indexOf(event.target) + (event.key === 'ArrowDown' ? 1 : -1)]?.focus();
+          }}>{queue?.items.map(invoice => <article key={invoice.id} className="rounded-xl border border-slate-200"><FocusCard key={invoice.id}
+            data-invoice="" itemId={invoice.id} selectedId={invoices.selected} onSelect={invoices.toggle}
+            className="flex w-full flex-wrap items-center justify-between gap-2 p-3 text-left !opacity-100 !filter-none aria-pressed:bg-sky-50 focus-visible:ring-2 focus-visible:ring-sky-700">
             <span className="min-w-0">
               <strong className="block break-words">{invoice.patient_name || 'Patient record'}</strong>
               <span className="block text-sm text-slate-600">{invoice.bill_number} · {invoice.uhid || 'UHID unavailable'} · {invoice.bill_type} · Issued {dateFormat.format(new Date(invoice.created_at))}</span>
@@ -316,6 +356,7 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
   const [tariffId, setTariffId] = useState('');
   const [showQr, setShowQr] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState('CASH');
+  const [amount, setAmount] = useState('');
   const [paymentPayer, setPaymentPayer] = useState('SELF_PAY');
   const requestId = useRef(crypto.randomUUID());
   const base = '/bills/' + billId;
@@ -354,6 +395,7 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
         });
         setUnpriced(null);
       } else if (action === 'Pay') {
+        if (!withinBalance(value('amount')) || value('payer') !== selectedPayer?.payer) return;
         await billingApi.write('post', base + '/payments', {
           amount: value('amount'), payment_method: value('method'), payer: value('payer'),
           transaction_reference: optional('reference'),
@@ -381,6 +423,7 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
       }
       requestId.current = crypto.randomUUID();
       form.reset();
+      setAmount('');
       setShowQr(false);
       setRefundAmount('');
       setNotice('Saved to the invoice.');
@@ -416,6 +459,15 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
     (map[item.rcm_department || bill.bill_type] ??= []).push(item);
     return map;
   }, {});
+  const due = payers.filter(p=>paise(p.balance_due)>0);
+  const selectedPayer = due.find(p=>p.payer===paymentPayer) ?? due[0];
+  const withinBalance = (amount: string) => !!selectedPayer && /^\d+(?:\.\d{1,2})?$/.test(amount) &&
+    paise(amount)>0 && paise(amount)<=paise(selectedPayer.balance_due);
+  const validPayment = withinBalance(amount);
+  const timeline = [
+    ...payments.map(payment => ({at:payment.payment_date, payment, refund:null})),
+    ...refunds.map(refund => ({at:refund.refunded_at, refund, payment:payments.find(p=>p.id===refund.payment_id)})),
+  ].sort((a,b)=>Date.parse(b.at)-Date.parse(a.at));
   const original = payments.find(p=>p.id===refundReceipt) ?? payments[0];
   const remaining = original ? paise(original.amount)-refunds.filter(r=>r.payment_id===original.id)
     .reduce((n,r)=>n+paise(r.amount),0) : 0;
@@ -494,20 +546,28 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
         <strong>Total received {money(gross/100)}</strong><span>Total refunded {money(returned/100)}</span>
         <strong>Net received {money((gross-returned)/100)}</strong>
       </div>
-      <ul className="divide-y divide-slate-200 text-sm">
-        {payments.map(payment => <li key={payment.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-          <span>{payment.receipt_number} · {payment.payment_method} · <strong>{money(payment.amount)}</strong></span>
-          <button type="button" className="clinical-button" onClick={() => void download(payment.receipt_number, { receipt_id: payment.id })}>Receipt PDF</button>
+      <h4 className="font-semibold">Payment history</h4>
+      <ol className="divide-y divide-slate-200 text-sm" aria-label="Payment history">
+        {timeline.map(({at, payment, refund}) => <li key={refund?.id ?? payment!.id}
+          className="flex flex-wrap items-center justify-between gap-2 py-3">
+          <div className="min-w-0 break-words">
+            <strong className={refund ? 'text-rose-800' : 'text-emerald-800'}>
+              {refund ? money(refund.amount)+' refunded' : money(payment!.amount)+' received'}
+            </strong> &middot; {refund?.refund_method ?? payment?.payment_method}
+            {payment?.payer && ' / '+statusText(payment.payer)}
+            <p>{payment?.receipt_number || 'Original receipt unavailable'}</p>
+            {refund && <p>{refund.credit_note_number} &middot; {money(refund.credit_amount)} credit</p>}
+            <time className="text-xs text-slate-700" dateTime={at}>{new Date(at).toLocaleString('en-IN',
+              {timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'short'})} IST</time>
+          </div>
+          {refund ? <button type="button" className="clinical-button" onClick={()=>void download(refund.credit_note_number,{credit_id:refund.id})}>Refund PDF</button>
+            : payment && <button type="button" className="clinical-button" onClick={()=>void download(payment.receipt_number,{receipt_id:payment.id})}>Receipt PDF</button>}
         </li>)}
-        {refunds.map(refund => <li key={refund.id} className="flex flex-wrap justify-between gap-2 py-2">
-          <span>{refund.credit_note_number}</span><strong>{money(refund.amount)} refunded · {money(refund.credit_amount)} credit</strong>
-          <button type="button" className="clinical-button" onClick={() => void download(refund.credit_note_number, { credit_id: refund.id })}>Refund PDF</button>
-        </li>)}
-      </ul>
+      </ol>
     </section>}
     <div className="flex flex-wrap gap-2" aria-label="Invoice actions">
       {available.map(mode => <button id={mode==='Pay'?'quick-pay':undefined} key={mode} type="button"  className={!unpriced && action === mode ? primary : "clinical-button"} aria-pressed={!unpriced && action === mode}
-        disabled={busy} onClick={() => { setRefundAmount(''); setAction(mode); setUnpriced(null); setShowQr(false); setError(''); setNotice(''); }}>{mode}</button>)}
+        disabled={busy} onClick={() => { setAmount(''); setRefundAmount(''); setAction(mode); setUnpriced(null); setShowQr(false); setError(''); setNotice(''); }}>{mode}</button>)}
     </div>
     {error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
     {notice && <p role="status" className="rounded-lg bg-emerald-50 p-2 text-sm text-emerald-800">{notice}</p>}
@@ -543,19 +603,28 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
                 value={refundAmount} onChange={e=>setRefundAmount(e.target.value)}/>
               <span aria-live="polite">Refundable {money(remaining/100)}</span>
               {refundAmount && !validRefund && <span role="alert" className="block text-rose-800">Enter a positive amount within the receipt balance.</span>}
-            </Field> : <Field label="Payment amount"><CurrencyInput /></Field>}
+            </Field> : <div className="min-w-0 space-y-1">
+              <Field label="Payment amount">
+                <input type="number" name="amount" inputMode="decimal" required min="0.01" step="0.01"
+                  max={selectedPayer?.balance_due ?? 0} value={amount} className={inputClass} onChange={e=>setAmount(e.target.value)}/>
+              </Field>
+              {selectedPayer && <button className="text-sm font-semibold text-sky-800 underline" type="button" disabled={busy}
+                onClick={()=>setAmount((paise(selectedPayer.balance_due)/100).toFixed(2))}>
+                Pay full {money(selectedPayer.balance_due)} / {statusText(selectedPayer.payer)}
+              </button>}
+              {amount && !validPayment && <p role="alert">Enter a positive amount within this payer's balance.</p>}
+            </div>}
             <Field label="Payment method"><select className={inputClass} name="method" value={action === 'Pay' ? paymentMethod : undefined}
               onChange={event => { if (action === 'Pay') setPaymentMethod(event.target.value); setShowQr(false); }}><Options values={methods} /></select></Field>
             {action === 'Pay' ? <>
-              <Field label="Payer"><select className={inputClass} name="payer" value={payers.some(p => p.payer === paymentPayer && Number(p.balance_due) > 0)
-                ? paymentPayer : payers.find(p => Number(p.balance_due) > 0)?.payer} onChange={event => {
-                setPaymentPayer(event.target.value); setShowQr(false);
+              <Field label="Payer"><select className={inputClass} name="payer" disabled={busy} value={selectedPayer?.payer ?? ''} onChange={event => {
+                setAmount(''); setPaymentPayer(event.target.value); setShowQr(false);
               }}>
                 {payers.filter(payer => Number(payer.balance_due) > 0).map(payer =>
                   <option key={payer.payer} value={payer.payer}>{statusText(payer.payer)} · {money(payer.balance_due)} due</option>)}
               </select></Field>
               <Field label="Transaction reference (optional)"><input className={inputClass} name="reference" maxLength={96} /></Field>
-              {paymentMethod === 'UPI' && paymentPayer === 'SELF_PAY' && payers.some(p => p.payer === 'SELF_PAY' && Number(p.balance_due) > 0) &&
+              {paymentMethod === 'UPI' && selectedPayer?.payer === 'SELF_PAY' && payers.some(p => p.payer === 'SELF_PAY' && Number(p.balance_due) > 0) &&
                 <div className="sm:col-span-2">
                   <button type="button" className="clinical-button" onClick={() => setShowQr(value => !value)}>
                     {showQr ? 'Hide UPI QR' : 'Scan & pay UPI'}
@@ -572,7 +641,7 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue }: {
               </label>
             </>}
           </>}
-        <button type="submit" className={primary + ' sm:col-span-2'} disabled={busy || (!unpriced && action==='Refund' && !validRefund)}>
+        <button type="submit" className={primary + ' sm:col-span-2'} disabled={busy || (!unpriced && action==='Pay' && !validPayment) || (!unpriced && action==='Refund' && !validRefund)}>
           {busy ? 'Saving…' : unpriced ? 'Save price' : action === 'Pay' ? 'Record payment' : action === 'Refund' ? 'Record refund' : 'Save ' + action.toLowerCase()}
         </button>
       </form>}

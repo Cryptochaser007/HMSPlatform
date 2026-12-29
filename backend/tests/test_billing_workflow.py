@@ -3,7 +3,9 @@
 import asyncio
 import os
 import re
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
+from unittest.mock import patch
 from uuid import uuid4
 
 import asyncpg
@@ -158,6 +160,15 @@ async def test_outpatient_sources_payments_refunds_and_pdf():
             result = await call(admin, "GET", BILLING + "/bills?department=PHARMACY&search=Synthetic%20Billing")
             assert result["total"] == 1
             bill = result["items"][0]
+            doctor_filter = "?doctor_id=" + doctor["id"]
+            assert (await call(admin, "GET", BILLING + "/invoice-doctors"))[0]["id"] == doctor["id"]
+            await call(clinician, "GET", BILLING + "/invoice-doctors", status=403)
+            filtered = await call(admin, "GET", BILLING + "/bills" + doctor_filter)
+            assert filtered["total"] == 1 and filtered["items"][0]["visit_doctor"] == doctor["full_name"]
+            assert await call(outside, "GET", BILLING + "/invoice-doctors") == []
+            assert not (await call(outside, "GET", BILLING + "/bills" + doctor_filter))["items"]
+            assert not (await call(admin, "GET", BILLING + "/bills?doctor_id=" + str(uuid4())))["total"]
+            assert bill["bill_number"] in (await call(admin, "GET", BILLING + "/export/csv" + doctor_filter)).text
             assert bill["uhid"] == patient["registration_number"]
             assert Decimal(bill["subtotal"]) == 380
             assert Decimal(bill["tax_amount"]) == 17
@@ -200,6 +211,12 @@ async def test_outpatient_sources_payments_refunds_and_pdf():
             assert Decimal(details["bill"]["balance_due"]) == 0
             assert all(Decimal(payer["balance_due"]) == 0 for payer in details["payers"])
             assert len(details["payments"]) == 2 and len(details["refunds"]) == 1
+            day = datetime.fromisoformat(receipt["payment_date"]).astimezone(timezone(timedelta(hours=5, minutes=30))).date()
+            shift = await call(admin, "GET", BILLING + "/eod-summary?date=" + str(day))
+            assert (shift["received"], shift["refunds"], shift["net_collections"]) == (397, 198.5, 198.5)
+            export = await call(admin, "GET", BILLING + f"/export/csv?kind=receipts&date_from={day}&date_to={day}")
+            for paid in (receipt, second):
+                assert export.text.count(paid["receipt_number"]) == 1
             second_credit = {**refund_input, "payment_id": second["id"], "refund_id": str(uuid4()), "refund_method": "NEFT"}
             await call(admin, "POST", url + "/refunds", second_credit, 201)
             assert (await call(admin, "GET", url))["payment_status"] == "REFUNDED"
@@ -295,3 +312,31 @@ async def test_ad_hoc_discount_and_concurrent_payment_guard():
         ledger = await call(admin, "GET", url + "/ledger")
         assert len(ledger["payments"]) == 1 and ledger["bill"]["payment_status"] == "PAID"
         await call(admin, "PUT", url + "/discount", {"amount": 20}, 409)
+
+
+async def test_ist_receipts_and_eod_at_midnight():
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="https://test") as admin:
+        await tenant(admin)
+        patient = await call(admin, "POST", "/api/v1/patients/", {
+            "first_name": "Synthetic", "last_name": "Midnight", "gender": "MALE",
+            "date_of_birth": "1990-01-01", "phone": "9990001100", "state": "Maharashtra",
+            "district": "Mumbai", "privacy_consent": True,
+        }, 201)
+        bill = await call(admin, "POST", BILLING + "/bills", {
+            "patient_id": patient["id"], "bill_type": "PROCEDURE", "reference_id": str(uuid4()),
+            "items": [{"item_type": "OTHER", "description": "Synthetic", "quantity": 1,
+                       "unit_price": 500, "reference_id": str(uuid4())}],
+        }, 201)
+        receipts = []
+        midnight = datetime(2026, 12, 23, 18, 30, tzinfo=UTC)
+        for moment, amount in [(midnight - timedelta(seconds=1), 200), (midnight, 300)]:
+            with patch("app.services.billing_service.datetime", wraps=datetime) as clock:
+                clock.now.return_value = moment
+                receipt = await call(admin, "POST", BILLING + "/bills/" + bill["id"] + "/payments",
+                                     {"amount": amount, "payment_method": "CASH", "payment_id": str(uuid4())}, 201)
+                receipts.append(receipt["receipt_number"])
+        for index, (day, amount) in enumerate([("2026-12-23", 200), ("2026-12-24", 300)]):
+            shift = await call(admin, "GET", BILLING + "/eod-summary?date=" + day)
+            assert shift["received"] == shift["net_collections"] == amount
+            csv = await call(admin, "GET", BILLING + f"/export/csv?kind=receipts&date_from={day}&date_to={day}")
+            assert receipts[index] in csv.text and receipts[1-index] not in csv.text

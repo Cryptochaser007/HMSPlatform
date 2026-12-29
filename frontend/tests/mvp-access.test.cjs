@@ -30,8 +30,8 @@ function load(name, overrides = {}, expose = '', extension = '.tsx') {
     },
   });
   const exports = {};
-  compileFunction(outputText, ['require', 'exports'], { filename })(
-    id => overrides[id] ?? fixtures[id] ?? require(id), exports,
+  compileFunction(outputText, ['require', 'exports', 'FormData'], { filename })(
+    id => overrides[id] ?? fixtures[id] ?? require(id), exports, overrides.FormData ?? FormData,
   );
   return exports;
 }
@@ -151,6 +151,14 @@ for (const [component, path] of Object.entries({
       const ledger = {
         bill: { payment_status: 'PENDING', balance_due: 100, items: [] },
         payments: [], refunds: [], payers: [{ payer: 'SELF_PAY', balance_due: 100 }],
+      };
+      overrides.FormData = class extends FormData {
+        constructor() {
+          super();
+          this.set('payer','SELF_PAY');
+          this.set('amount','100.00');
+          this.set('method','CASH');
+        }
       };
       let seeded = false;
       overrides.react = { ...React, useState(initial) {
