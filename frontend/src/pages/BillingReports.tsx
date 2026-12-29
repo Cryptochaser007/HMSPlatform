@@ -14,6 +14,8 @@ type Row = {
   amount: number;
 };
 type Shift = {
+  net_funds:number;
+  advances:{method:string;opening:number;received:number;applied:number;refunded:number;closing:number}[];
   received: number;
   refunds: number;
   net_collections: number;
@@ -160,6 +162,17 @@ export function BillingReports({ shift, methods }: { shift: boolean; methods: st
           </div>
         </>
       )}
+      {summary?.advances?.length ? <section className="space-y-3 rounded-xl bg-sky-50 p-4">
+        <h3 className="font-semibold">IPD advance reconciliation</h3>
+        <div className="overflow-auto"><table className="w-full text-right tabular-nums">
+          <thead><tr>{['Mode','Opening','Deposited','Applied','Returned','Closing'].map(k=><th key={k}>{k}</th>)}</tr></thead>
+          <tbody>{summary.advances.map(a=><tr key={a.method}><th>{a.method}</th>
+            {[a.opening,a.received,a.applied,a.refunded,a.closing].map((v,i)=><td key={i}>{currency(v)}</td>)}
+          </tr>)}</tbody>
+        </table></div>
+        <strong>Net funds including advances {currency(summary.net_funds)}</strong>
+        <p className="text-sm">Applications reduce held credit without new cash.</p>
+      </section>:null}
       {receipts && (
         <>
           {!receipts.total && <p>No receipts match this search.</p>}

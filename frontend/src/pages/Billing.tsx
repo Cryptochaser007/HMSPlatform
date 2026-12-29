@@ -504,7 +504,8 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue, quickP
     ...payments.map(payment => ({at:payment.payment_date, payment, refund:null})),
     ...refunds.map(refund => ({at:refund.refunded_at, refund, payment:payments.find(p=>p.id===refund.payment_id)})),
   ].sort((a,b)=>Date.parse(b.at)-Date.parse(a.at));
-  const original = payments.find(p=>p.id===refundReceipt) ?? payments[0];
+  const refundable=payments.filter(p=>p.payment_method!=='ADVANCE');
+  const original = refundable.find(p=>p.id===refundReceipt) ?? refundable[0];
   const remaining = original ? paise(original.amount)-refunds.filter(r=>r.payment_id===original.id)
     .reduce((n,r)=>n+paise(r.amount),0) : 0;
   const validRefund = /^\d+(?:\.\d{1,2})?$/.test(refundAmount) && paise(refundAmount)>0 && paise(refundAmount)<=remaining;
@@ -516,7 +517,7 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue, quickP
     return totals;
   },{});
   const available = actions.filter(mode => mode === 'Pay' || (canUpdate && (
-    mode === 'Refund' ? isAdmin && payments.length > 0 : open && bill.payment_status !== 'PAID' && payments.length === 0
+    mode === 'Refund' ? isAdmin && refundable.length > 0 : open && bill.payment_status !== 'PAID' && payments.length === 0
   )));
 
   const total = paise(bill.total_amount);
@@ -628,7 +629,7 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue, quickP
           className="flex flex-wrap items-center justify-between gap-2 py-3">
           <div className="min-w-0 break-words">
             <strong className={refund ? 'text-rose-800' : 'text-emerald-800'}>
-              {refund ? money(refund.amount)+' refunded' : money(payment!.amount)+' received'}
+              {refund ? money(refund.amount)+' refunded' : money(payment!.amount)+(payment!.payment_method==='ADVANCE'?' applied':' received')}
             </strong> &middot; {refund?.refund_method ?? payment?.payment_method}
             {payment?.payer && ' / '+statusText(payment.payer)}
             <p>{payment?.receipt_number || 'Original receipt unavailable'}</p>
@@ -709,7 +710,7 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue, quickP
                 </div>}
             </> : <>
               <Field label="Original receipt"><select className={inputClass} name="payment" required value={original?.id} onChange={e=>{setRefundReceipt(e.target.value);setRefundAmount('');}}>
-                {payments.map(payment => <option key={payment.id} value={payment.id}>{payment.receipt_number}</option>)}
+                {refundable.map(payment => <option key={payment.id} value={payment.id}>{payment.receipt_number}</option>)}
               </select></Field>
               <Field label="Reason"><input className={inputClass} name="reason" required minLength={3} maxLength={500} /></Field>
               <label className="flex items-center gap-2 text-sm sm:col-span-2">

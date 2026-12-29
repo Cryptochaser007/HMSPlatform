@@ -10,7 +10,8 @@ type Bed = { id: string; bed_number: string; ward: string; floor: number; bed_ty
 type Entry = { id: string; name: string; price: number; registration_number: string; department: string; full_name: string };
 type Bill = {
   advance_balance: number;
-  advances: {receipt_number:string;received_at:string;amount:number;method:string;depositor:string}[];
+  movements: {receipt_number:string;kind:string;amount:number;recorded_at:string;document_number:string;method:string}[];
+  advances: {available:number;receipt_number:string;received_at:string;amount:number;method:string;depositor:string}[];
   estimated_at: string; admission_date: string; last_transfer_at: string | null;
   stays: {
     ward: string; bed_number: string; started_at: string; ended_at: string | null;
@@ -65,8 +66,8 @@ function FinancialSummary({bill}: {bill: Bill}) {
   </>;
 }
 
-function Review({title,caption,children,onClose,onAccept}: {
-  title:string;caption:string;children:ReactNode;onClose:()=>void;onAccept:()=>void
+function Review({title,caption,children,onClose,onAccept,disabled}: {
+  disabled?:boolean;title:string;caption:string;children:ReactNode;onClose:()=>void;onAccept:()=>void
 }) {
   const modal=useRef<HTMLDialogElement>(null);
   useEffect(()=>{const el=modal.current!;el.showModal();return ()=>el.close()},[]);
@@ -76,17 +77,38 @@ function Review({title,caption,children,onClose,onAccept}: {
     <div className="space-y-2 rounded-xl bg-sky-50 p-4 text-sm">{children}</div>
     <div className="mt-5 flex flex-wrap justify-end gap-2">
       <button className={button} onClick={onClose}>Cancel</button>
-      <button className={primary} onClick={onAccept}>{caption}</button>
+      <button className={primary} disabled={disabled} onClick={onAccept}>{caption}</button>
     </div>
   </dialog>;
 }
 
-function Advances({bill,path,patient,busy,collect}: {
+function Advances({bill,path,patient,busy,collect,move,admin}: {
+  admin:boolean;
+  move:(number:string,data:object)=>Promise<boolean|undefined>;
   bill: Bill; path: string; patient: Identity; busy: boolean;
   collect: (data: object) => Promise<boolean | undefined>;
 }) {
   const [method,setMethod] = useState('CASH');
   const [error,setError] = useState('');
+  const [change,setChange]=useState<{number:string;kind:string;limit:number;method:string}|null>(null);
+  const [value,setValue]=useState('');
+  const [reason,setReason]=useState('');
+  const selfDue=Number(bill.payers.find(p=>p.payer==='SELF_PAY')?.balance_due ?? 0);
+  const start=(row:Bill['advances'][number],kind:string)=>{
+    const limit=kind==='REFUND'?Number(row.available):Math.min(selfDue,Number(row.available));
+    setChange({number:row.receipt_number,kind,limit,method:row.method});
+    setValue(kind==='APPLY'?limit.toFixed(2):'');setReason('');setError('');
+  };
+  async function processChange(){
+    if(!change || busy) return;
+    const key='movement:'+patient.id+':'+change.number+':'+change.kind;
+    const request_id=sessionStorage.getItem(key)||crypto.randomUUID();
+    sessionStorage.setItem(key,request_id);
+    const ok=await move(change.number,{kind:change.kind,amount:value,request_id,reason:reason.trim()||null});
+    if(ok) sessionStorage.removeItem(key);
+    else setError('Review the ledger before retrying this transaction.');
+    setChange(null);
+  }
   const [who,setWho]=useState('');
   const [amount,setAmount]=useState('');
   const [review,setReview]=useState<Values|null>(null);
@@ -128,16 +150,37 @@ function Advances({bill,path,patient,busy,collect}: {
       <h4 className="font-semibold">Unapplied advances {money(credit)}</h4>
       <span>{net<0?'Estimated excess credit':'Estimated net after advances'} <strong>{money(Math.abs(net))}</strong></span>
     </div>
-    <p className="text-sm">Deposits are held separately. Invoice payments and amounts due remain unchanged.</p>
+    <p className="text-sm">Only applied credit reduces posted self-pay dues. Refunds return held funds using the original method.</p>
     {!!bill.advances.length && <details open><summary className="cursor-pointer font-semibold">Advance history ({bill.advances.length})</summary>
     {bill.advances.map(row=><div key={row.receipt_number} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-white p-3 text-sm">
       <div><strong>{row.receipt_number}</strong><p>{dateIST(row.received_at)} · {human(row.depositor)} · {row.method}</p></div>
-      <strong>{money(row.amount)}</strong>
+      <div>Deposited {money(row.amount)}<br/><strong>Available {money(row.available)}</strong></div>
+      {Number(row.available)>0 && <div className="flex flex-wrap gap-2">
+        <button className={button} disabled={busy || selfDue<=0} onClick={()=>start(row,'APPLY')}>Apply credit</button>
+        {admin && <button className={button} disabled={busy} onClick={()=>start(row,'REFUND')}>Record refund</button>}
+      </div>}
       <button className={button} onClick={()=>void ipdApi.advanceReceipt(path,row.receipt_number).catch(()=>setError('Receipt download failed. Retry the download only.'))}>Advance receipt PDF</button>
-    </div>)}</details>}
+    </div>)}
+    {bill.movements?.map(m=><div key={m.document_number} className="flex flex-wrap justify-between gap-2 border-t py-3 text-sm">
+      <div><strong>{m.kind==='APPLY'?'Applied':'Refunded'} {money(m.amount)} / {m.document_number}</strong>
+        <p>{dateIST(m.recorded_at)} / {m.receipt_number} / {m.method}</p></div>
+      {m.kind==='REFUND' && <button className={button} onClick={()=>void ipdApi.advanceReceipt(path,m.document_number,'returns').catch(()=>setError('Refund PDF unavailable.'))}>Refund PDF</button>}
+    </div>)}
+    </details>}
+    {change && <Review title={change.kind==='APPLY'?'Apply credit to self pay':'Record advance refund'}
+      caption={change.kind==='APPLY'?'Confirm application':'Confirm refund recorded'} onClose={()=>setChange(null)}
+      disabled={busy || !/^\d+(?:\.\d{1,2})?$/.test(value) || Number(value)<=0 || Number(value)>change.limit || (change.kind==='REFUND' && reason.trim().length<3)}
+      onAccept={()=>void processChange()}>
+      <strong>{patient.full_name} / {patient.registration_number}</strong>
+      <p>{change.number} / Maximum {money(change.limit)}</p>
+      <label>Amount (INR)<input className={input} inputMode="decimal" value={value} onChange={e=>setValue(e.target.value)}/></label>
+      {change.kind==='REFUND'?<><label>Refund reason<input className={input} maxLength={200} value={reason} onChange={e=>setReason(e.target.value)}/></label>
+        <p>Confirm {money(Number(value)||0)} was already returned via {change.method}. This records the refund only. No bank transfer will be initiated.</p></>:
+        <p>This reduces posted dues without collecting new funds.</p>}
+    </Review>}
     {!bill.billing_stopped_at && <details>
       <summary className="cursor-pointer font-semibold text-sky-900">Collect advance</summary>
-      <p className="my-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">Pilot testing only. Use synthetic funds. Applying or refunding advances is pending. An advance blocks billing closure.</p>
+      <p className="my-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">Pilot testing only. Use synthetic funds. Reconcile all credit before discharge.</p>
       <form ref={entry} className="grid gap-3 text-sm sm:grid-cols-2" onSubmit={submit}>
         <label>Deposit amount (INR)<input className={input} name="amount" value={amount} onChange={e=>setAmount(e.target.value)} type="number" min="0.01" max="99999999.99" step="0.01" required/></label>
         <label>Deposited by<select className={input} name="depositor" required value={who} onChange={e=>setWho(e.target.value)}>
@@ -366,12 +409,12 @@ export function IPDCenter() {
     const version = refreshVersion.current;
     setBusy(true);setError('');setNotice('');
     try {
-      const saved=await ipdApi.write<{receipt_number?:string}>(method,url,data);
+      const saved=await ipdApi.write<{receipt_number?:string;document_number?:string}>(method,url,data);
       if (version === refreshVersion.current) {
-        setNotice(saved?.receipt_number ? result+' '+saved.receipt_number+' / Download the PDF in advance history.' : result);
+        setNotice(saved?.receipt_number ? result+' '+saved.receipt_number+' / Download the PDF in advance history.' : result+' '+(saved?.document_number||''));
         try { await refresh(); }
         catch {
-          if (url.endsWith('/advances')) setBill(null);
+          if (url.includes('/advances')) setBill(null);
           setError('Saved. Refresh to see the latest ledger before continuing.');
         }
       }
@@ -549,6 +592,7 @@ export function IPDCenter() {
       {aid && verified && bill && <><Panel title="Running bill">
         <FinancialSummary bill={bill}/>
         {billing && identity && bill.advances && <Advances key={aid} bill={bill} patient={identity} path={path} busy={busy}
+          admin={admin} move={(number,data)=>act('post',path+'/advances/'+number+'/movements',data,'Ledger updated.')}
           collect={data=>act('post',path+'/advances',data,'Advance recorded.')}/>}
         <StayHistory bill={bill}/>
         <h4 className="font-semibold">Posted charges and payer balances</h4>
@@ -575,15 +619,15 @@ export function IPDCenter() {
           <Form caption="Record payer payment" busy={busy} fields={[{key:'payer',label:'Payer',choices:options(bill.payers.filter(p=>p.share_bps>0).map(p=>p.payer))},{key:'amount',label:'Received (₹)',type:'number'},{key:'payment_method',label:'Method',choices:options(['CASH','UPI','CARD','NEFT','INSURANCE','CHEQUE'])}]}
             onSubmit={v=>post(path+'/payments',{...v,payment_id:crypto.randomUUID()},'Payment recorded.')}/>
         </details>}
-        {Number(bill.advance_balance)>0 && <p className="text-sm text-amber-900">Billing closure blocked by unapplied funds.</p>}
-        {billing && !bill.billing_stopped_at && !Number(bill.advance_balance) && <>
-          <button className={button} disabled={busy} onClick={()=>setClosing(aid)}>Close billing for discharge</button>
-          {closing===aid && <Review title="Review billing closure" caption="Close billing" onClose={()=>setClosing('')}
-            onAccept={()=>{setClosing('');post(path+'/settlement',undefined,'Ledger closed. Clear payer balances before discharge.')}}>
+        {Number(bill.advance_balance)>0 && <p className="text-sm text-amber-900">Resolve remaining credit before discharge. Apply to posted self-pay dues or ask an admin to refund unused funds.</p>}
+        {billing && !bill.billing_stopped_at && <>
+          <button className={button} disabled={busy} onClick={()=>setClosing(aid)}>{Number(bill.advance_balance)>0?'Post final stay charges':'Close billing for discharge'}</button>
+          {closing===aid && <Review title="Review billing closure" caption={Number(bill.advance_balance)>0?'Stop accrual and post charges':'Close billing'} onClose={()=>setClosing('')}
+            onAccept={()=>{setClosing('');post(path+(Number(bill.advance_balance)>0?'/post-final-stay':'/settlement'),undefined,'Stay charges posted. Reconcile balances and advances before discharge.')}}>
             <strong>{identity?.full_name} / {identity?.registration_number}</strong>
             <p>Projected charges {money(Number(bill.total_amount)+Number(bill.estimated_unposted_stay))}</p>
             <p>Estimated outstanding {money(due(bill)+Number(bill.estimated_unposted_stay))}</p>
-            <p>Final charges will be calculated at closure.</p>
+            <p>This stops accrual and posts final charges. Resolve all credits and dues before discharge.</p>
           </Review>}
         </>}
         {billing && bill.billing_stopped_at && <button className={button} disabled={busy} onClick={()=>post(path+'/reopen',undefined,'Billing reopened and stay accrual resumed.')}>Reopen inpatient billing</button>}

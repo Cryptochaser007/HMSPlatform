@@ -547,7 +547,10 @@ class BillingService:
 
     async def record_payment(
         self, db: AsyncSession, data: PaymentCreate, received_by: str, *, idempotency_key: str | None = None,
+        from_advance: bool = False,
     ) -> Payment:
+        if (data.payment_method == PaymentMethod.ADVANCE) != from_advance:
+            raise HTTPException(422, "Apply credit through the IPD advance ledger")
         bill = await self.get_bill(db, str(data.bill_id), for_update=True)
         payment_id = str(data.payment_id or uuid4())
         digest = None
@@ -596,6 +599,8 @@ class BillingService:
         payment = next((p for p in bill.payments if p.id == str(data.payment_id)), None)
         if payment is None:
             raise HTTPException(404, "Receipt not found on this bill")
+        if data.refund_method == PaymentMethod.ADVANCE or payment.payment_method == PaymentMethod.ADVANCE:
+            raise HTTPException(409, "An advance application cannot be refunded as a cash payment")
         key = data.refund_id or uuid4()
         credit = data.amount if data.issue_credit else ZERO
         prior = (await db.execute(text("""
@@ -773,7 +778,7 @@ class BillingService:
               coalesce(sum(total_amount) FILTER (WHERE payment_status='CANCELLED'),0) AS total_cancelled,
               (
                 SELECT coalesce(sum(amount),0) FROM public.payments
-                WHERE hospital_id=public.hms_current_hospital_id() AND payment_date>=:start AND payment_date<:end AND NOT is_deleted
+                WHERE hospital_id=public.hms_current_hospital_id() AND payment_date>=:start AND payment_date<:end AND NOT is_deleted AND payment_method::text <> 'ADVANCE'
               ) - (
                 SELECT coalesce(sum(amount),0) FROM public.bill_refunds
                 WHERE hospital_id=public.hms_current_hospital_id() AND refunded_at>=:start AND refunded_at<:end

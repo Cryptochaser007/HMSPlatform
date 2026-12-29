@@ -58,8 +58,8 @@ export const registrationApi = {
 };
 
 export const ipdApi = {
-  async advanceReceipt(path: string, number: string) {
-    const response = await api.get<Blob>('/ipd'+path+'/advances/'+encodeURIComponent(number)+'/pdf',{responseType:'blob'});
+  async advanceReceipt(path: string, number: string, resource='advances') {
+    const response = await api.get<Blob>('/ipd'+path+'/'+resource+'/'+encodeURIComponent(number)+'/pdf',{responseType:'blob'});
     const href = URL.createObjectURL(response.data);
     const link = document.createElement('a');
     link.href = href;

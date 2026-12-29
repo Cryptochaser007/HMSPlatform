@@ -77,6 +77,13 @@ class SplitUpdate(IPDRequest):
         return self
 
 
+class AdvanceMovement(IPDRequest):
+    request_id: UUID
+    kind: Literal["APPLY", "REFUND"]
+    amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2, allow_inf_nan=False)
+    reason: str | None = Field(None, min_length=3, max_length=200)
+
+
 class Advance(IPDRequest):
     request_id: UUID
     depositor_name: str | None = Field(None, min_length=2, max_length=60)

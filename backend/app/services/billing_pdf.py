@@ -18,24 +18,27 @@ from app.services.finance import document_label
 def advance_pdf(record: dict, patient: dict) -> bytes:
     output = BytesIO()
     styles = getSampleStyleSheet()
+    returned = record.get("original")
+    title = "IPD advance refund" if returned else "IPD advance receipt"
     snap = record.get("snapshot", {})
     who = snap.get("depositor", {})
     issued = record["received_at"].astimezone(timezone(timedelta(hours=5, minutes=30)))
     name = snap.get("patient", patient["full_name"])
     depositor = name if record["depositor"] == "PATIENT" else who.get("name") or record["depositor"].title()
-    doc = SimpleDocTemplate(output, pagesize=A5, title="IPD advance receipt",
+    doc = SimpleDocTemplate(output, pagesize=A5, title=title,
                             leftMargin=24, rightMargin=24, topMargin=22, bottomMargin=22)
     def para(value, style="Normal"):
         return Paragraph(escape(str(value)), styles[style])
 
     fields = [
         ("Receipt", record["receipt_number"]),
-        ("Received", issued.strftime("%d %b %Y, %I:%M %p IST")),
+        ("Original deposit", returned),
+        ("Refunded" if returned else "Received", issued.strftime("%d %b %Y, %I:%M %p IST")),
         ("Patient", name),
         ("Identifier", snap.get("uhid", patient["registration_number"])),
         ("Ward / bed", " / ".join(filter(None, [snap.get("ward"), snap.get("bed_number")]))),
         ("Deposited by", " / ".join(filter(None, [depositor, who.get("relation"), who.get("phone")]))),
-        ("Method", record["method"]), ("Received by", snap.get("cashier")),
+        ("Method", record["method"]), ("Refunded by" if returned else "Received by", record.get("cashier") or snap.get("cashier")),
     ]
     table = Table([[key, para(value)] for key, value in fields if value], colWidths=[94, 260])
     table.setStyle(TableStyle([
@@ -44,11 +47,11 @@ def advance_pdf(record: dict, patient: dict) -> bytes:
     ]))
     styles["Heading2"].textColor = colors.HexColor("#075985")
     doc.build([para(snap.get("hospital", record["hospital"]), "Title"), para(snap.get("contact", "")),
-               para("IPD ADVANCE RECEIPT", "Heading2"), table,
-               para(f"Amount received   INR {record['amount']:,.2f}", "Heading2"),
+               para(title.upper(), "Heading2"), table,
+               para(("Amount returned" if returned else "Amount received") + f"   INR {record['amount']:,.2f}", "Heading2"),
                para(in_words(record["amount"])), Spacer(1, 12),
-               para("Deposit only. Invoice adjustment and any refund are recorded separately."),
-               Spacer(1, 24), Table([["Depositor signature", "Authorised signatory"]], colWidths=[177,177]),
+               para("Return of unapplied credit. No invoice credit issued." if returned else "Deposit only. Invoice adjustment and any refund are recorded separately."),
+               Spacer(1, 24), Table([["Recipient signature" if returned else "Depositor signature", "Authorised signatory"]], colWidths=[177,177]),
                para("Computer-generated receipt", "Italic")])
     return output.getvalue()
 
@@ -167,6 +170,7 @@ def render_invoice(
         )
 
     ist = timezone(timedelta(hours=5, minutes=30))
+    applied = receipt and receipt.payment_method.value == "ADVANCE"
     cancelled = bill.payment_status == "CANCELLED" and not (receipt or credit)
 
     def page(canvas, doc):
@@ -184,7 +188,7 @@ def render_invoice(
 
     styles["Normal"].fontSize = 9
     styles["Heading2"].textColor = colors.HexColor("#075985")
-    label = "RECEIPT" if receipt else "TAX INVOICE" if not credit else title.upper()
+    label = "ADVANCE APPLIED" if applied else "RECEIPT" if receipt else "TAX INVOICE" if not credit else title.upper()
     contact = " | ".join(str(context[k]) for k in ("address", "phone", "email") if context.get(k))
     if context.get("gstin"):
         contact += " GSTIN " + context["gstin"]
@@ -248,6 +252,7 @@ def render_invoice(
         content.extend(
             [
                 para(f"Receipt {receipt.receipt_number}", "Heading2"),
+                *([para("Applied from existing IPD credit. No new funds received.")] if applied else []),
                 para(
                     f"{receipt.payment_date.astimezone(ist):%d %b %Y %I:%M %p IST} | {receipt.payment_method.value} | {currency(receipt.amount)}"
                 ),

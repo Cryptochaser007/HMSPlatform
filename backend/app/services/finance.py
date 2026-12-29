@@ -34,7 +34,7 @@ MOVEMENTS = """
 WITH movement AS (
  SELECT payment_date AS at_time,payment_method::text AS mode,amount AS received,0::numeric AS returned
  FROM public.payments WHERE hospital_id=public.hms_current_hospital_id() AND NOT is_deleted
- AND payment_date>=:start AND payment_date<:stop
+ AND payment_method::text <> 'ADVANCE' AND payment_date>=:start AND payment_date<:stop
  UNION ALL
  SELECT refunded_at,refund_method::text,0,amount FROM public.bill_refunds
  WHERE hospital_id=public.hms_current_hospital_id() AND refunded_at>=:start AND refunded_at<:stop
@@ -84,6 +84,28 @@ async def report(db, first: date, last: date, interval: str = "day", eod: bool =
     args = {"start": start, "stop": stop}
     moves = (await db.execute(text(MOVEMENTS), args)).mappings().all()
     result = totals(moves)
+    advances = (await db.execute(text("""
+        WITH changes AS (
+          SELECT method,received_at AS event_time,amount AS deposit,0 AS applied,0 AS returned
+          FROM public.ipd_advances WHERE hospital_id=public.hms_current_hospital_id() AND received_at<:stop
+          UNION ALL
+          SELECT a.method,m.recorded_at,0,CASE WHEN m.kind='APPLY' THEN m.amount ELSE 0 END,
+                 CASE WHEN m.kind='REFUND' THEN m.amount ELSE 0 END
+          FROM public.ipd_advance_movements m JOIN public.ipd_advances a
+            ON (a.hospital_id,a.request_id)=(m.hospital_id,m.advance_id)
+          WHERE m.hospital_id=public.hms_current_hospital_id() AND m.recorded_at<:stop
+        )
+        SELECT method,coalesce(sum(deposit-applied-returned) FILTER(WHERE event_time<:start),0) AS opening,
+          coalesce(sum(deposit) FILTER(WHERE event_time>=:start),0) AS received,
+          coalesce(sum(applied) FILTER(WHERE event_time>=:start),0) AS applied,
+          coalesce(sum(returned) FILTER(WHERE event_time>=:start),0) AS refunded,
+          sum(deposit-applied-returned) AS closing
+        FROM changes GROUP BY method ORDER BY method
+    """), args)).mappings()
+    result["advances"] = [dict(row) for row in advances]
+    result["net_funds"] = result["net_collections"] + sum(
+        (a["received"] - a["refunded"] for a in result["advances"]), Decimal(0)
+    )
     if eod:
         return result
     daily = (

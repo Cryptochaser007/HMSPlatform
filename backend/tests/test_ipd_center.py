@@ -137,7 +137,7 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
         await call(admin, "PUT", base + f"/beds/{target['id']}/tariff",
                    {"bed_daily": "500", "nursing_daily": "0"})
         if icu_only:
-            from datetime import datetime, timedelta
+            from datetime import UTC, datetime, timedelta
             from decimal import Decimal
 
             from app.services.billing_service import billing_service
@@ -198,6 +198,36 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
             assert after["advance_balance"] == 5010.25 and len(after["advances"]) == 2
             assert after["items"] == initial["items"] and after["payers"] == initial["payers"]
             await call(admin, "POST", case + "/settlement", status=409)
+            move = url + "/" + pair[0]["receipt_number"] + "/movements"
+            application = {"kind": "APPLY", "request_id": str(uuid4()), "amount": "169.82"}
+            await call(other, "POST", move, application, 404)
+            await call(nurse, "POST", move, application, 403)
+            await call(admin, "POST", move, dict(application, amount=170), 409)
+            await call(admin, "POST", case + "/payments", {"payment_id": str(uuid4()), "amount": 1,
+                       "payment_method": "ADVANCE", "payer": "SELF_PAY"}, 422)
+            applied = await asyncio.gather(*(call(admin, "POST", move, application, 201) for _ in range(2)))
+            assert applied[0] == applied[1]
+            await call(admin, "POST", move, dict(application, amount=1), 409)
+            credit = {"kind": "REFUND", "request_id": str(uuid4()), "amount": "10", "reason": "Test refund"}
+            await call(admin, "POST", move, dict(credit, amount=5000), 409)
+            refunded = await call(admin, "POST", move, credit, 201)
+            assert refunded == await call(admin, "POST", move, credit, 201)
+            voucher = case + "/returns/" + refunded["document_number"] + "/pdf"
+            assert (await admin.get(voucher)).content.startswith(b"%PDF-")
+            await call(other, "GET", voucher, status=404)
+            updated = await call(admin, "GET", case + "/bill")
+            assert updated["advance_balance"] == 4830.43 and updated["payers"][0]["balance_due"] == 0
+            await call(admin, "POST", case + "/post-final-stay")
+            await call(admin, "POST", case + "/settlement", status=409)
+            for receipt in updated["advances"]:
+                await call(admin, "POST", url + "/" + receipt["receipt_number"] + "/movements",
+                           dict(credit, request_id=str(uuid4()), amount=receipt["available"]), 201)
+            await call(admin, "POST", case + "/settlement")
+            day = datetime.fromisoformat(updated["advances"][0]["received_at"])
+            day_str = (day.astimezone(UTC) + timedelta(hours=5, minutes=30)).date().isoformat()
+            shift = await call(admin, "GET", "/api/v1/billing/eod-summary?date=" + day_str)
+            assert shift["net_collections"] == 0 and shift["net_funds"] == 169.82
+            assert sum(row["closing"] for row in shift["advances"]) == 0
             return
 
         package = (
