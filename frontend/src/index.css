@@ -237,6 +237,23 @@
 @media(prefers-reduced-motion:no-preference){
 .billing-ui button,.billing-ui .recharts-sector,.billing-ui .recharts-rectangle{transition:transform 180ms ease,opacity 180ms ease;transform-origin:center;transform-box:fill-box}
 .billing-ui button:active,.billing-ui .recharts-sector:active,.billing-ui .recharts-rectangle:active{transform:scale(.98)}
-.billing-ui .invoice-panel{animation:billing-enter 190ms cubic-bezier(.2,.7,.3,1)}
+html:has(.invoice-dialog[open]) {overflow:hidden;scrollbar-gutter:stable}
+.billing-ui .invoice-dialog {
+  width:min(56rem,calc(100% - 1rem));max-width:none;max-height:96dvh;
+  margin:auto;padding:0;border:0;border-radius:1.1rem;overflow:hidden;
+  color:#122640;background:white;box-shadow:0 22px 72px #081d4059;
+}
+.invoice-dialog::backdrop{background:rgb(10 27 49 / .56);backdrop-filter:blur(3px)}
+.invoice-value{font-size:clamp(.88rem,3.5vw,1.25rem);font-weight:700;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.invoice-scroll{overflow-wrap:anywhere}
+.invoice-scroll label,.invoice-scroll select,.invoice-scroll input{min-width:0;max-width:100%}
+@media(max-height:540px){
+  .billing-ui .invoice-panel{display:block;overflow:auto}
+  .billing-ui .invoice-scroll{overflow:visible}
+}
+@media(prefers-reduced-motion:no-preference){
+  .billing-ui .invoice-dialog[open]{animation:invoice-open .16s ease-out}
+}
+@keyframes invoice-open{from{opacity:.6;transform:translateY(8px) scale(.985)}to{opacity:1;transform:none}}
 }
 @keyframes billing-enter{from{opacity:.45;transform:translateX(16px)}to{opacity:1;transform:none}}

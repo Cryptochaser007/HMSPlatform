@@ -10,8 +10,9 @@ async function run(browser,width) {
   page.on('pageerror',e=>errors.push(e.message));
   const bill={id:'one',uhid:'UHID-1',patient_name:'Synthetic Test',bill_number:'INV-1',
     created_at:'2026-12-23T15:00:00Z',bill_type:'OPD',payment_status:'PARTIAL',
-    total_amount:800,balance_due:400,subtotal:800,discount_amount:0,tax_amount:0,paid_amount:400,items:[]};
-  const ledger={bill,payers:[
+    total_amount:800,balance_due:400,subtotal:800,discount_amount:0,tax_amount:0,paid_amount:400,visit_at:'2026-12-23T15:00:00Z',visit_doctor:'Synthetic Doctor',
+    items:[{id:'test',description:'OPD_CONSULT',quantity:1,unit_price:800,tax_percent:0,total:800}]};
+  const ledger={bill,context:{doctor:'Synthetic Doctor',hospital:'Demo Hospital'},payers:[
     {payer:'SELF_PAY',balance_due:100,allocated:200,paid:100,share_bps:2500},
     {payer:'INSURANCE_TPA',balance_due:300,allocated:600,paid:300,share_bps:7500}],
     payments:[
@@ -52,6 +53,16 @@ async function run(browser,width) {
   assert.ok(await rows.last().evaluate(e=>document.activeElement===e));
   await page.keyboard.press('ArrowUp');
   await page.keyboard.press('Enter');
+  const modal=page.getByRole('dialog',{name:'Invoice details'});
+  await modal.locator('h2').waitFor();
+  assert.ok(await modal.evaluate(e=>e.matches(':modal')));
+  assert.equal(await modal.getByRole('progressbar').getAttribute('value'),'50');
+  assert.equal(await modal.getByText(/Synthetic Doctor/).count(),1);
+  assert.match(await modal.innerText(),/OPD consultation/);
+  assert.ok(await modal.evaluate(e=>e.scrollWidth<=e.clientWidth+1 && e.querySelector('.invoice-scroll').scrollWidth<=e.clientWidth+1));
+  await modal.getByRole('button',{name:'Choose payer'}).click();
+  assert.doesNotMatch(await modal.innerText(),/NaN/);
+  assert.ok(await page.locator('select[name=payer]').evaluate(e=>document.activeElement===e));
   const full=page.getByRole('button',{name:/Pay full/});
   await full.click();
   const amount=page.locator('input[name=amount]');
@@ -86,7 +97,14 @@ async function run(browser,width) {
   assert.equal(refunds[0].issue_credit,true);
   assert.match(await history.locator('li').first().innerText(),/RCP-2/);
   await page.keyboard.press('Escape');
+  await modal.waitFor({state:'hidden'});
   assert.equal(await history.count(),0);
+  await page.locator('article').first().getByText('Record payment').click();
+  await page.locator('input[name=amount]:focus').waitFor();
+  assert.equal(await amount.inputValue(),'');
+  await button('Close invoice').click();
+  await modal.waitFor({state:'hidden'});
+  assert.equal(await page.evaluate(()=>document.activeElement.textContent),'Record payment');
   assert.ok(calls.some(u=>u.pathname.endsWith('/export/csv')&&u.searchParams.get('doctor_id')==='d1'));
   assert.deepEqual(errors,[]);
   await page.close();
