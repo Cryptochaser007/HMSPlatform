@@ -1,6 +1,6 @@
 """Mounted, restricted-role journeys using the disposable MVP runner."""
 import os
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -167,6 +167,12 @@ async def test_opd_waiting_day_boundary_and_isolation():
         assigned = await invite(admin, doctor, "DOCTOR")
         _, visit = await setup_visit(admin, assigned)
         base = "/api/v1/encounters/"
+        day = (datetime.now(UTC) + timedelta(hours=5, minutes=30)).date()
+        live = base + f"?encounter_type=OPD&target_date={day}"
+        for viewer in (admin, doctor):
+            row = next(r for r in (await call(viewer, "GET", live))["items"] if r["id"] == visit["id"])
+            assert row["patient_name"] and row["uhid"].startswith("UHID-")
+        assert not (await call(outsider, "GET", live))["items"]
         today = base + "?waiting_scope=today"
         earlier = base + "?waiting_scope=earlier"
         owner = await asyncpg.connect(OWNER)

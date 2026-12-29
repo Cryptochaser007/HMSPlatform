@@ -7,7 +7,7 @@ Production source aeeb7ef matches main 047a938. This register supersedes old dem
 | Area | Delivered baseline | Remaining |
 | --- | --- | --- |
 | Patients and OPD (1–2, 11, E) | Details, edit and assigned doctor, nursing handover, stale queue and audited token actions | Regression coverage on every release |
-| Appointments (3, 10) | Separate status labels, check-in guidance, schedule save feedback | G in development. Weekly calendar deferred to L |
+| Appointments (3, 10) | Separate status labels, check-in guidance, schedule save feedback | G and G.4 in Pilot review. Verify walk-in name and UHID, role actions, wait and consultation times, status counts, filters and refresh. Weekly calendar deferred to L |
 | Billing (4–7, 9) | Hospital-specific numbering and prefixes, filters, receipts, EOD, credits, refunds, outstanding filter and cancellation watermark | H and K below |
 | Staff (A–D) | Account lifecycle, archival, activity history and optional cashier permissions | Role dashboard refinements in M |
 | IPD (8) | Current and destination rates, estimated and posted charges, payer balances | I below |
