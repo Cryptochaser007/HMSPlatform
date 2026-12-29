@@ -151,6 +151,11 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
             initial = await call(admin, "GET", case + "/bill")
             assert initial["total_amount"] == initial["payers"][0]["allocated"] == 169.82
             assert initial["last_transfer_at"] is None
+            statement = base + "/bills/" + initial["id"] + "/statement/pdf"
+            assert not initial["settlement"]["ready"]
+            assert (await admin.get(statement)).content.startswith(b"%PDF-")
+            await call(other, "GET", statement, status=404)
+            await call(doctor, "GET", statement, status=403)
             clock = datetime.fromisoformat(initial["stays"][0]["started_at"]) + timedelta(minutes=5)
             owner = await asyncpg.connect(OWNER)
             try:
@@ -233,6 +238,9 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
                 await call(admin, "POST", url + "/" + receipt["receipt_number"] + "/movements",
                            dict(credit, request_id=str(uuid4()), amount=receipt["available"]), 201)
             await call(admin, "POST", case + "/settlement")
+            settled = await call(admin, "GET", case + "/bill")
+            assert settled["settlement"]["ready"] and settled["settlement"]["direct"] == 0
+            assert (await admin.get(statement)).content.startswith(b"%PDF-")
             day = datetime.fromisoformat(updated["advances"][0]["received_at"])
             day_str = (day.astimezone(UTC) + timedelta(hours=5, minutes=30)).date().isoformat()
             shift = await call(admin, "GET", "/api/v1/billing/eod-summary?date=" + day_str)
@@ -603,6 +611,8 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
                 await call(admin, "POST", case + "/payments", request, 201)
                 await call(admin, "POST", case + "/payments", request, 201)
             finish = await call(doctor, "POST", case + "/discharge", summary, 201)
+            reprint = await admin.get(base + "/bills/" + posted["id"] + "/statement/pdf")
+            assert reprint.content.startswith(b"%PDF-") and "no-store" in reprint.headers["cache-control"]
             assert (await call(doctor, "GET", case + "/discharge"))["summary_payload"]["sections"][
                 "Overview"
             ] == "Synthetic discharge"

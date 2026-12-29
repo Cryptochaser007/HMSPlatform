@@ -258,6 +258,26 @@ async def print_return(aid: UUID, number: str, db: DB, user: Finance):
                     headers={"Cache-Control": "private, no-store"})
 
 
+@router.get("/bills/{bid}/statement/pdf")
+async def financial_statement(bid: UUID, db: DB, user: Finance):
+    from app.services.billing_pdf import ipd_statement
+
+    hid = user["hospital_id"]
+    case = await service.one(db, """
+        SELECT c.admission_id,h.name FROM public.ipd_cases c JOIN public.hospitals h ON h.id=c.hospital_id
+        WHERE c.bill_id=:bid AND c.hospital_id=:hid
+    """, "Inpatient bill not found", hid=hid, bid=bid)
+    aid = case["admission_id"]
+    bill = await service.ledger(db, hid, aid)
+    if str(bill["id"]) != str(bid):
+        raise HTTPException(409, "Bill changed. Refresh before printing.")
+    patient = await service.admission_identity(db, hid, aid)
+    await service.audit(db, user, "IPDStatement", bid, AuditAction.PRINT)
+    return Response(ipd_statement(case["name"], patient, bill), media_type="application/pdf",
+                    headers={"Cache-Control": "private, no-store",
+                             "Content-Disposition": 'attachment; filename="ipd-statement.pdf"'})
+
+
 @router.get("/billing-alerts")
 async def alerts(db: DB, user: Finance, admission_id: UUID | None = None):
     return await service.rows(

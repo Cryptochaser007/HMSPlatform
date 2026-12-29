@@ -3,7 +3,7 @@ import {BillingReports,saveFile,csvName} from './BillingReports'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { isAxiosError } from 'axios';
 import { useSearchParams } from 'react-router-dom';
-import { billingApi } from '../api';
+import { billingApi, ipdApi } from '../api';
 import { EmptyState, Skeleton, StatusPill, statusText } from '../components/ui/ClinicalUI';
 import { FocusCard, useFocusGroup } from '../components/ui/FocusCard';
 import { useAuth } from '../context/AuthContext';
@@ -566,6 +566,8 @@ function InvoiceDrawer({ billId, canUpdate, isAdmin, close, refreshQueue, quickP
           <p className="text-sm font-bold text-sky-800">{ledger.context?.hospital} &middot; TAX INVOICE</p>
           <p className="text-xs">{[ledger.context?.address,ledger.context?.phone,ledger.context?.email,ledger.context?.gstin].filter(Boolean).join(' / ')}</p>
         </div>
+        {bill.bill_type==='IPD' && <button className="clinical-button" type="button"
+          onClick={()=>void ipdApi.statement(bill.id).catch(()=>setError('No inpatient statement available for this invoice.'))}>IPD statement PDF</button>}
         <button type="button" className="clinical-button" onClick={() => void download(bill.bill_number)}>Download invoice PDF</button>
       </div>
       <div className="grid gap-3 border-b border-slate-200 pb-4 text-sm sm:grid-cols-2">

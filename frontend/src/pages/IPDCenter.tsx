@@ -9,6 +9,9 @@ import { useAuth } from '../context/AuthContext';
 type Bed = { id: string; bed_number: string; ward: string; floor: number; bed_type: string; status: string; admission_id: string | null; daily_charge: number; nursing_daily?: number|null; started_at?: string; admission_date?:string; stay_bed?:number; stay_nursing?:number };
 type Entry = { id: string; name: string; price: number; registration_number: string; department: string; full_name: string };
 type Bill = {
+  id:string;
+  settlement:{ready:boolean;steps:string[];due:number;direct:number;applied:number;deposits:number;returned:number;received:number};
+  payments:{document_number:string;at_time:string;kind:string;amount:number;method:string;payer:string}[];
   shares_locked:boolean;
   advance_balance: number;
   movements: {receipt_number:string;kind:string;amount:number;recorded_at:string;document_number:string;method:string}[];
@@ -616,7 +619,43 @@ export function IPDCenter() {
         <StatusPill tone={Number(a.threshold)>=100?'danger':'warning'}>{a.threshold===100?'Approved cap exceeded':a.threshold+'% of approved cap reached'}</StatusPill>
       </li>)}</ul></Panel>}
       {aid && verified && bill && <><Panel title="Running bill">
-        <FinancialSummary bill={bill}/>
+        <div className="space-y-2 rounded-xl bg-white py-2 xl:sticky xl:top-16 xl:z-10">
+          <FinancialSummary bill={bill}/>
+        </div>
+        {bill.settlement && <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="font-semibold">Discharge settlement</h4>
+            <StatusPill tone={bill.settlement.ready?'positive':'warning'}>{bill.settlement.ready?'Financially settled':'Interim statement'}</StatusPill>
+          </div>
+          <div className="grid gap-3 text-sm tabular-nums sm:grid-cols-3">
+            {([['Direct payments, net',bill.settlement.direct],['Applied credit',bill.settlement.applied],
+              ['Posted dues',bill.settlement.due],['Deposited',bill.settlement.deposits],
+              ['Returned',bill.settlement.returned],['Still held',bill.advance_balance]] as const).map(([label,value])=>
+                <div key={label}>{label}<strong className="block">{money(value)}</strong></div>)}
+          </div>
+          {bill.settlement.ready?<p className="text-sm text-emerald-900">Financial checks passed. The clinician must complete the discharge separately.</p>:
+            <ol className="list-decimal space-y-1 pl-5 text-sm">{bill.settlement.steps.map(step=><li key={step}>{step}</li>)}</ol>}
+          <div className="flex flex-wrap gap-2">
+        {billing && !bill.billing_stopped_at && <>
+          <button className={button} disabled={busy} onClick={()=>setClosing(aid)}>{Number(bill.advance_balance)>0?'Post final stay charges':'Close billing for discharge'}</button>
+          {closing===aid && <Review title="Review billing closure" caption={Number(bill.advance_balance)>0?'Stop accrual and post charges':'Close billing'} onClose={()=>setClosing('')}
+            onAccept={()=>{setClosing('');post(path+(Number(bill.advance_balance)>0?'/post-final-stay':'/settlement'),undefined,'Stay charges posted. Reconcile balances and advances before discharge.')}}>
+            <strong>{identity?.full_name} / {identity?.registration_number}</strong>
+            <p>Projected charges {money(Number(bill.total_amount)+Number(bill.estimated_unposted_stay))}</p>
+            <p>Estimated outstanding {money(due(bill)+Number(bill.estimated_unposted_stay))}</p>
+            <p>This stops accrual and posts final charges. Resolve all credits and dues before discharge.</p>
+          </Review>}
+        </>}
+        {billing && bill.billing_stopped_at && <button className={button} disabled={busy} onClick={()=>post(path+'/reopen',undefined,'Billing reopened and stay accrual resumed.')}>Reopen inpatient billing</button>}
+          <button className={button} onClick={()=>void ipdApi.statement(bill.id).catch(()=>setError('Statement unavailable. Refresh and retry.'))}>IPD statement PDF</button>
+          </div>
+          {bill.payments.length>0 && <details><summary className="cursor-pointer font-semibold">Invoice transactions ({bill.payments.length})</summary>
+            {bill.payments.slice().reverse().map(p=><div className="flex flex-wrap justify-between gap-2 border-t py-2 text-sm" key={p.document_number}>
+              <span>{dateIST(p.at_time)} / {p.document_number} / {human(p.payer)}</span>
+              <strong>{p.method==='ADVANCE'?'Applied credit':human(p.kind)+' / '+p.method} {money(p.amount)}</strong>
+            </div>)}
+          </details>}
+        </section>}
         {billing && identity && bill.advances && <Advances key={aid} bill={bill} patient={identity} path={path} busy={busy}
           admin={admin} move={(number,data)=>act('post',path+'/advances/'+number+'/movements',data,'Ledger updated.')}
           collect={data=>act('post',path+'/advances',data,'Advance recorded.')}/>}
@@ -646,18 +685,6 @@ export function IPDCenter() {
           <Form caption="Record payer payment" busy={busy} fields={[{key:'payer',label:'Payer',choices:options(bill.payers.filter(p=>p.share_bps>0).map(p=>p.payer))},{key:'amount',label:'Received (₹)',type:'number'},{key:'payment_method',label:'Method',choices:options(['CASH','UPI','CARD','NEFT','INSURANCE','CHEQUE'])}]}
             onSubmit={v=>post(path+'/payments',{...v,payment_id:crypto.randomUUID()},'Payment recorded.')}/>
         </details>}
-        {Number(bill.advance_balance)>0 && <p className="text-sm text-amber-900">Resolve remaining credit before discharge. Apply to posted self-pay dues or ask an admin to refund unused funds.</p>}
-        {billing && !bill.billing_stopped_at && <>
-          <button className={button} disabled={busy} onClick={()=>setClosing(aid)}>{Number(bill.advance_balance)>0?'Post final stay charges':'Close billing for discharge'}</button>
-          {closing===aid && <Review title="Review billing closure" caption={Number(bill.advance_balance)>0?'Stop accrual and post charges':'Close billing'} onClose={()=>setClosing('')}
-            onAccept={()=>{setClosing('');post(path+(Number(bill.advance_balance)>0?'/post-final-stay':'/settlement'),undefined,'Stay charges posted. Reconcile balances and advances before discharge.')}}>
-            <strong>{identity?.full_name} / {identity?.registration_number}</strong>
-            <p>Projected charges {money(Number(bill.total_amount)+Number(bill.estimated_unposted_stay))}</p>
-            <p>Estimated outstanding {money(due(bill)+Number(bill.estimated_unposted_stay))}</p>
-            <p>This stops accrual and posts final charges. Resolve all credits and dues before discharge.</p>
-          </Review>}
-        </>}
-        {billing && bill.billing_stopped_at && <button className={button} disabled={busy} onClick={()=>post(path+'/reopen',undefined,'Billing reopened and stay accrual resumed.')}>Reopen inpatient billing</button>}
       </Panel>
       <details key={aid} className="rounded-xl border bg-white p-4">
         <summary className="cursor-pointer font-semibold">Insurance and TPA pre-authorization {preauth ? ' / '+human(String(preauth.status)) : '/ None on file'}</summary>

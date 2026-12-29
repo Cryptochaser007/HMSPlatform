@@ -21,7 +21,8 @@ Production source d1fb635 matches main 8a270ba. This register supersedes old dem
 - [ ] I.1A · Pilot review of admission-scoped alerts, estimated outstanding, zero-due controls and closure preview.
 - [ ] I.2 and I.2A · Pilot review of deposit preview, encrypted receipt snapshot, masked optional contact and A5 ADV receipts. Previously issued receipts lack the new snapshot.
 - [ ] I.3 · Pilot review of posted self-pay applications, admin-recorded returns in original mode, final stay posting and EOD reconciliation. Refunds record funds already returned externally. Test with synthetic funds only.
-- [ ] I.4 · Consolidated discharge statement and operational review before Production. Retain ADVANCE enum support in any rollback after applications exist. Verify bank reconciliation and correction workflows.
+- [ ] I.3A · Pilot review of returned-funds confirmation, active stay overrides with encrypted justification, final dues reserve and payer locks.
+- [ ] I.4 · Pilot review of guided financial clearance, consolidated interim and settled PDF, and post-discharge reprint. Clinical discharge remains separate. Retain ADVANCE enum support in any rollback after applications exist. Verify bank reconciliation and correction workflows.
 - [ ] J · Benchmark initial, repeated and full catalogue misses separately against 300 ms. Keep stock live.
 - [ ] K · Review financial and prescription PDF spacing, patient and clinician columns, UHID, grayscale, A4/A5 and multi-page printing.
 - [ ] L · Daily and weekly doctor calendars and availability navigation.

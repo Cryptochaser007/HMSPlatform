@@ -15,6 +15,90 @@ from app.schemas.billing import PaymentResponse
 from app.services.finance import document_label
 
 
+def ipd_statement(hospital: str, patient: dict, bill: dict) -> bytes:
+    stream = BytesIO()
+    styles = getSampleStyleSheet()
+    styles["Heading2"].textColor = colors.HexColor("#075985")
+    ist = timezone(timedelta(hours=5, minutes=30))
+    summary = bill["settlement"]
+    status = "SETTLED" if summary["ready"] else "INTERIM"
+    doc = SimpleDocTemplate(stream, pagesize=A4, title="IPD financial statement",
+                            leftMargin=40, rightMargin=40, topMargin=50, bottomMargin=50)
+
+    def para(value, style="Normal"):
+        return Paragraph(escape(str(value)), styles[style])
+
+    def stamp(value):
+        return value.astimezone(ist).strftime("%d %b %Y %H:%M")
+
+    def money(value):
+        return f"{value:,.2f}"
+
+    story = [para(hospital, "Title"), para(f"IPD financial statement / {status}", "Heading2"),
+             para(f"{patient['full_name']} / {patient['registration_number']}"),
+             para(f"Admitted {stamp(bill['admission_date'])} IST / Issued {stamp(bill['estimated_at'])} IST"),
+             para("Discharged " + stamp(bill["actual_discharge"]) + " IST" if bill["actual_discharge"]
+                  else "Admission open. Financial status does not authorize clinical discharge.")]
+    if summary["steps"]:
+        story.append(para("Remaining steps: " + ". ".join(summary["steps"])))
+
+    def section(title, headings, rows, widths):
+        if not rows:
+            return
+        story.append(para(title, "Heading2"))
+        table = Table([headings, *[[*[para(x) for x in row[:-1]], row[-1]] for row in rows]],
+                      colWidths=widths, repeatRows=1)
+        table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#075985")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.HexColor("#eef7ff"), colors.white]),
+            ("ALIGN", (-1, 0), (-1, -1), "RIGHT"), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ]))
+        story.append(table)
+
+    section("Reconciliation (INR)", ["Category", "Amount"], [
+        ["Posted invoice after adjustments", money(bill["total_amount"])],
+        ["Net direct payments", money(summary["direct"])],
+        ["Advance applied to invoice", money(summary["applied"])],
+        ["Posted balance due", money(summary["due"])],
+        ["Unposted stay estimate", money(bill["estimated_unposted_stay"])],
+        ["Advances deposited", money(summary["deposits"])],
+        ["Advances returned", money(summary["returned"])],
+        ["Unapplied credit", money(bill["advance_balance"])]], [360, 140])
+    section("Stay intervals (IST, included in charges or estimate)", ["Ward / bed", "From", "To", "INR"],
+            [[f"{s['ward']} / {s['bed_number']}", stamp(s["started_at"]),
+              stamp(s["ended_at"]) if s["ended_at"] else "Estimate",
+              money(sum(i["total"] for i in s["lines"])) if s["lines"] else "Unavailable"]
+             for s in bill["stays"]], [148, 126, 126, 100])
+    section("Posted charges", ["Service", "Qty", "INR"],
+            [[i["description"], i["quantity"], "Unpriced" if i["ipd_unpriced"] else
+              "Package" if i["is_package_included"] else money(i["total"])] for i in bill["items"]], [310, 70, 120])
+    story.append(para(f"Subtotal {money(bill['subtotal'])} / Discount {money(bill['discount_amount'])} / "
+                      f"GST {money(bill['tax_amount'])} / Credits {money(sum(p['credit'] for p in bill['payments']))}"))
+    section("Payer balances", ["Payer", "Allocated", "Net paid", "Due"],
+            [[p["payer"], money(p["allocated"]), money(p["paid"]), money(p["balance_due"])]
+             for p in bill["payers"]], [170, 110, 110, 110])
+    events = [(a["received_at"], a["receipt_number"], "Deposit", a["method"], a["amount"])
+              for a in bill["advances"]]
+    events += [(m["recorded_at"], m["document_number"], m["kind"]+" / "+m["receipt_number"],
+                m["method"], m["amount"]) for m in bill["movements"]]
+    events += [(p["at_time"], document_label(p["document_number"]), p["kind"]+" / "+p["payer"],
+                p["method"], p["amount"]) for p in bill["payments"] if p["method"] != "ADVANCE"]
+    section("Transaction history (IST)", ["Date", "Document", "Event", "Mode", "INR"],
+            [[stamp(at), number, kind, method, money(amount)] for at, number, kind, method, amount in sorted(events)],
+            [105, 105, 130, 74, 86])
+    story.append(para("Applications use existing deposits. Refunds and returns are outflows. "
+                      "This statement is not a tax invoice or a new receipt."))
+
+    def footer(canvas, document):
+        canvas.setFont("Helvetica", 9)
+        canvas.drawString(46, 26, f"{bill['bill_number']} / {status}")
+        canvas.drawRightString(550, 26, f"Page {document.page}")
+
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    return stream.getvalue()
+
+
 def advance_pdf(record: dict, patient: dict) -> bytes:
     output = BytesIO()
     styles = getSampleStyleSheet()

@@ -394,10 +394,12 @@ async def ledger(db: AsyncSession, hid: str, aid: Any) -> dict:
         SELECT statement_timestamp() AS estimated_at,a.admission_date,
           (SELECT max(transferred_at) FROM public.bed_transfer_logs
            WHERE hospital_id=:hid AND admission_id=:aid) AS last_transfer_at,
-          b.id,b.bill_number,b.total_amount,b.payment_status,c.billing_stopped_at
+          b.id,b.bill_number,b.subtotal,b.discount_amount,b.tax_amount,b.total_amount,b.payment_status,
+          c.billing_stopped_at,a.actual_discharge
         FROM public.ipd_cases c JOIN public.bills b ON (b.hospital_id,b.id)=(c.hospital_id,c.bill_id)
         JOIN public.admissions a ON (a.hospital_id,a.id)=(c.hospital_id,c.admission_id)
-        WHERE c.hospital_id=:hid AND c.admission_id=:aid
+        WHERE c.hospital_id=:hid AND c.admission_id=:aid AND b.patient_id=a.patient_id
+          AND NOT b.is_deleted AND NOT a.is_deleted FOR SHARE OF b
     """,
         "Inpatient ledger not found",
         hid=hid,
@@ -458,7 +460,48 @@ async def ledger(db: AsyncSession, hid: str, aid: Any) -> dict:
     header["advance_balance"] = sum((a["available"] for a in header["advances"]), Decimal(0))
     header["estimated_unposted_stay"] = sum((line["total"] for line in current), Decimal(0))
     header["payers"] = await payer_balances(db, header["id"], header["total_amount"])
+    header["payments"] = await rows(db, """
+        SELECT payment_date AS at_time,receipt_number AS document_number,payment_method::text AS method,
+               amount,coalesce(ipd_payer,'SELF_PAY') AS payer,0 AS credit,'PAYMENT' AS kind
+          FROM public.payments WHERE hospital_id=:hid AND bill_id=:bid AND NOT is_deleted
+        UNION ALL
+        SELECT r.refunded_at,r.credit_note_number,r.refund_method::text,r.amount,
+               coalesce(p.ipd_payer,'SELF_PAY'),r.credit_amount,'REFUND'
+          FROM public.bill_refunds r JOIN public.payments p
+            ON (p.hospital_id,p.bill_id,p.id)=(r.hospital_id,r.bill_id,r.payment_id)
+          WHERE r.hospital_id=:hid AND r.bill_id=:bid
+        ORDER BY at_time,document_number
+    """, hid=hid, bid=bid)
+    header["settlement"] = settlement_summary(header)
     return header
+
+
+def settlement_summary(bill: dict) -> dict:
+    zero = Decimal(0)
+    held = bill["advance_balance"]
+    due = sum((p["balance_due"] for p in bill["payers"]), zero)
+    received = sum((p["paid"] for p in bill["payers"]), zero)
+    applied = sum((m["amount"] for m in bill["movements"] if m["kind"] == "APPLY"), zero)
+    returned = sum((m["amount"] for m in bill["movements"] if m["kind"] == "REFUND"), zero)
+    deposits = sum((a["amount"] for a in bill["advances"]), zero)
+    direct = sum(((-1 if p["kind"] == "REFUND" else 1) * p["amount"]
+                  for p in bill["payments"] if p["method"] != "ADVANCE"), zero)
+    checks = []
+    if bill["payment_status"] == "CANCELLED" or not bill["payers"] or (
+        received + due != bill["total_amount"] or direct + applied != received
+        or deposits != held + applied + returned or any(a["available"] < 0 for a in bill["advances"])
+    ):
+        checks.append("Review invoice and ledger differences")
+    if any(i["ipd_unpriced"] for i in bill["items"]):
+        checks.append("Price all charges")
+    if not bill["billing_stopped_at"]:
+        checks.append("Post final stay charges when treatment ends")
+    if due:
+        checks.append("Apply available self-pay credit or collect payer balances")
+    if held:
+        checks.append("Reconcile remaining advances")
+    return {"ready": not checks, "steps": checks, "due": due, "direct": direct,
+            "applied": applied, "returned": returned, "deposits": deposits, "received": received}
 
 
 async def payer_balances(db: AsyncSession, bid: Any, total: Decimal) -> list[dict]:
@@ -1174,14 +1217,8 @@ async def finalize_discharge(db: AsyncSession, user: dict, aid: Any, data: ipd.D
         raise HTTPException(409, "Resolve remaining advances before discharge")
     if case["billing_stopped_at"] is None:
         raise HTTPException(409, "Close inpatient billing before completing discharge")
-    bill = await one(
-        db,
-        "SELECT total_amount FROM public.bills WHERE id=:id",
-        "Bill not found",
-        id=case["bill_id"],
-    )
-    payers = await payer_balances(db, case["bill_id"], bill["total_amount"])
-    if not payers or any(item["paid"] < item["allocated"] for item in payers):
+    bill = await ledger(db, hid, aid)
+    if not bill["settlement"]["ready"]:
         raise HTTPException(409, "Clear every payer balance before completing discharge")
     template = await one(
         db,
