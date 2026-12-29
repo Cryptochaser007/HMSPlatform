@@ -95,6 +95,12 @@ async def test_allergy_review_signed_repeat_and_print():
             await conn.execute("UPDATE public.patients SET allergies='[\"DUMMYCYCLINE\"]'::jsonb WHERE id=$1", UUID(patient["id"]))
             details = {"drug_id": drug, "drug_name": "Alternate submitted label"}
             check = {"encounter_id": visit["id"], "items": [details]}
+            endpoint = PRESCRIPTIONS + "/check-allergies"
+            await call(doctor, "POST", endpoint, {**check, "items": [details, details]}, 422)
+            other = await global_drug(conn, "Second brand", "Dummycycline", str(uuid4().int)[:16])
+            pair = [details, {**details, "drug_id": other}]
+            review = await call(doctor, "POST", endpoint, {**check, "items": pair})
+            assert len(review["overlaps"]) == 1
             allergy = await call(doctor, "POST", PRESCRIPTIONS + "/check-allergies", check)
             assert allergy["warnings"] == [{"drug_id": drug, "drug_name": "Synthetic prescription brand",
                                            "recorded_allergy": "DUMMYCYCLINE"}]
@@ -104,13 +110,25 @@ async def test_allergy_review_signed_repeat_and_print():
                 "meal_timing": ["After Food", "With Water"], "instructions": "Synthetic instructions",
             }], "clinical_context": {"diagnosis": "Synthetic diagnosis <example>", "icd10_codes": ["Z00.0"],
                                      "follow_up_date": "2027-01-15", "vitals": {"pulse": 72}}}
+            combined = {**payload, "items": [{**payload["items"][0], **item} for item in pair]}
+            await call(doctor, "POST", PRESCRIPTIONS, {
+                **payload, "items": [{**payload["items"][0], "dosage": "  "}]}, 422)
+            complete = await call(doctor, "POST", endpoint, combined)
+            assert complete["allergy_review"] != review["allergy_review"]
+            changed = [{**combined["items"][0], "quantity": 11}, combined["items"][1]]
+            revised = await call(doctor, "POST", endpoint, {**check, "items": changed})
+            double = await call(doctor, "POST", PRESCRIPTIONS, combined, 201)
+            await call(doctor, "PUT", PRESCRIPTIONS + "/" + double["id"] + "/sign",
+                       {"allergy_review": revised["allergy_review"]}, 409)
+            assert double["allergy_review"] == complete["allergy_review"]
             draft = await call(doctor, "POST", PRESCRIPTIONS, payload, 201)
             await call(doctor, "GET", PRESCRIPTIONS + "/" + draft["id"] + "/pdf", status=404)
             latest = f"{CLINICAL}/patients/{patient['id']}/last-prescription"
             await call(doctor, "GET", latest, status=404)
             sign = PRESCRIPTIONS + "/" + draft["id"] + "/sign"
             assert (await call(doctor, "PUT", sign, status=409))["detail"]["warnings"] == allergy["warnings"]
-            signed = await call(doctor, "PUT", sign, {"allergy_review": allergy["allergy_review"]})
+            validated = await call(doctor, "POST", endpoint, payload)
+            signed = await call(doctor, "PUT", sign, {"allergy_review": validated["allergy_review"]})
             assert signed["signed_at"] and signed["status"] == "SIGNED"
             assert signed["items"][0]["meal_timing"] == ["After Food", "With Water"]
             await call(doctor, "POST", PRESCRIPTIONS, payload, 201)
@@ -125,6 +143,10 @@ async def test_allergy_review_signed_repeat_and_print():
             await call(doctor, "GET", pdf_path + "?page_size=Letter", status=422)
             snapshot = await conn.fetchval("SELECT clinical_context::text FROM prescriptions WHERE id=$1", UUID(draft["id"]))
             assert "Synthetic diagnosis" not in snapshot
+            await call(doctor, "PUT", PRESCRIPTIONS + "/" + double["id"] + "/sign",
+                       {"allergy_review": complete["allergy_review"], "overlap_reason": "Synthetic rationale"})
+            saved = await conn.fetchval("SELECT clinical_context::text FROM prescriptions WHERE id=$1", UUID(double["id"]))
+            assert "Synthetic rationale" not in saved and saved != snapshot
         finally:
             await conn.close()
 

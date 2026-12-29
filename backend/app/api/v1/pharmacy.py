@@ -37,15 +37,16 @@ async def medicine_autocomplete(
     current_user: dict[str, Any] = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     q: str = Query(min_length=2, max_length=100),
-    in_stock_only: bool = False,
+    in_stock_only: bool = False, quick: bool = False,
     include_metadata: bool = False,
     limit: int = Query(20, ge=1, le=50),
 ) -> dict | list[dict]:
     hospital = current_user["hospital_id"]
-    inhouse = await rx_catalog_service.pharmacy_mode(db, hospital)
+    response.headers["Cache-Control"] = "private, no-store"
+    inhouse = await rx_catalog_service.search_mode(db, hospital)
     response.headers["X-Has-Inhouse-Pharmacy"] = str(inhouse).lower()
     items = await rx_catalog_service.search(db, hospital, q, in_stock_only, limit,
-                                            actor=current_user["user_id"], inhouse=inhouse)
+                                            actor=current_user["user_id"], inhouse=inhouse, quick=quick)
     return {"has_inhouse_pharmacy": inhouse, "items": items} if include_metadata else items
 
 

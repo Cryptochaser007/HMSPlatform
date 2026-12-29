@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type KeyboardEvent } from 'react';
+import { useEffect, useLayoutEffect, useId, useState, type KeyboardEvent } from 'react';
 import { Search, Star } from 'lucide-react';
 import { clinicalApi, patientError, pharmacyApi, type DiagnosisSuggestion, type MedicineMatch } from '../../api';
 import { StatusPill } from '../ui/ClinicalUI';
@@ -11,14 +11,15 @@ export function MedicineStock({ medicine }: { medicine: MedicineMatch }) {
   return <StatusPill>External Rx</StatusPill>;
 }
 
-export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = false, favorites = false, allowStockFilter = true }: {
-  value: string; selected?: string; onChange: (value: string) => void; onPick: (medicine: MedicineMatch) => void;
+export function MedicineCatalog({ added = [], value, selected, onChange, onPick, inhouse = false, favorites = false, allowStockFilter = true }: {
+  added?: { drug_id?: string | null }[]; value: string; selected?: string; onChange: (value: string) => void; onPick: (medicine: MedicineMatch) => void;
   inhouse?: boolean; favorites?: boolean; allowStockFilter?: boolean;
 }) {
   const id = useId();
   const [focused, setFocused] = useState(false);
   const [inStock, setInStock] = useState(false);
-  const [results, setResults] = useState<MedicineMatch[]>([]);
+  const [response, setResponse] = useState<{key: string; items: MedicineMatch[]}>();
+  const [picked, setPicked] = useState<MedicineMatch>();
   const [index, setIndex] = useState(-1);
   const [status, setStatus] = useState('');
   const [favoriteError, setFavoriteError] = useState('');
@@ -28,26 +29,71 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
   const showStock = serverMode ?? inhouse;
   const filterStock = showStock && allowStockFilter && inStock;
   const query = value.trim();
+  const [full, setFull] = useState(false);
+  const quick = !full && !filterStock && /^[a-z]{2,}(?:\s+\d.*)?$/i.test(query);
+  const resultKey = JSON.stringify([query, filterStock, reload, quick]);
+  const duplicate = (item: MedicineMatch) => added.some(entry => entry.drug_id === item.id);
+  const results = response?.key === resultKey ? response.items : [];
   const open = focused && !selected && query.length >= 2;
+  const [placement, setPlacement] = useState({ above: false, height: 280 });
+  useLayoutEffect(() => {
+    const box = document.getElementById(id)?.parentElement;
+    if (!open || !box) return;
+    const viewport = window.visualViewport;
+    function measure() {
+      const rect = box!.getBoundingClientRect();
+      const top = viewport?.offsetTop ?? 0;
+      const bottom = top + (viewport?.height ?? window.innerHeight);
+      const footer = document.querySelector('[data-consultation-footer]')?.getBoundingClientRect().top;
+      const below = Math.min(footer ?? bottom, bottom) - rect.bottom;
+      const aboveSpace = rect.top - Math.max(top, document.querySelector('header')?.getBoundingClientRect().bottom ?? 0);
+      const above = below < 300 && aboveSpace > below;
+      const height = Math.max(0, Math.min(340, (above ? aboveSpace : below) - 10));
+      setPlacement(old => old.above === above && old.height === height ? old : { above, height });
+    }
+    function outside(event: PointerEvent) {
+      if (!box?.contains(event.target as Node)) setFocused(false);
+    }
+    const boundary = document.querySelector('[data-consultation-footer]')?.getBoundingClientRect().top;
+    if (boundary !== undefined && box.getBoundingClientRect().bottom > boundary - 8) {
+      box.scrollIntoView({ block: 'center', behavior: 'instant' });
+    }
+    measure();
+    window.addEventListener('scroll', measure, true);
+    window.addEventListener('resize', measure);
+    viewport?.addEventListener('resize', measure);
+    document.addEventListener('pointerdown', outside);
+    return () => {
+      window.removeEventListener('scroll', measure, true);
+      window.removeEventListener('resize', measure);
+      viewport?.removeEventListener('resize', measure);
+      document.removeEventListener('pointerdown', outside);
+    };
+  }, [open, id, status]);
+  useLayoutEffect(() => {
+    if (open && index >= 0) document.getElementById(id + '-' + index)?.scrollIntoView({ block: 'nearest' });
+  }, [id, open, index]);
   useEffect(() => {
-    setResults([]); setIndex(-1); setStatus('');
+    setResponse(undefined); setIndex(-1); setStatus('');
     if (!open) return;
     const abort = new AbortController();
     const timer = window.setTimeout(async () => {
       setStatus('Searching medicines…');
       try {
-        const found = await pharmacyApi.searchDrugs(query, filterStock, abort.signal);
+        const found = await pharmacyApi.searchDrugs(query, filterStock, abort.signal, quick);
         if (!abort.signal.aborted) {
           setServerMode(found.has_inhouse_pharmacy);
-          setResults(found.items);
-          setStatus(found.items.length ? '' : 'No matching medicines.');
+          setResponse({key: resultKey, items: found.items});
+          setStatus(found.items.length ? '' : filterStock
+            ? 'No matching stock. Clear In-stock only to search the full catalogue.'
+            : 'No match. Check the medicine name, strength and units.');
         }
       } catch (failure) {
         if (!abort.signal.aborted) setStatus(patientError(failure));
       }
-    }, 200);
+    }, 140);
     return () => { clearTimeout(timer); abort.abort(); };
-  }, [query, filterStock, open, reload]);
+  }, [query, filterStock, open, resultKey, quick]);
 
   async function toggleFavorite(medicine: MedicineMatch) {
     setSavingFavorite(medicine.id);
@@ -61,6 +107,8 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
   }
 
   function select(medicine: MedicineMatch) {
+    if (duplicate(medicine)) return;
+    setPicked(medicine);
     onPick(medicine);
     setFocused(false);
   }
@@ -72,12 +120,14 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       setFocused(true);
-      if (results.length) setIndex(previous => event.key === 'ArrowDown'
-        ? Math.min(previous + 1, results.length - 1) : Math.max(0, previous - 1));
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      let next = index < 0 && step < 0 ? results.length - 1 : index + step;
+      while (results[next] && duplicate(results[next])) next += step;
+      if (results[next]) setIndex(next);
     }
-    if (event.key === 'Enter' && open && index >= 0 && results[index]) {
+    if (event.key === 'Enter' && open && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      select(results[index]);
+      if (index >= 0 && results[index]) select(results[index]);
     }
   }
 
@@ -96,21 +146,26 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
     <input id={id} className="clinical-field w-full" role="combobox" aria-autocomplete="list"
       aria-expanded={open} aria-controls={id + '-results'}
       aria-activedescendant={open && index >= 0 ? id + '-' + index : undefined}
-      required maxLength={255} value={value} autoComplete="off" placeholder="Search by name, ingredient or SNOMED CT code"
-      onFocus={() => setFocused(true)} onKeyDown={keyboard}
-      onChange={event => { setFocused(true); onChange(event.target.value); }} />
-    {open && <div className="absolute inset-x-0 top-full z-30 mt-1 rounded-xl border border-slate-300 bg-white shadow-xl">
+      required maxLength={255} value={value} autoComplete="off" placeholder="Name, ingredient, strength or SNOMED CT code"
+      onClick={() => setFocused(true)} onFocus={() => setFocused(true)} onKeyDown={keyboard}
+      onChange={event => { setFull(false); setFocused(true); onChange(event.target.value); }} />
+    {selected && picked?.id === selected && <p role="status" className="text-sm text-sky-900">
+      <strong>{picked.strength || 'Strength unavailable'}</strong> · {picked.dose_form || picked.drug_type}
+    </p>}
+    {open && <div style={{ maxHeight: placement.height, marginTop: 0 }}
+      className={`absolute inset-x-0 z-30 flex flex-col overflow-auto rounded-xl border border-slate-300 bg-white shadow-xl ${placement.above ? 'bottom-full' : 'top-full'}`}>
       {status && <p role="status" className="px-3 py-2 text-sm text-slate-700">{status}</p>}
       {favoriteError && <p role="alert" className="px-3 py-2 text-sm text-rose-800">{favoriteError}</p>}
       <ul id={id + '-results'} role="listbox" aria-label="Medicines" className="max-h-72 overflow-auto">
         {results.map((medicine, i) => <li key={medicine.id} role="presentation"
           className={`flex items-start border-b border-slate-100 last:border-0 ${i === index ? 'bg-sky-100' : 'hover:bg-sky-50'}`}>
-          <div id={id + '-' + i} role="option" aria-selected={i === index} className="min-w-0 flex-1 cursor-pointer px-3 py-2"
-            onMouseMove={() => setIndex(i)} onMouseDown={event => event.preventDefault()} onClick={() => select(medicine)}>
-          <p className="text-sm font-semibold text-slate-900">{medicine.name}</p>
+          <div id={id + '-' + i} role="option" aria-disabled={duplicate(medicine)} aria-selected={i === index} className="min-w-0 flex-1 cursor-pointer px-3 py-2"
+            onMouseDown={event => event.preventDefault()} onClick={() => select(medicine)}>
+          <p className="text-sm font-semibold text-slate-900">{medicine.name} {duplicate(medicine) && <StatusPill>Already added</StatusPill>}</p>
           <p className="text-xs text-slate-700">{[medicine.generic_name !== medicine.name && medicine.generic_name, medicine.substance_name].filter(Boolean).join(' · ')}</p>
           <p className="text-xs text-slate-600">{[medicine.dose_form || medicine.drug_type, medicine.route_of_administration].filter(Boolean).join(' · ')}</p>
           <div className="mt-1 flex flex-wrap gap-2">
+            <StatusPill tone="info">{medicine.strength || 'Strength unavailable'}</StatusPill>
             {showStock && <MedicineStock medicine={medicine} />}
             {medicine.snomed_ct_code && <StatusPill>SNOMED CT {medicine.snomed_ct_code}</StatusPill>}
           </div></div>
@@ -121,6 +176,11 @@ export function MedicineCatalog({ value, selected, onChange, onPick, inhouse = f
           </button>}
         </li>)}
       </ul>
+      {quick && results.length > 0 && <button type="button" className="shrink-0 border-t p-2 text-sm font-semibold text-sky-800"
+        onMouseDown={event => event.preventDefault()} onClick={() => {
+          document.getElementById(id)?.focus();
+          setFull(true);
+        }}>Search full catalogue</button>}
     </div>}
   </div>;
 }

@@ -85,6 +85,13 @@ class PrescriptionItemCreate(MedicineSelection):
     is_substitutable: bool = True
     meal_timing: list[MealTiming] = Field(default_factory=list, max_length=2)
 
+    @field_validator("drug_name", "dosage", "frequency", "route")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Prescription fields cannot be blank")
+        return value
+
     @field_validator("meal_timing")
     @classmethod
     def validate_timing(cls, value: list[MealTiming]) -> list[MealTiming]:
@@ -113,9 +120,21 @@ class PrescriptionCreate(BaseModel):
         return str(UUID(value))
 
 
+class ReviewSelection(MedicineSelection):
+    # Partial regimens are allowed during live review, never at signing.
+    dosage: str = ""
+    frequency: str = ""
+    route: str | None = "Oral"
+    duration_days: int | None = None
+    quantity: int | None = None
+    instructions: str | None = None
+    meal_timing: list[MealTiming] = Field(default_factory=list)
+    is_substitutable: bool = True
+
+
 class AllergyCheck(BaseModel):
     encounter_id: UUID
-    items: list[MedicineSelection] = Field(min_length=1, max_length=50)
+    items: list[ReviewSelection] = Field(min_length=1, max_length=50)
 
 
 class AllergyWarning(BaseModel):
@@ -124,12 +143,23 @@ class AllergyWarning(BaseModel):
     recorded_allergy: str
 
 
+class MedicineOverlap(BaseModel):
+    first_id: str
+    second_id: str
+    first_name: str
+    second_name: str
+    ingredient: str
+    strength: str
+
+
 class AllergyReview(BaseModel):
+    overlaps: list[MedicineOverlap] = Field(default_factory=list)
     warnings: list[AllergyWarning] = Field(default_factory=list)
     allergy_review: str | None = None
 
 
 class PrescriptionSign(BaseModel):
+    overlap_reason: str | None = Field(None, max_length=500)
     allergy_review: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
 
 
@@ -177,6 +207,7 @@ class ConsultationRadiologyOrder(BaseModel):
 
 
 class ConsultationComplete(BaseModel):
+    overlap_reason: str | None = Field(None, max_length=500)
     request_id: UUID
     subjective: SOAPText | None = None
     objective: SOAPText | None = None

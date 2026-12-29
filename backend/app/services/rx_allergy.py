@@ -14,7 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.encounter import Encounter
 from app.models.patient import Patient
 from app.models.pharmacy import Drug
-from app.schemas.clinical import AllergyReview, AllergyWarning
+from app.schemas.clinical import AllergyReview, AllergyWarning, MedicineOverlap
+from app.services.rx_catalog_service import LABEL_STRENGTH, strength_key
 
 TENANT = text("public.hms_current_hospital_id()")
 
@@ -27,7 +28,10 @@ class SelectedMedicine(Protocol):
 
 
 async def catalog_drugs(db: AsyncSession, selections: Iterable[SelectedMedicine]) -> dict[str, Drug]:
-    identifiers = {item.drug_id for item in selections if item.drug_id}
+    selected = [item.drug_id for item in selections if item.drug_id]
+    identifiers = set(selected)
+    if len(selected) != len(identifiers):
+        raise HTTPException(422, "Medicine already added. Edit the existing entry.")
     if not identifiers:
         return {}
     results = await db.scalars(select(Drug).where(
@@ -54,17 +58,37 @@ async def check(
             Encounter.is_deleted.is_(False), Patient.is_deleted.is_(False)))).one_or_none()
     if patient is None:
         raise HTTPException(404, "Encounter not found")
+    selections = list(selections)
     if products is None:
         products = await catalog_drugs(db, selections)
-    if not patient.allergies or not isinstance(patient.allergies, list):
-        return AllergyReview()
+    overlaps = []
+    if len(products) > 1:
+        strengths = {row[0]: row[1] for row in (await db.execute(text(f"""
+            SELECT d.id::text, {LABEL_STRENGTH} FROM public.drugs d
+            WHERE d.id=ANY(CAST(:ids AS uuid[]))
+              AND (d.hospital_id IS NULL OR d.hospital_id=public.hms_current_hospital_id())
+        """), {"ids": list(products)})).all()}
+        seen: dict[tuple[str, str], Drug] = {}
+        for identifier, product in sorted(products.items()):
+            ingredient = product.substance_name or product.generic_name or ""
+            strength = strengths.get(identifier) or ""
+            key = normalized(ingredient), strength_key(normalized(strength))
+            if not all(key) or key[0] in {"unknown", "n/a", "-"}:
+                continue
+            first = seen.setdefault(key, product)
+            if first.id != identifier:
+                overlaps.append(MedicineOverlap(
+                    first_id=first.id, second_id=identifier, first_name=first.name,
+                    second_name=product.name, ingredient=ingredient, strength=strength,
+                ))
+    allergies = patient.allergies if isinstance(patient.allergies, list) else []
     findings = []
     for item in selections:
         drug = products.get(item.drug_id) if item.drug_id else None
         name = drug.name if drug else item.drug_name
         labels = (drug.substance_name, drug.generic_name, drug.name) if drug else (name,)
         medicine_text = normalized(" ".join(label for label in labels if label))
-        for allergy in patient.allergies:
+        for allergy in allergies:
             if not isinstance(allergy, str) or len(normalized(allergy)) < 2:
                 continue
             term = normalized(allergy)
@@ -73,8 +97,13 @@ async def check(
             match = AllergyWarning(drug_id=item.drug_id, drug_name=name, recorded_allergy=allergy)
             if match not in findings:
                 findings.append(match)
-    if not findings:
+    if not findings and not overlaps:
         return AllergyReview()
-    serialized = sorted(json.dumps(warning.model_dump(), sort_keys=True) for warning in findings)
-    stamp = hashlib.sha256(json.dumps([encounter_id, serialized]).encode()).hexdigest()
-    return AllergyReview(warnings=findings, allergy_review=stamp)
+    serialized = sorted(json.dumps(warning.model_dump(), sort_keys=True) for warning in [*findings, *overlaps])
+    # Bind acknowledgement to the full regimen, independent of database row order.
+    fields = ("dosage", "frequency", "route", "duration_days", "quantity", "instructions",
+              "meal_timing", "is_substitutable")
+    regimen = sorted(json.dumps([item.drug_id or item.drug_name,
+                                 *[getattr(item, field, None) for field in fields]]) for item in selections)
+    stamp = hashlib.sha256(json.dumps([encounter_id, serialized, regimen]).encode()).hexdigest()
+    return AllergyReview(warnings=findings, overlaps=overlaps, allergy_review=stamp)

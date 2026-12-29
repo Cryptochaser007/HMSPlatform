@@ -207,7 +207,7 @@ async def create_prescription(
         new_value={"item_count": len(prescription.items)},
     )
     return PrescriptionResponse.model_validate(prescription).model_copy(
-        update={"warnings": review.warnings, "allergy_review": review.allergy_review},
+        update={"warnings": review.warnings, "overlaps": review.overlaps, "allergy_review": review.allergy_review},
     )
 
 
@@ -268,6 +268,7 @@ async def sign_prescription(
     prescription, review = await clinical_service.sign_prescription(
         db, str(prescription_id), doctor_id=current_user["user_id"],
         allergy_review=data.allergy_review if data else None,
+        overlap_reason=data.overlap_reason if data else None,
     )
 
     logger = await get_audit_logger()
@@ -280,7 +281,7 @@ async def sign_prescription(
         new_value={"status": "SIGNED", "allergy_warning_count": len(review.warnings)},
     )
     return PrescriptionResponse.model_validate(prescription).model_copy(
-        update={"warnings": review.warnings, "allergy_review": review.allergy_review},
+        update={"warnings": review.warnings, "overlaps": review.overlaps, "allergy_review": review.allergy_review},
     )
 
 

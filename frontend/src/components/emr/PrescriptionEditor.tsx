@@ -39,7 +39,7 @@ function medicineItem(item: DiagnosisSuggestion): PrescriptionItem {
   };
 }
 
-export type ConsultationRxDraft = { items: PrescriptionItem[]; acknowledged: string | null; ready: boolean };
+export type ConsultationRxDraft = { items: PrescriptionItem[]; acknowledged: string | null; reason?: string; blocker?: string; ready: boolean };
 
 export function PrescriptionEditor({ encounterId, patientId, assessment, doctorName, department, canPrescribe, focused, onFocus,
   inhouse, allowFavorites, vitals, defaultFollowUp, onConsultationDraft, signedPrescription, updatedReview,
@@ -72,29 +72,35 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
   const [followUp, setFollowUp] = useState(defaultFollowUp ?? '');
   const [review, setReview] = useState<AllergyReview>(emptyReview);
   const [acknowledged, setAcknowledged] = useState<string | null>(null);
+  const [reason, setReason] = useState('');
+  const [retry, setRetry] = useState(0);
+  const [checkedKey, setCheckedKey] = useState('');
   const [allergyStatus, setAllergyStatus] = useState('');
   const [pdfSize, setPdfSize] = useState<'A4' | 'A5'>('A4');
   const medicineKey = JSON.stringify([...items, ...(draft.drug_name.trim() ? [draft] : [])]
     .filter(item => item.drug_name.trim()).slice(0, 50)
-    .map(item => ({ drug_id: item.drug_id, drug_name: item.drug_name.trim() })));
+    .map(item => ({ ...item, drug_name: item.drug_name.trim() })));
+  const identities = JSON.stringify([...items, ...(draft.drug_name.trim() ? [draft] : [])]
+    .map(item => item.drug_id || item.drug_name.trim()));
+  useEffect(() => { setReason(''); setReview(emptyReview); }, [identities]);
   useEffect(() => {
     if (!canPrescribe || draftId || signed) return;
-    setReview(emptyReview);
+    setCheckedKey('');
     setAcknowledged(null);
     setAllergyStatus('');
     const selected: Pick<PrescriptionItem, 'drug_id' | 'drug_name'>[] = JSON.parse(medicineKey);
-    if (!selected.length) return;
+    if (!selected.length) { setReview(emptyReview); return; }
     const abort = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
         const result = await clinicalApi.checkAllergies(encounterId, selected, abort.signal);
-        if (!abort.signal.aborted) setReview(result);
+        if (!abort.signal.aborted) { setReview(result); setCheckedKey(medicineKey); }
       } catch {
-        if (!abort.signal.aborted) setAllergyStatus('The live allergy check is unavailable. The server will check again when you save or sign.');
+        if (!abort.signal.aborted) setAllergyStatus('Medication review unavailable. Retry before signing.');
       }
     }, 300);
     return () => { clearTimeout(timer); abort.abort(); };
-  }, [medicineKey, encounterId, canPrescribe, draftId, signed]);
+  }, [retry, medicineKey, encounterId, canPrescribe, draftId, signed]);
   const inferredCode = ICD10_PATTERN.test(assessment.trim()) ? assessment.trim()
     : assessment.match(/\bICD-10\s*:\s*([A-Z][0-9]{2}(?:\.[A-Z0-9]{1,5})?)\b/i)?.[1] ?? '';
   const code = consultationCode ?? manualCode ?? inferredCode;
@@ -103,11 +109,17 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
   const readyToSign = regimenReady && items.every(item =>
     item.quantity && item.quantity > 0 && item.quantity <= 10000 && Number.isInteger(item.quantity));
 
+  const checked = !!draftId || checkedKey === medicineKey;
+  const blocker = draft.drug_name.trim() ? 'Add or clear the selected medicine'
+    : !items.length ? ''
+    : !readyToSign ? 'Complete dosage, frequency, route, days and quantity'
+    : !checked ? (allergyStatus || 'Checking medicines…')
+    : review.allergy_review && review.allergy_review !== acknowledged ? 'Review medication warnings' : '';
+  const rationale = review.overlaps?.length ? reason.trim() || undefined : undefined;
+  const flagged = new Set(review.overlaps?.flatMap(pair => [pair.first_id, pair.second_id]));
   useEffect(() => {
-    onConsultationDraft?.({ items, acknowledged, ready: !draft.drug_name.trim() && (
-      !items.length || (readyToSign && (!review.allergy_review || review.allergy_review === acknowledged))
-    ) });
-  }, [onConsultationDraft, items, acknowledged, draft.drug_name, readyToSign, review.allergy_review]);
+    onConsultationDraft?.({ items, acknowledged, reason: rationale, blocker, ready: !blocker });
+  }, [onConsultationDraft, items, acknowledged, blocker, rationale]);
 
   useEffect(() => {
     if (!updatedReview) return;
@@ -184,10 +196,10 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
         identifier = saved.id;
         setDraftId(identifier);
         setItems(saved.items);
-        setReview({ warnings: saved.warnings ?? [], allergy_review: saved.allergy_review ?? null });
+        setReview({ overlaps: saved.overlaps, warnings: saved.warnings ?? [], allergy_review: saved.allergy_review ?? null });
         if (saved.allergy_review && saved.allergy_review !== acknowledged) return;
       }
-      const result = await clinicalApi.signPrescription(identifier, acknowledged);
+      const result = await clinicalApi.signPrescription(identifier, acknowledged, rationale);
       setItems(result.items);
       setSigned(true);
       setNotice(inhouse ? 'Prescription signed and available to pharmacy.' : 'Prescription signed.');
@@ -257,22 +269,35 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
     {canPrescribe && !onConsultationDraft && <label className="block text-sm font-semibold">Follow-up date
       <input type="date" className="clinical-field ml-2" value={followUp} disabled={blocked} onChange={event => setFollowUp(event.target.value)} />
     </label>}
-    {!!review.warnings.length && <aside className="space-y-2 rounded-xl border border-amber-400 bg-amber-50 p-3 text-amber-950">
-      <p role="alert" className="font-semibold">Recorded allergy match</p>
+    {(!!review.warnings?.length || !!review.overlaps?.length) && <aside className="space-y-2 rounded-xl border border-amber-400 bg-amber-50 p-3 text-amber-950">
+      {review.overlaps?.map(pair => <div role="alert" key={JSON.stringify(pair)}>
+        <strong>Possible duplicate medication · {pair.ingredient} · {pair.strength}</strong>
+        {[pair.first_id, pair.second_id].map((id, i) => <div key={id} className="flex flex-wrap items-center justify-between gap-2 text-sm">
+          {i ? pair.second_name : pair.first_name}
+          {!blocked && <button type="button" className="p-2 font-semibold underline"
+            aria-label={`Remove duplicate ${i ? pair.second_name : pair.first_name}`}
+            onClick={() => setItems(current => current.filter(entry => entry.drug_id !== id))}>Remove</button>}
+        </div>)}
+      </div>)}
+      {!!review.warnings?.length && <p role="alert" className="font-semibold">Recorded allergy match</p>}
       <ul className="list-inside list-disc text-sm">
         {review.warnings.map(warning => <li key={JSON.stringify(warning)}>{warning.drug_name} matches {warning.recorded_allergy}</li>)}
       </ul>
+      {!signed && !!review.overlaps?.length && <label className="block text-sm">Clinical justification (optional)
+        <input className="clinical-field mt-1 w-full" maxLength={500} disabled={busy} value={reason}
+          onChange={event => { setReason(event.target.value); setAcknowledged(null); }} />
+      </label>}
       {!signed && <label className="flex items-center gap-2 text-sm font-semibold">
-        <input type="checkbox" checked={!!review.allergy_review && acknowledged === review.allergy_review} disabled={busy}
+        <input type="checkbox" checked={!!review.allergy_review && acknowledged === review.allergy_review} disabled={busy || !checked || !readyToSign || !!draft.drug_name.trim()}
           onChange={event => setAcknowledged(event.target.checked ? review.allergy_review : null)} />
-        I reviewed the recorded allergy matches and verified this prescription.
+        I reviewed all medication warnings and confirm this regimen is intentional.
       </label>}
     </aside>}
-    {allergyStatus && !signed && <p role="status" className="text-sm text-amber-800">{allergyStatus}</p>}
+    {allergyStatus && !signed && <p role="status" className="text-sm text-amber-800">{allergyStatus} <button type="button" className="underline" onClick={() => setRetry(n => n + 1)}>Retry</button></p>}
     {!!items.length && <ul className="space-y-2">
-      {items.map((item, index) => <li key={item.drug_id || item.drug_name} className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
+      {items.map((item, index) => <li key={item.drug_id || item.drug_name} className={`space-y-1 rounded-xl border p-3 ${item.drug_id && flagged.has(item.drug_id) ? 'border-amber-500 bg-amber-50' : 'border-slate-200 bg-white'}`}>
         <div className="flex justify-between gap-2">
-          <div><p className="font-semibold text-slate-900">{item.drug_name}</p>
+          <div className="flex flex-wrap items-baseline gap-2"><p className="font-semibold text-slate-900">{item.drug_name}</p>
           {item.snomed_ct_code && <p className="text-xs tabular-nums text-slate-600">SNOMED CT {item.snomed_ct_code}</p>}</div>
           {!blocked && <button type="button" aria-label={`Remove ${item.drug_name}`} className="clinical-button" onClick={() => setItems(current => current.filter((_, i) => i !== index))}>
             <Trash2 className="h-4 w-4" aria-hidden />
@@ -290,7 +315,7 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
           <label className="text-xs font-semibold sm:col-span-3 xl:col-span-5">Instructions<input className="clinical-field mt-1 w-full"
             value={item.instructions ?? ''} maxLength={1000} onChange={event => change(index, {instructions: event.target.value})} /></label>
         </fieldset>
-        {!blocked && <div className="space-y-2">
+        {!blocked && <div className="flex flex-wrap gap-x-5 gap-y-1">
           <QuickChoices label="Frequency" choices={frequencyChoices} selected={[item.frequency]} onPick={frequency => change(index, { frequency })} />
           <QuickChoices label="Timing" choices={timingChoices} selected={item.meal_timing ?? []} onPick={timing => {
             const selected = item.meal_timing ?? [];
@@ -305,7 +330,7 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
       </li>)}
     </ul>}
     {!blocked && <form onSubmit={addEntry} className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
-      <MedicineCatalog value={draft.drug_name} selected={draft.drug_id} onPick={addCatalog} inhouse={inhouse} favorites={allowFavorites}
+      <MedicineCatalog added={items} value={draft.drug_name} selected={draft.drug_id} onPick={addCatalog} inhouse={inhouse} favorites={allowFavorites}
         onChange={value => setDraft(current => ({ ...current, drug_name: value, drug_id: undefined, snomed_ct_code: undefined,
           route: current.drug_id ? '' : current.route }))} />
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -328,7 +353,7 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
         <button className="clinical-button" type="button" disabled={busy} onClick={() => void printPdf()}><Printer className="h-4 w-4" aria-hidden /> Print Rx PDF</button>
       </div>}
       {canPrescribe && !onConsultationDraft && <button className="clinical-primary" type="button"
-        disabled={busy || signed || !readyToSign || (!!draftId && !!review.allergy_review && acknowledged !== review.allergy_review)}
+        disabled={busy || signed || !readyToSign || !!blocker}
         onClick={() => void sign()}>
         {signed ? 'Signed' : draftId ? 'Retry signing' : 'Save and sign prescription'}
       </button>}
