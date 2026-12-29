@@ -77,6 +77,20 @@ class SplitUpdate(IPDRequest):
         return self
 
 
+class Advance(IPDRequest):
+    request_id: UUID
+    amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2, allow_inf_nan=False)
+    method: Literal["CASH", "CARD", "UPI", "NEFT"]
+    depositor: Literal["PATIENT", "RELATIVE", "OTHER"]
+    reference: str | None = Field(default=None, pattern=r"^[A-Za-z0-9./_-]{4,64}$")
+
+    @model_validator(mode="after")
+    def check_reference(self) -> Self:
+        if (self.method == "CASH") == bool(self.reference):
+            raise ValueError("Provide a transaction reference only for non-cash advances")
+        return self
+
+
 class PayerPayment(IPDRequest):
     payment_id: UUID
     payer: Payer

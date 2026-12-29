@@ -3,7 +3,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from sqlalchemy import select
@@ -196,6 +196,27 @@ async def export_preauth(aid: UUID, db: DB, user: Billing):
         "admission_id": aid,
         "preauthorization": result,
     }
+
+
+@router.post("/admissions/{aid}/advances", status_code=201)
+async def receive_advance(aid: UUID, data: ipd.Advance, db: DB, user: Collector):
+    return await service.collect_advance(db, user, aid, data)
+
+
+@router.get("/admissions/{aid}/advances/{number}/pdf")
+async def print_advance(aid: UUID, number: str, db: DB, user: Finance):
+    from app.services.billing_pdf import advance_pdf
+
+    hid = user["hospital_id"]
+    receipt = await service.one(db, """
+        SELECT h.name AS hospital,r.request_id,r.receipt_number,r.amount,r.received_at,r.method,r.depositor
+        FROM public.ipd_advances r JOIN public.hospitals h ON h.id=r.hospital_id
+        WHERE r.hospital_id=:hid AND r.admission_id=:aid AND r.receipt_number=:number
+    """, "Advance receipt not found", hid=hid, aid=aid, number=number)
+    patient = await service.admission_identity(db, hid, aid)
+    await service.audit(db, user, "IPDAdvance", receipt["request_id"], AuditAction.PRINT)
+    return Response(advance_pdf(receipt, patient), media_type="application/pdf",
+                    headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/billing-alerts")

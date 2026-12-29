@@ -173,6 +173,29 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
             assert bed["gst"] == Decimal("0.09") and bed["total"] == Decimal("1.83")
             refreshed = await call(admin, "GET", case + "/bill")
             assert refreshed["items"] == initial["items"] and refreshed["payers"] == initial["payers"]
+            url = case + "/advances"
+            deposit = {"request_id": str(uuid4()), "amount": "5000.25", "method": "CASH", "depositor": "RELATIVE"}
+            for denied in (doctor, nurse):
+                await call(denied, "POST", url, deposit, 403)
+            await call(other, "POST", url, deposit, 404)
+            for invalid in ("-1", "0", "0.001"):
+                await call(admin, "POST", url, dict(deposit, amount=invalid), 422)
+            pair = await asyncio.gather(*(call(admin, "POST", url, deposit, 201) for _ in range(2)))
+            assert pair[0] == pair[1] and pair[0]["receipt_number"].startswith("ADV-")
+            await call(admin, "POST", url, dict(deposit, amount=1), 409)
+            pdf = url + "/" + pair[0]["receipt_number"] + "/pdf"
+            assert (await admin.get(pdf)).content.startswith(b"%PDF-")
+            await call(other, "GET", pdf, status=404)
+            await call(nurse, "GET", pdf, status=403)
+            digital = dict(deposit, request_id=str(uuid4()), amount=10, method="UPI")
+            await call(admin, "POST", url, digital, 422)
+            digital["reference"] = "TEST1234"
+            await call(admin, "POST", url, digital, 201)
+            await call(admin, "POST", url, dict(digital, request_id=str(uuid4())), 409)
+            after = await call(admin, "GET", case + "/bill")
+            assert after["advance_balance"] == 5010.25 and len(after["advances"]) == 2
+            assert after["items"] == initial["items"] and after["payers"] == initial["payers"]
+            await call(admin, "POST", case + "/settlement", status=409)
             return
 
         package = (

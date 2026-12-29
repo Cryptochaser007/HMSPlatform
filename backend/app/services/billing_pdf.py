@@ -15,6 +15,33 @@ from app.schemas.billing import PaymentResponse
 from app.services.finance import document_label
 
 
+def advance_pdf(record: dict, patient: dict) -> bytes:
+    output = BytesIO()
+    styles = getSampleStyleSheet()
+    doc = SimpleDocTemplate(output, pagesize=A4, title="IPD advance receipt")
+    issued = record["received_at"].astimezone(timezone(timedelta(hours=5, minutes=30)))
+    fields = [
+        ("Receipt", record["receipt_number"]),
+        ("Received", issued.strftime("%d %b %Y, %I:%M %p IST")),
+        ("Patient", patient["full_name"]),
+        ("Patient identifier", patient["registration_number"]),
+        ("Deposited by", record["depositor"].title()),
+        ("Method", record["method"]),
+        ("Amount received", f"INR {record['amount']:,.2f}"),
+    ]
+    table = Table([[key, Paragraph(escape(str(value)), styles["BodyText"])] for key, value in fields],
+                  colWidths=[135, 300])
+    table.setStyle(TableStyle([
+        ("ROWBACKGROUNDS", (0, 0), (-1, -1), [colors.HexColor("#eef7ff"), colors.white]),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+    ]))
+    doc.build([Paragraph(escape(record["hospital"]), styles["Title"]),
+               Paragraph("IPD advance receipt", styles["Heading2"]), Spacer(1, 12), table,
+               Spacer(1, 20), Paragraph("Deposit only. This receipt does not settle an invoice.", styles["BodyText"])])
+    return output.getvalue()
+
+
 def in_words(value):
     small = [
         "Zero",

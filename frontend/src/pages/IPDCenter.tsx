@@ -9,6 +9,8 @@ import { useAuth } from '../context/AuthContext';
 type Bed = { id: string; bed_number: string; ward: string; floor: number; bed_type: string; status: string; admission_id: string | null; daily_charge: number; nursing_daily?: number|null; started_at?: string; admission_date?:string; stay_bed?:number; stay_nursing?:number };
 type Entry = { id: string; name: string; price: number; registration_number: string; department: string; full_name: string };
 type Bill = {
+  advance_balance: number;
+  advances: {receipt_number:string;received_at:string;amount:number;method:string;depositor:string}[];
   estimated_at: string; admission_date: string; last_transfer_at: string | null;
   stays: {
     ward: string; bed_number: string; started_at: string; ended_at: string | null;
@@ -61,6 +63,68 @@ function FinancialSummary({bill}: {bill: Bill}) {
     <p className="text-sm text-slate-600">{bill.billing_stopped_at ? 'Billing closed '+dateIST(bill.billing_stopped_at) :
       'Refresh to update the estimate. Charges post at transfer or billing closure.'}</p>
   </>;
+}
+
+function Advances({bill,path,patient,busy,collect}: {
+  bill: Bill; path: string; patient: Identity; busy: boolean;
+  collect: (data: object) => Promise<boolean | undefined>;
+}) {
+  const [method,setMethod] = useState('CASH');
+  const [error,setError] = useState('');
+  const [success,setSuccess] = useState('');
+  const pendingKey = 'ipd-advance:'+patient.id;
+  const request = useRef('');
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form)) as Values;
+    if (!window.confirm('Confirm funds received from '+human(data.depositor)+' for '+patient.full_name+
+      ' ('+patient.registration_number+'). Record '+money(Number(data.amount))+' via '+method+
+      ' as a deposit? This does not pay the invoice.')) return;
+    setError(''); setSuccess('');
+    request.current ||= sessionStorage.getItem(pendingKey) || crypto.randomUUID();
+    sessionStorage.setItem(pendingKey,request.current);
+    if (await collect({...data,request_id:request.current})) {
+      sessionStorage.removeItem(pendingKey);
+      request.current = '';
+      form.reset();
+      setMethod('CASH');
+      setSuccess('Advance recorded. Check the receipt history before collecting another deposit.');
+    } else {
+      setError('Check the latest receipt history before retrying. Retry the same transaction without changing its details.');
+    }
+  }
+  const credit = Number(bill.advance_balance);
+  const net = due(bill)+Number(bill.estimated_unposted_stay)-credit;
+  return <section className="space-y-3 rounded-xl border border-sky-200 bg-sky-50/50 p-4">
+    <div className="flex flex-wrap justify-between gap-3 tabular-nums">
+      <h4 className="font-semibold">Unapplied advances {money(credit)}</h4>
+      <span>{net<0?'Estimated excess credit':'Estimated net after advances'} <strong>{money(Math.abs(net))}</strong></span>
+    </div>
+    <p className="text-sm">Deposits are held separately. Invoice payments and amounts due remain unchanged.</p>
+    {bill.advances.map(row=><div key={row.receipt_number} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-white p-3 text-sm">
+      <div><strong>{row.receipt_number}</strong><p>{dateIST(row.received_at)} · {human(row.depositor)} · {row.method}</p></div>
+      <strong>{money(row.amount)}</strong>
+      <button className={button} onClick={()=>void ipdApi.advanceReceipt(path,row.receipt_number).catch(()=>setError('Receipt download failed. Retry the download only.'))}>Advance receipt PDF</button>
+    </div>)}
+    {!bill.billing_stopped_at && <details>
+      <summary className="cursor-pointer font-semibold text-sky-900">Collect advance</summary>
+      <p className="my-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">Pilot testing only. Use synthetic funds. Applying or refunding advances is pending. An advance blocks billing closure.</p>
+      <form className="grid gap-3 text-sm sm:grid-cols-2" onSubmit={submit}>
+        <label>Deposit amount (INR)<input className={input} name="amount" type="number" min="0.01" max="99999999.99" step="0.01" required/></label>
+        <label>Deposited by<select className={input} name="depositor" required defaultValue="">
+          <option value="">Choose</option><option value="RELATIVE">Relative</option><option value="PATIENT">Patient</option><option value="OTHER">Other</option>
+        </select></label>
+        <label>Deposit method<select className={input} name="method" value={method} onChange={e=>setMethod(e.target.value)}>
+          {['CASH','UPI','CARD','NEFT'].map(v=><option key={v}>{v}</option>)}
+        </select></label>
+        {method!=='CASH' && <label>Transaction reference<input className={input} name="reference" required minLength={4} maxLength={64}/></label>}
+        <div className="sm:col-span-2"><button className={primary} disabled={busy}>Record advance</button></div>
+      </form>
+    </details>}
+    {error && <p role="alert" className="text-red-800">{error}</p>}
+    {success && <p role="status" className="text-emerald-900">{success}</p>}
+  </section>;
 }
 
 function StayHistory({bill}: {bill: Bill}) {
@@ -260,7 +324,15 @@ export function IPDCenter() {
     setBusy(true);setError('');setNotice('');
     try {
       await ipdApi.write(method,url,data);
-      if (version === refreshVersion.current) {setNotice(result);await refresh();}
+      if (version === refreshVersion.current) {
+        setNotice(result);
+        try { await refresh(); }
+        catch {
+          if (url.endsWith('/advances')) setBill(null);
+          setError('Saved. Refresh to see the latest ledger before continuing.');
+        }
+      }
+      return true;
     }
     catch (e) { setError(message(e)); }
     finally { mutationPending.current = false; setBusy(false); }
@@ -433,7 +505,10 @@ export function IPDCenter() {
       </li>)}</ul></Panel>}
       {aid && verified && bill && <><Panel title="Running bill">
         <FinancialSummary bill={bill}/>
+        {billing && identity && bill.advances && <Advances key={aid} bill={bill} patient={identity} path={path} busy={busy}
+          collect={data=>act('post',path+'/advances',data,'Advance recorded.')}/>}
         <StayHistory bill={bill}/>
+        <h4 className="font-semibold">Posted charges and payer balances</h4>
         <p className="text-sm text-slate-600">{bill.bill_number}</p>
         <div className="overflow-x-auto"><table className="clinical-table">
           <thead><tr><th className="px-3 py-2.5">Charge</th><th className="px-3 py-2.5 text-right">Amount</th></tr></thead>
@@ -457,10 +532,13 @@ export function IPDCenter() {
           <Form caption="Record payer payment" busy={busy} fields={[{key:'payer',label:'Payer',choices:options(bill.payers.filter(p=>p.share_bps>0).map(p=>p.payer))},{key:'amount',label:'Received (₹)',type:'number'},{key:'payment_method',label:'Method',choices:options(['CASH','UPI','CARD','NEFT','INSURANCE','CHEQUE'])}]}
             onSubmit={v=>post(path+'/payments',{...v,payment_id:crypto.randomUUID()},'Payment recorded.')}/>
         </details>}
-        {billing && !bill.billing_stopped_at && <button className={button} disabled={busy} onClick={()=>window.confirm('Close billing for '+identity?.full_name+' ('+identity?.registration_number+')? Projected charges '+money(Number(bill.total_amount)+Number(bill.estimated_unposted_stay))+'. Estimated outstanding '+money(due(bill)+Number(bill.estimated_unposted_stay))+'. Final charges are calculated at closure.') && post(path+'/settlement',undefined,'Ledger closed. Clear payer balances before discharge.')}>Close billing for discharge</button>}
+        {Number(bill.advance_balance)>0 && <p className="text-sm text-amber-900">Billing closure blocked by unapplied funds.</p>}
+        {billing && !bill.billing_stopped_at && !Number(bill.advance_balance) && <button className={button} disabled={busy} onClick={()=>window.confirm('Close billing for '+identity?.full_name+' ('+identity?.registration_number+')? Projected charges '+money(Number(bill.total_amount)+Number(bill.estimated_unposted_stay))+'. Estimated outstanding '+money(due(bill)+Number(bill.estimated_unposted_stay))+'. Final charges are calculated at closure.') && post(path+'/settlement',undefined,'Ledger closed. Clear payer balances before discharge.')}>Close billing for discharge</button>}
         {billing && bill.billing_stopped_at && <button className={button} disabled={busy} onClick={()=>post(path+'/reopen',undefined,'Billing reopened and stay accrual resumed.')}>Reopen inpatient billing</button>}
       </Panel>
-      <Panel title="Insurance and TPA pre-authorization">
+      <details key={aid} className="rounded-xl border bg-white p-4">
+        <summary className="cursor-pointer font-semibold">Insurance and TPA pre-authorization {preauth ? ' / '+human(String(preauth.status)) : '/ None on file'}</summary>
+        <div className="mt-4 space-y-4">
         {preauth ? <PreauthMeter preauth={preauth} /> : <EmptyState title="No pre-authorization on file" />}
         {billing && patientInsurance && !preauth && <p className="text-sm text-slate-700">Patient policy on file. Confirm eligibility and the approved amount separately.</p>}
         {billing && <Form key={aid+':'+Boolean(patientInsurance)+':'+Boolean(preauth)} caption="Save pre-authorization" busy={busy} fields={[
@@ -470,7 +548,8 @@ export function IPDCenter() {
           {key:'preauth_reference_id',label:'Reference',optional:true},{key:'approved_amount',label:'Approved amount (₹)',type:'number'},
           {key:'status',label:'Status',choices:options(['SUBMITTED','APPROVED','DENIED','CLOSED'])}]}
           onSubmit={v=>put(path+'/preauth',{...v,tpa_name:v.tpa_name||null,preauth_reference_id:v.preauth_reference_id||null},'Pre-authorization saved.')}/>}
-      </Panel></>}
+        </div>
+      </details></>}
       {billing && <details className="rounded-xl border bg-white p-4"><summary className="font-semibold">Billing configuration</summary>
         <details><summary>Define charge tariff</summary><Form caption="Save tariff" busy={busy} fields={[{key:'code',label:'Charge code (for example SUPPLY:SYRINGE)'},{key:'price',label:'Price (₹)',type:'number'}]} onSubmit={v=>put('/charge-tariffs',v,'Tariff saved.')}/></details>
         <details><summary>Create a care package</summary><Form caption="Create package" busy={busy} fields={[{key:'name',label:'Package name'},{key:'price',label:'Price (₹)',type:'number'},{key:'codes',label:'Included charge codes, comma-separated',optional:true}]}

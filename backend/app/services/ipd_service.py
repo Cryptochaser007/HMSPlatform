@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import AuditAction, get_audit_logger
-from app.core.encryption import decrypt_field, encrypt_field
+from app.core.encryption import decrypt_field, encrypt_field, hash_field
 from app.core.wasa_security import mask_identifier
 from app.models.ipd import DEFAULT_TEMPLATES, Payer
 from app.schemas import ipd
@@ -438,6 +438,12 @@ async def ledger(db: AsyncSession, hid: str, aid: Any) -> dict:
         key = str(stay.pop("id"))
         stay["lines"] = by_stay.get(key, []) if stay["ended_at"] else current
     header["stays"] = intervals
+    header["advances"] = await rows(db, """
+        SELECT receipt_number,received_at,amount,method,depositor
+        FROM public.ipd_advances WHERE hospital_id=:hid AND admission_id=:aid
+        ORDER BY received_at DESC,receipt_number DESC
+    """, hid=hid, aid=aid)
+    header["advance_balance"] = sum((a["amount"] for a in header["advances"]), Decimal(0))
     header["estimated_unposted_stay"] = sum((line["total"] for line in current), Decimal(0))
     header["payers"] = await payer_balances(db, header["id"], header["total_amount"])
     return header
@@ -449,6 +455,44 @@ async def payer_balances(db: AsyncSession, bid: Any, total: Decimal) -> list[dic
 
 async def refresh_bill(db: AsyncSession, aid: Any):
     await run(db, "SELECT public.ipd_refresh_bill(:aid)", aid=aid)
+
+
+async def collect_advance(db: AsyncSession, user: dict, aid: Any, data: ipd.Advance) -> dict:
+    hid = user["hospital_id"]
+    await lock_case(db, hid, aid, open_billing=True)
+    # Serialize the hospital's independent ADV series, including retries across admissions.
+    await run(db, "SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))", key=f"advance:{hid}")
+    digest = hash_field(data.reference) if data.reference else None
+    existing = await rows(db, """
+        SELECT admission_id,amount,method,depositor,reference_hash,received_by,receipt_number
+        FROM public.ipd_advances WHERE hospital_id=:hid AND request_id=:rid
+    """, hid=hid, rid=data.request_id)
+    if existing:
+        row = existing[0]
+        if (str(row["admission_id"]) != str(aid) or str(row["received_by"]) != str(user["user_id"])
+                or row["amount"] != data.amount or row["method"] != data.method
+                or row["depositor"] != data.depositor or row["reference_hash"] != digest):
+            raise HTTPException(409, "Advance request already used. Review the receipt history.")
+        return {"receipt_number": row["receipt_number"]}
+    prefix = await db.scalar(text("""
+        SELECT 'ADV-' || to_char(statement_timestamp() AT TIME ZONE 'Asia/Kolkata','YYYYMMDD') || '-'
+    """))
+    seq = await db.scalar(text("""
+        SELECT count(*)+1 FROM public.ipd_advances WHERE hospital_id=:hid AND receipt_number LIKE :pattern
+    """), {"hid": hid, "pattern": prefix + "%"})
+    number = f"{prefix}{seq:04d}"
+    inserted = await db.scalar(text("""
+        INSERT INTO public.ipd_advances(hospital_id,admission_id,request_id,received_by,
+          receipt_number,amount,method,depositor,reference_cipher,reference_hash)
+        VALUES(:hid,:aid,:rid,:uid,:num,:amount,:method,:who,:cipher,:digest)
+        ON CONFLICT DO NOTHING RETURNING receipt_number
+    """), {"hid": hid, "aid": aid, "rid": data.request_id, "uid": user["user_id"],
+           "num": number, "amount": data.amount, "method": data.method, "who": data.depositor,
+           "cipher": encrypt_field(data.reference) if data.reference else None, "digest": digest})
+    if not inserted:
+        raise HTTPException(409, "Duplicate advance reference. Review the receipt history.")
+    await audit(db, user, "IPDAdvance", data.request_id, AuditAction.CREATE)
+    return {"receipt_number": number}
 
 
 async def record_payment(db: AsyncSession, user: dict, aid: Any, data: ipd.PayerPayment) -> dict:
@@ -962,6 +1006,10 @@ async def settle_stay(db: AsyncSession, user: dict, aid: Any):
     case = await lock_case(db, user["hospital_id"], aid)
     if case["billing_stopped_at"] is not None:
         return {"id": aid}
+    if await db.scalar(text("""
+        SELECT EXISTS(SELECT FROM public.ipd_advances WHERE hospital_id=:hid AND admission_id=:aid)
+    """), {"hid": user["hospital_id"], "aid": aid}):
+        raise HTTPException(409, "Unapplied advance. Resolve the advance before closing billing.")
     if await db.scalar(
         text("""
         SELECT EXISTS(SELECT FROM public.ot_schedules WHERE admission_id=:aid AND status IN ('SCHEDULED','IN_PROGRESS'))
