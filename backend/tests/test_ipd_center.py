@@ -265,6 +265,8 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
             assert {
                 row["threshold"] for row in await call(admin, "GET", base + "/billing-alerts")
             } == {80}
+            assert await call(admin, "GET", base + f"/billing-alerts?admission_id={aid}")
+            assert not await call(admin, "GET", base + f"/billing-alerts?admission_id={uuid4()}")
             for price, threshold in ((100, 95), (100, 100)):
                 code = f"EXTRA{threshold}"
                 await call(

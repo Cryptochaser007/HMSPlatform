@@ -199,16 +199,21 @@ async def export_preauth(aid: UUID, db: DB, user: Billing):
 
 
 @router.get("/billing-alerts")
-async def alerts(db: DB, user: Finance):
+async def alerts(db: DB, user: Finance, admission_id: UUID | None = None):
     return await service.rows(
         db,
         """
-        SELECT a.preauth_id,p.admission_id,a.threshold,a.created_at,p.approved_amount,p.utilized_amount
+        SELECT b.bed_number,w.name AS ward,a.preauth_id,p.admission_id,a.threshold,a.created_at,p.approved_amount,p.utilized_amount
         FROM public.ipd_billing_alerts a JOIN public.ipd_insurance_preauths p
           ON (p.hospital_id,p.id)=(a.hospital_id,a.preauth_id)
-        WHERE p.hospital_id=:hid ORDER BY a.created_at DESC,a.threshold DESC LIMIT 100
+        JOIN public.admissions v ON (v.hospital_id,v.id)=(p.hospital_id,p.admission_id)
+        JOIN public.beds b ON (b.hospital_id,b.id)=(v.hospital_id,v.bed_id)
+        JOIN public.wards w ON (w.hospital_id,w.id)=(b.hospital_id,b.ward_id)
+        WHERE p.hospital_id=:hid AND v.status='ADMITTED'
+          AND (CAST(:aid AS uuid) IS NULL OR p.admission_id=:aid)
+        ORDER BY a.created_at DESC,a.threshold DESC LIMIT 100
     """,
-        hid=user["hospital_id"],
+        hid=user["hospital_id"], aid=admission_id,
     )
 
 
