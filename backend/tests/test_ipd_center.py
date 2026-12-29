@@ -174,10 +174,12 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
             refreshed = await call(admin, "GET", case + "/bill")
             assert refreshed["items"] == initial["items"] and refreshed["payers"] == initial["payers"]
             url = case + "/advances"
-            deposit = {"request_id": str(uuid4()), "amount": "5000.25", "method": "CASH", "depositor": "RELATIVE"}
+            deposit = {"request_id": str(uuid4()), "amount": "5000.25", "method": "CASH", "depositor": "RELATIVE",
+                       "depositor_name": "Test Relative", "relationship": "Sibling", "mobile": "9999999999"}
             for denied in (doctor, nurse):
                 await call(denied, "POST", url, deposit, 403)
             await call(other, "POST", url, deposit, 404)
+            await call(admin, "POST", url, dict(deposit, depositor_name=None), 422)
             for invalid in ("-1", "0", "0.001"):
                 await call(admin, "POST", url, dict(deposit, amount=invalid), 422)
             pair = await asyncio.gather(*(call(admin, "POST", url, deposit, 201) for _ in range(2)))

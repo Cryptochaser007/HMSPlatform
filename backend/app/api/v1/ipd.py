@@ -209,12 +209,18 @@ async def print_advance(aid: UUID, number: str, db: DB, user: Finance):
 
     hid = user["hospital_id"]
     receipt = await service.one(db, """
-        SELECT h.name AS hospital,r.request_id,r.receipt_number,r.amount,r.received_at,r.method,r.depositor
+        SELECT h.name AS hospital,r.receipt_cipher,r.request_id,r.receipt_number,r.amount,r.received_at,r.method,r.depositor
         FROM public.ipd_advances r JOIN public.hospitals h ON h.id=r.hospital_id
         WHERE r.hospital_id=:hid AND r.admission_id=:aid AND r.receipt_number=:number
     """, "Advance receipt not found", hid=hid, aid=aid, number=number)
     patient = await service.admission_identity(db, hid, aid)
     await service.audit(db, user, "IPDAdvance", receipt["request_id"], AuditAction.PRINT)
+    if receipt["receipt_cipher"]:
+        import json
+
+        from app.core.encryption import decrypt_field
+
+        receipt["snapshot"] = json.loads(decrypt_field(receipt.pop("receipt_cipher")))
     return Response(advance_pdf(receipt, patient), media_type="application/pdf",
                     headers={"Cache-Control": "private, no-store"})
 

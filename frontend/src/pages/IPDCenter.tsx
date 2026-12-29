@@ -54,7 +54,7 @@ function FinancialSummary({bill}: {bill: Bill}) {
   return <>
     <div className="grid gap-3 tabular-nums sm:grid-cols-2 xl:grid-cols-4">
       {([['Posted charges',bill.total_amount],['Unposted estimate',estimate],['Net received',received],
-        ['Estimated outstanding',due(bill)+estimate]] as const).map(([label,value],index)=>
+        ['Outstanding before advances',due(bill)+estimate]] as const).map(([label,value],index)=>
         <div key={label} className={'rounded-xl p-4 '+(index===3?'bg-sky-900 text-white':'bg-slate-50 text-slate-900')}>
           <p className="text-sm">{label}</p><strong className="text-xl">{money(value)}</strong>
         </div>)}
@@ -65,65 +65,107 @@ function FinancialSummary({bill}: {bill: Bill}) {
   </>;
 }
 
+function Review({title,caption,children,onClose,onAccept}: {
+  title:string;caption:string;children:ReactNode;onClose:()=>void;onAccept:()=>void
+}) {
+  const modal=useRef<HTMLDialogElement>(null);
+  useEffect(()=>{const el=modal.current!;el.showModal();return ()=>el.close()},[]);
+  return <dialog ref={modal} aria-label={title} onCancel={onClose}
+    className="m-auto w-[min(92vw,30rem)] rounded-2xl p-6 text-slate-900 shadow-xl backdrop:bg-slate-950/50">
+    <h3 className="mb-4 text-xl font-semibold">{title}</h3>
+    <div className="space-y-2 rounded-xl bg-sky-50 p-4 text-sm">{children}</div>
+    <div className="mt-5 flex flex-wrap justify-end gap-2">
+      <button className={button} onClick={onClose}>Cancel</button>
+      <button className={primary} onClick={onAccept}>{caption}</button>
+    </div>
+  </dialog>;
+}
+
 function Advances({bill,path,patient,busy,collect}: {
   bill: Bill; path: string; patient: Identity; busy: boolean;
   collect: (data: object) => Promise<boolean | undefined>;
 }) {
   const [method,setMethod] = useState('CASH');
   const [error,setError] = useState('');
-  const [success,setSuccess] = useState('');
+  const [who,setWho]=useState('');
+  const [amount,setAmount]=useState('');
+  const [review,setReview]=useState<Values|null>(null);
+  const entry=useRef<HTMLFormElement>(null);
   const pendingKey = 'ipd-advance:'+patient.id;
   const request = useRef('');
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     const data = Object.fromEntries(new FormData(form)) as Values;
-    if (!window.confirm('Confirm funds received from '+human(data.depositor)+' for '+patient.full_name+
-      ' ('+patient.registration_number+'). Record '+money(Number(data.amount))+' via '+method+
-      ' as a deposit? This does not pay the invoice.')) return;
-    setError(''); setSuccess('');
+    if (!data.mobile) delete (data as Partial<Values>).mobile;
+    setReview(data);
+  }
+  async function accept(data:Values) {
+    setReview(null);
+    setError('');
     request.current ||= sessionStorage.getItem(pendingKey) || crypto.randomUUID();
     sessionStorage.setItem(pendingKey,request.current);
     if (await collect({...data,request_id:request.current})) {
       sessionStorage.removeItem(pendingKey);
       request.current = '';
-      form.reset();
+      entry.current?.reset();
+      entry.current?.closest('details')?.removeAttribute('open');
+      setAmount('');setWho('');
       setMethod('CASH');
-      setSuccess('Advance recorded. Check the receipt history before collecting another deposit.');
+
     } else {
       setError('Check the latest receipt history before retrying. Retry the same transaction without changing its details.');
     }
   }
   const credit = Number(bill.advance_balance);
   const net = due(bill)+Number(bill.estimated_unposted_stay)-credit;
+  const projected=net-Number(amount);
+  const preview=<p className="rounded-lg bg-emerald-50 p-3 font-semibold text-emerald-900 sm:col-span-2">
+    Deposit {money(Number(amount))} / Estimated {projected<0?'credit':'payable'} after deposit {money(Math.abs(projected))}
+  </p>;
   return <section className="space-y-3 rounded-xl border border-sky-200 bg-sky-50/50 p-4">
     <div className="flex flex-wrap justify-between gap-3 tabular-nums">
       <h4 className="font-semibold">Unapplied advances {money(credit)}</h4>
       <span>{net<0?'Estimated excess credit':'Estimated net after advances'} <strong>{money(Math.abs(net))}</strong></span>
     </div>
     <p className="text-sm">Deposits are held separately. Invoice payments and amounts due remain unchanged.</p>
+    {!!bill.advances.length && <details open><summary className="cursor-pointer font-semibold">Advance history ({bill.advances.length})</summary>
     {bill.advances.map(row=><div key={row.receipt_number} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-white p-3 text-sm">
       <div><strong>{row.receipt_number}</strong><p>{dateIST(row.received_at)} · {human(row.depositor)} · {row.method}</p></div>
       <strong>{money(row.amount)}</strong>
       <button className={button} onClick={()=>void ipdApi.advanceReceipt(path,row.receipt_number).catch(()=>setError('Receipt download failed. Retry the download only.'))}>Advance receipt PDF</button>
-    </div>)}
+    </div>)}</details>}
     {!bill.billing_stopped_at && <details>
       <summary className="cursor-pointer font-semibold text-sky-900">Collect advance</summary>
       <p className="my-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">Pilot testing only. Use synthetic funds. Applying or refunding advances is pending. An advance blocks billing closure.</p>
-      <form className="grid gap-3 text-sm sm:grid-cols-2" onSubmit={submit}>
-        <label>Deposit amount (INR)<input className={input} name="amount" type="number" min="0.01" max="99999999.99" step="0.01" required/></label>
-        <label>Deposited by<select className={input} name="depositor" required defaultValue="">
+      <form ref={entry} className="grid gap-3 text-sm sm:grid-cols-2" onSubmit={submit}>
+        <label>Deposit amount (INR)<input className={input} name="amount" value={amount} onChange={e=>setAmount(e.target.value)} type="number" min="0.01" max="99999999.99" step="0.01" required/></label>
+        <label>Deposited by<select className={input} name="depositor" required value={who} onChange={e=>setWho(e.target.value)}>
           <option value="">Choose</option><option value="RELATIVE">Relative</option><option value="PATIENT">Patient</option><option value="OTHER">Other</option>
         </select></label>
+        {who && who!=='PATIENT' && <>
+          <label>Depositor name<input className={input} name="depositor_name" required minLength={2} maxLength={60}/></label>
+          <label>Relationship<input className={input} name="relationship" required minLength={2} maxLength={40}/></label>
+          <label>Mobile (optional, last four digits retained)<input className={input} name="mobile" inputMode="numeric" pattern="[6-9][0-9]{9}"/></label>
+        </>}
         <label>Deposit method<select className={input} name="method" value={method} onChange={e=>setMethod(e.target.value)}>
           {['CASH','UPI','CARD','NEFT'].map(v=><option key={v}>{v}</option>)}
         </select></label>
         {method!=='CASH' && <label>Transaction reference<input className={input} name="reference" required minLength={4} maxLength={64}/></label>}
-        <div className="sm:col-span-2"><button className={primary} disabled={busy}>Record advance</button></div>
+        <div className="sm:col-span-2"><button className={primary} disabled={busy}>Review advance</button></div>
+        {Number(amount)>0 && preview}
       </form>
     </details>}
     {error && <p role="alert" className="text-red-800">{error}</p>}
-    {success && <p role="status" className="text-emerald-900">{success}</p>}
+    {review && <Review title="Confirm advance deposit" caption={'Confirm '+money(Number(amount))+' deposit'}
+      onClose={()=>setReview(null)} onAccept={()=>void accept(review)}>
+      <strong>{patient.full_name} / {patient.registration_number}</strong>
+      <p>{bill.stays[bill.stays.length-1]?.ward} / {bill.stays[bill.stays.length-1]?.bed_number}</p>
+      <p>From {review.depositor_name || patient.full_name} ({review.relationship || human(who)}) via {method}</p>
+      <p>Available before deposit {money(credit)}</p>
+      {preview}
+      <p>Confirm funds received. This deposit does not pay an invoice.</p>
+    </Review>}
   </section>;
 }
 
@@ -218,6 +260,7 @@ export function IPDCenter() {
   const intake = admin || doctor || role==='FRONT_DESK';
   const transfer = admin || doctor || nurse;
   const manageBed = admin || nurse || role==='FRONT_DESK';
+  const [closing,setClosing]=useState('');
   const [tab,setTab] = useState('Census');
   const [beds,setBeds] = useState<Bed[]>([]);
   const [inventoryReady,setInventoryReady] = useState(false);
@@ -323,9 +366,9 @@ export function IPDCenter() {
     const version = refreshVersion.current;
     setBusy(true);setError('');setNotice('');
     try {
-      await ipdApi.write(method,url,data);
+      const saved=await ipdApi.write<{receipt_number?:string}>(method,url,data);
       if (version === refreshVersion.current) {
-        setNotice(result);
+        setNotice(saved?.receipt_number ? result+' '+saved.receipt_number+' / Download the PDF in advance history.' : result);
         try { await refresh(); }
         catch {
           if (url.endsWith('/advances')) setBill(null);
@@ -533,7 +576,16 @@ export function IPDCenter() {
             onSubmit={v=>post(path+'/payments',{...v,payment_id:crypto.randomUUID()},'Payment recorded.')}/>
         </details>}
         {Number(bill.advance_balance)>0 && <p className="text-sm text-amber-900">Billing closure blocked by unapplied funds.</p>}
-        {billing && !bill.billing_stopped_at && !Number(bill.advance_balance) && <button className={button} disabled={busy} onClick={()=>window.confirm('Close billing for '+identity?.full_name+' ('+identity?.registration_number+')? Projected charges '+money(Number(bill.total_amount)+Number(bill.estimated_unposted_stay))+'. Estimated outstanding '+money(due(bill)+Number(bill.estimated_unposted_stay))+'. Final charges are calculated at closure.') && post(path+'/settlement',undefined,'Ledger closed. Clear payer balances before discharge.')}>Close billing for discharge</button>}
+        {billing && !bill.billing_stopped_at && !Number(bill.advance_balance) && <>
+          <button className={button} disabled={busy} onClick={()=>setClosing(aid)}>Close billing for discharge</button>
+          {closing===aid && <Review title="Review billing closure" caption="Close billing" onClose={()=>setClosing('')}
+            onAccept={()=>{setClosing('');post(path+'/settlement',undefined,'Ledger closed. Clear payer balances before discharge.')}}>
+            <strong>{identity?.full_name} / {identity?.registration_number}</strong>
+            <p>Projected charges {money(Number(bill.total_amount)+Number(bill.estimated_unposted_stay))}</p>
+            <p>Estimated outstanding {money(due(bill)+Number(bill.estimated_unposted_stay))}</p>
+            <p>Final charges will be calculated at closure.</p>
+          </Review>}
+        </>}
         {billing && bill.billing_stopped_at && <button className={button} disabled={busy} onClick={()=>post(path+'/reopen',undefined,'Billing reopened and stay accrual resumed.')}>Reopen inpatient billing</button>}
       </Panel>
       <details key={aid} className="rounded-xl border bg-white p-4">

@@ -459,17 +459,20 @@ async def refresh_bill(db: AsyncSession, aid: Any):
 
 async def collect_advance(db: AsyncSession, user: dict, aid: Any, data: ipd.Advance) -> dict:
     hid = user["hospital_id"]
-    await lock_case(db, hid, aid, open_billing=True)
+    case = await lock_case(db, hid, aid, open_billing=True)
     # Serialize the hospital's independent ADV series, including retries across admissions.
     await run(db, "SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))", key=f"advance:{hid}")
     digest = hash_field(data.reference) if data.reference else None
+    details = {"name": data.depositor_name, "relation": data.relationship,
+               "phone": mask_identifier(data.mobile) if data.mobile else None}
     existing = await rows(db, """
-        SELECT admission_id,amount,method,depositor,reference_hash,received_by,receipt_number
+        SELECT receipt_cipher,admission_id,amount,method,depositor,reference_hash,received_by,receipt_number
         FROM public.ipd_advances WHERE hospital_id=:hid AND request_id=:rid
     """, hid=hid, rid=data.request_id)
     if existing:
         row = existing[0]
-        if (str(row["admission_id"]) != str(aid) or str(row["received_by"]) != str(user["user_id"])
+        saved = json.loads(decrypt_field(row["receipt_cipher"])) if row["receipt_cipher"] else {}
+        if (saved.get("depositor") != details or str(row["admission_id"]) != str(aid) or str(row["received_by"]) != str(user["user_id"])
                 or row["amount"] != data.amount or row["method"] != data.method
                 or row["depositor"] != data.depositor or row["reference_hash"] != digest):
             raise HTTPException(409, "Advance request already used. Review the receipt history.")
@@ -481,13 +484,22 @@ async def collect_advance(db: AsyncSession, user: dict, aid: Any, data: ipd.Adva
         SELECT count(*)+1 FROM public.ipd_advances WHERE hospital_id=:hid AND receipt_number LIKE :pattern
     """), {"hid": hid, "pattern": prefix + "%"})
     number = f"{prefix}{seq:04d}"
+    meta = await one(db, """
+        SELECT h.name AS hospital,concat_ws(' | ',h.invoice_address,h.invoice_phone,h.invoice_email) AS contact,
+               w.name AS ward,b.bed_number,u.full_name AS cashier
+        FROM public.hospitals h JOIN public.users u ON u.hospital_id=h.id
+        JOIN public.beds b ON b.hospital_id=h.id JOIN public.wards w ON w.id=b.ward_id AND w.hospital_id=h.id
+        WHERE h.id=:hid AND b.id=:bed AND u.id=:uid
+    """, "Admission details unavailable", hid=hid, bed=case["bed_id"], uid=user["user_id"])
+    patient = await admission_identity(db, hid, aid)
+    meta.update(depositor=details, patient=patient["full_name"], uhid=patient["registration_number"])
     inserted = await db.scalar(text("""
         INSERT INTO public.ipd_advances(hospital_id,admission_id,request_id,received_by,
-          receipt_number,amount,method,depositor,reference_cipher,reference_hash)
-        VALUES(:hid,:aid,:rid,:uid,:num,:amount,:method,:who,:cipher,:digest)
+          receipt_number,amount,method,depositor,reference_cipher,reference_hash,receipt_cipher)
+        VALUES(:hid,:aid,:rid,:uid,:num,:amount,:method,:who,:cipher,:digest,:snapshot)
         ON CONFLICT DO NOTHING RETURNING receipt_number
     """), {"hid": hid, "aid": aid, "rid": data.request_id, "uid": user["user_id"],
-           "num": number, "amount": data.amount, "method": data.method, "who": data.depositor,
+           "snapshot": encrypt_field(json.dumps(meta)), "num": number, "amount": data.amount, "method": data.method, "who": data.depositor,
            "cipher": encrypt_field(data.reference) if data.reference else None, "digest": digest})
     if not inserted:
         raise HTTPException(409, "Duplicate advance reference. Review the receipt history.")

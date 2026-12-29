@@ -7,7 +7,7 @@ from html import escape
 from io import BytesIO
 
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, A5
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
@@ -18,27 +18,38 @@ from app.services.finance import document_label
 def advance_pdf(record: dict, patient: dict) -> bytes:
     output = BytesIO()
     styles = getSampleStyleSheet()
-    doc = SimpleDocTemplate(output, pagesize=A4, title="IPD advance receipt")
+    snap = record.get("snapshot", {})
+    who = snap.get("depositor", {})
     issued = record["received_at"].astimezone(timezone(timedelta(hours=5, minutes=30)))
+    name = snap.get("patient", patient["full_name"])
+    depositor = name if record["depositor"] == "PATIENT" else who.get("name") or record["depositor"].title()
+    doc = SimpleDocTemplate(output, pagesize=A5, title="IPD advance receipt",
+                            leftMargin=24, rightMargin=24, topMargin=22, bottomMargin=22)
+    def para(value, style="Normal"):
+        return Paragraph(escape(str(value)), styles[style])
+
     fields = [
         ("Receipt", record["receipt_number"]),
         ("Received", issued.strftime("%d %b %Y, %I:%M %p IST")),
-        ("Patient", patient["full_name"]),
-        ("Patient identifier", patient["registration_number"]),
-        ("Deposited by", record["depositor"].title()),
-        ("Method", record["method"]),
-        ("Amount received", f"INR {record['amount']:,.2f}"),
+        ("Patient", name),
+        ("Identifier", snap.get("uhid", patient["registration_number"])),
+        ("Ward / bed", " / ".join(filter(None, [snap.get("ward"), snap.get("bed_number")]))),
+        ("Deposited by", " / ".join(filter(None, [depositor, who.get("relation"), who.get("phone")]))),
+        ("Method", record["method"]), ("Received by", snap.get("cashier")),
     ]
-    table = Table([[key, Paragraph(escape(str(value)), styles["BodyText"])] for key, value in fields],
-                  colWidths=[135, 300])
+    table = Table([[key, para(value)] for key, value in fields if value], colWidths=[94, 260])
     table.setStyle(TableStyle([
         ("ROWBACKGROUNDS", (0, 0), (-1, -1), [colors.HexColor("#eef7ff"), colors.white]),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
     ]))
-    doc.build([Paragraph(escape(record["hospital"]), styles["Title"]),
-               Paragraph("IPD advance receipt", styles["Heading2"]), Spacer(1, 12), table,
-               Spacer(1, 20), Paragraph("Deposit only. This receipt does not settle an invoice.", styles["BodyText"])])
+    styles["Heading2"].textColor = colors.HexColor("#075985")
+    doc.build([para(snap.get("hospital", record["hospital"]), "Title"), para(snap.get("contact", "")),
+               para("IPD ADVANCE RECEIPT", "Heading2"), table,
+               para(f"Amount received   INR {record['amount']:,.2f}", "Heading2"),
+               para(in_words(record["amount"])), Spacer(1, 12),
+               para("Deposit only. Invoice adjustment and any refund are recorded separately."),
+               Spacer(1, 24), Table([["Depositor signature", "Authorised signatory"]], colWidths=[177,177]),
+               para("Computer-generated receipt", "Italic")])
     return output.getvalue()
 
 
