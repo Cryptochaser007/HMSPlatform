@@ -1,5 +1,6 @@
 """Tenant-scoped appointments, availability, check-in, and consultation billing."""
 
+import hashlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, time, timedelta
@@ -48,7 +49,14 @@ APPOINTMENT_DETAILS = """
            CASE WHEN a.status='PENDING' THEN a.remarks END AS request_note,
            p.registration_number AS uhid,
            u.full_name AS doctor_name,d.name AS department,e.token_number,
-           b.total_amount,b.payment_status
+           b.total_amount,b.payment_status,
+           CASE WHEN b.id IS NULL THEN NULL WHEN b.payment_status='CANCELLED' THEN 0
+                ELSE greatest(0,b.total_amount
+                  - coalesce((SELECT sum(amount) FROM public.payments
+                              WHERE hospital_id=a.hospital_id AND bill_id=b.id AND NOT is_deleted),0)
+                  + coalesce((SELECT sum(amount) FROM public.bill_refunds
+                              WHERE hospital_id=a.hospital_id AND bill_id=b.id),0))
+           END AS balance_due
     FROM public.appointments a
     JOIN public.patients p ON (p.hospital_id,p.id)=(a.hospital_id,a.patient_id) AND NOT p.is_deleted
     LEFT JOIN public.users u ON (u.hospital_id,u.id)=(a.hospital_id,a.doctor_id)
@@ -216,12 +224,12 @@ class AppointmentService:
     async def list(
         self, db: AsyncSession, hospital: str, day: date | None, department: UUID | None,
         doctor: UUID | None, status: str | None, query: str | None, page: int, visits_only: bool = False,
-    ) -> list[dict]:
+    ) -> tuple[list[dict], dict[str, int]]:
         sql = APPOINTMENT_DETAILS
         params: dict[str, Any] = {"hospital": hospital, "offset": (page - 1) * 50}
         for column, key, value in (
             ("preferred_date", "day", day), ("department_id", "department", department),
-            ("doctor_id", "doctor", doctor), ("status", "status", status),
+            ("doctor_id", "doctor", doctor),
         ):
             if value is not None:
                 sql += f" AND a.{column}=:{key}"
@@ -233,32 +241,67 @@ class AppointmentService:
                 db, PatientSearchParams.model_validate({"query": query}), 1, 100,
             ))["items"]
             if not patients:
-                return []
+                return [], {}
             sql += " AND a.patient_id=ANY(CAST(:patient_ids AS uuid[]))"
             params["patient_ids"] = [UUID(patient.id) for patient in patients]
+        # Count the entire filtered day, before status selection and pagination.
+        count_sql = "SELECT a.status,count(*) AS n FROM public.appointments a " + sql.split("FROM public.appointments a", 1)[1]
+        counts = {r["status"]: r["n"] for r in await rows(db, count_sql + " GROUP BY a.status", **params)}
+        if status is not None:
+            sql += " AND a.status=:status"
+            params["status"] = status
         return await present(db, await rows(
             db, sql + " ORDER BY a.preferred_date DESC,a.slot_start NULLS LAST,a.id LIMIT 51 OFFSET :offset", **params,
-        ))
+        )), counts
 
     async def followup(
         self, db: AsyncSession, hospital: str, patient: str, profile: dict, day: date,
-    ) -> tuple[bool, bool]:
+    ) -> tuple[date | None, bool]:
         if not today() <= day <= today() + timedelta(days=365):
             raise HTTPException(422, "Choose a date within the next year")
         settings = await one(db, """
             SELECT appointment_followup_days,appointment_free_followup FROM public.hospitals WHERE id=:hospital
         """, hospital=hospital)
         if not settings or not settings["appointment_followup_days"]:
-            return False, False
+            return None, False
         completed = await one(db, """
-            SELECT id FROM public.encounters WHERE hospital_id=:hospital AND patient_id=:patient
+            SELECT timezone('Asia/Kolkata',coalesce(end_time,check_in_time,created_at))::date AS seen
+            FROM public.encounters WHERE hospital_id=:hospital AND patient_id=:patient
               AND (doctor_id=:doctor OR department=:department) AND NOT is_deleted
               AND encounter_type='OPD' AND status='COMPLETED'
               AND timezone('Asia/Kolkata',coalesce(end_time,check_in_time,created_at))::date BETWEEN :lower AND :day
-            LIMIT 1
+            ORDER BY seen DESC LIMIT 1
         """, hospital=hospital, patient=patient, doctor=profile["id"], department=profile["department"],
             lower=day - timedelta(days=settings["appointment_followup_days"]), day=day)
-        return bool(completed), bool(completed and settings["appointment_free_followup"])
+        expires = completed["seen"] + timedelta(days=settings["appointment_followup_days"]) if completed else None
+        return expires, bool(completed and settings["appointment_free_followup"])
+
+    async def quote(self, db: AsyncSession, hospital: str, patient: str, profile: dict,
+                    day: date, discount: Decimal) -> tuple[dict, dict]:
+        expires, free = await self.followup(db, hospital, patient, profile, day)
+        if expires and profile["followup_tariff_id"]:
+            fee = await one(db, """
+                SELECT service_code,service_name,unit_price,gst_percentage,hsn_sac_code FROM public.service_tariffs
+                WHERE hospital_id=:hospital AND id=:id AND is_active AND category='OPD_CONSULT'
+            """, hospital=hospital, id=profile["followup_tariff_id"])
+            if fee:
+                profile = {**profile, **fee}
+        tariff = {key: profile[key] for key in ("service_name", "unit_price", "gst_percentage")}
+        identity = (hospital, patient, profile["id"], day, expires, free, tariff, discount)
+        return profile, {
+            "eligible": expires is not None, "free": free, "expires_on": expires, "tariff": tariff,
+            "membership_discount_percent": discount,
+            "preview_key": hashlib.sha256(repr(identity).encode()).hexdigest(),
+        }
+
+    async def guard_duplicate(self, db: AsyncSession, hospital: str, doctor: str, patient: str,
+                              start: datetime, identifier: UUID) -> None:
+        # The caller holds the hospital/doctor lock even for multi-seat sessions.
+        if await one(db, f"""
+            SELECT id FROM public.appointments WHERE hospital_id=:hospital AND doctor_id=:doctor
+            AND patient_id=:patient AND slot_start=:start AND id<>:id AND status IN {ACTIVE_SEATS}
+        """, hospital=hospital, doctor=doctor, patient=patient, start=start, id=identifier):
+            raise HTTPException(409, "This patient already has an appointment in this slot.")
 
     async def verify_referrer(self, db: AsyncSession, actor: AppointmentActor, data: AppointmentBooking) -> None:
         if data.external_referrer_id is not None and not await one(db, """
@@ -309,7 +352,11 @@ class AppointmentService:
             else:
                 patient = await patient_service.get_patient(db, str(data.patient_id), summary=True)
 
-            eligible, configured_free = await self.followup(db, hospital, patient.id, profile, day)
+            await self.guard_duplicate(db, hospital, doctor_id, patient.id, start, identifier)
+            profile, quote = await self.quote(db, hospital, patient.id, profile, day, patient.effective_discount)
+            if data.preview_key and data.preview_key != quote["preview_key"]:
+                raise HTTPException(409, "Eligibility or fees changed. Review the refreshed quote before booking.")
+            eligible, configured_free = quote["eligible"], quote["free"]
             if data.visit_type == VisitType.FOLLOW_UP and not eligible:
                 raise HTTPException(422, "No qualifying follow-up visit was found")
             visit = VisitType.ONLINE_BOOKING if existing else (VisitType.FOLLOW_UP if eligible else VisitType.NEW_VISIT)
@@ -327,14 +374,6 @@ class AppointmentService:
                         raise HTTPException(422, "Choose Cash, UPI or Card")
                 else:
                     require(actor, Permission.PAYMENT_RECEIVE)
-            if eligible and profile["followup_tariff_id"]:
-                followup = await one(db, """
-                    SELECT service_code,service_name,unit_price,gst_percentage,hsn_sac_code FROM public.service_tariffs
-                    WHERE hospital_id=:hospital AND id=:id AND is_active AND category='OPD_CONSULT'
-                """, hospital=hospital, id=profile["followup_tariff_id"])
-                if followup:
-                    profile = {**profile, **followup}
-
             encounter = Encounter(
                 hospital_id=hospital, patient_id=patient.id, doctor_id=doctor_id, department=profile["department"],
                 encounter_type=EncounterType.OPD, status=EncounterStatus.SCHEDULED, appointment_time=start,
@@ -404,6 +443,7 @@ class AppointmentService:
 
     async def act(
         self, db: AsyncSession, actor: AppointmentActor, identifier: UUID, action: str, start: datetime | None = None,
+        reason: str | None = None,
     ) -> dict:
         hospital = actor["hospital_id"]
         previous = await appointment_record(db, hospital, identifier)
@@ -434,6 +474,7 @@ class AppointmentService:
             async with slot_lock(hospital, doctor_id, start):
                 slot = await self.available_seat(db, hospital, doctor_id, start)
                 day = start.astimezone(OPD_TIMEZONE).date()
+                await self.guard_duplicate(db, hospital, doctor_id, str(record["patient_id"]), start, identifier)
                 encounter.appointment_time = start
                 await db.execute(text("""
                     UPDATE public.appointments SET preferred_date=:day,slot_start=:start,slot_end=:end,
@@ -453,7 +494,7 @@ class AppointmentService:
             if encounter:
                 encounter.status = EncounterStatus.CANCELLED
         await db.flush()
-        await billing_audit(db, actor["user_id"], "Appointment", identifier, {"action": action})
+        await billing_audit(db, actor["user_id"], "Appointment", identifier, {"action": action, "reason": reason})
         return await self.fetch(db, hospital, identifier)
 
 

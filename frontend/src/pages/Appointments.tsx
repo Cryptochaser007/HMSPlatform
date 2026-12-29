@@ -132,6 +132,8 @@ function Workspace({ role }: { role: string }) {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [moving, setMoving] = useState<Appointment | null>(null);
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [reason, setReason] = useState('');
   const [confirmAction, setConfirmAction] = useState<{ item: Appointment; action: 'cancel' | 'no-show' } | null>(null);
   const choices = [...new Map([...history, ...settings].map(item => [item.id + ':' + item.department_id, item])).values()];
   const departments = [...new Map(choices.map(item => [item.department_id, item.department]))];
@@ -161,7 +163,7 @@ function Workspace({ role }: { role: string }) {
     };
     const run = window.setTimeout(() => {
       void appointmentApi.list(filters, query, controller.signal).then(answer => {
-        if (!controller.signal.aborted) { setItems(answer.items); setMore(answer.has_more); setError(''); }
+        if (!controller.signal.aborted) { setCounts(answer.counts ?? {}); setItems(answer.items); setMore(answer.has_more); setError(''); }
       }).catch(failure => {
         if (!controller.signal.aborted) { setItems([]); setMore(false); setError(patientError(failure)); }
       }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
@@ -253,6 +255,14 @@ function Workspace({ role }: { role: string }) {
           </label>
         </>}
       </div>
+      {tab === 0 && !loading && !error && <section aria-label="Appointment counts" className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold">{day ? 'Day total' : 'All dates'} · {Object.values(counts).reduce((sum,n) => sum+n,0)}</span>
+        {statuses.map(key => <button key={key} type="button" aria-pressed={status === key}
+          className={status === key ? 'clinical-primary' : 'clinical-button'}
+          onClick={() => { setPage(1); setStatus(status === key ? '' : key); }}>
+          {statusText(key)} · {counts[key] ?? 0}
+        </button>)}
+      </section>}
       {loading ? <Skeleton label="Loading appointments" /> : !items.length ? <EmptyState title={tab === 3 ? 'No pending requests' : 'No matching visits'} />
         : <div className="grid gap-3 xl:grid-cols-2">
           {items.map(item => <article key={item.id} className="rounded-xl border border-slate-200 bg-white p-4">
@@ -260,14 +270,15 @@ function Workspace({ role }: { role: string }) {
               <div><h2 className="font-semibold text-slate-900">{item.patient_name}</h2>
                 <p className="text-sm tabular-nums text-slate-600">{item.uhid} · {new Date(item.preferred_date+'T00:00:00+05:30').toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'Asia/Kolkata'})}</p></div>
               <div className="flex flex-wrap items-start gap-1">
-                <StatusPill tone={item.status==='CANCELLED'?'neutral':'info'}>Appointment · {statusText(item.status)}</StatusPill>
-                {item.payment_status && <StatusPill tone={item.payment_status === 'PAID' ? 'positive' : item.payment_status==='PENDING'?'warning':'neutral'}>Payment · {statusText(item.payment_status)}</StatusPill>}
+                <StatusPill tone={item.status==='COMPLETED'?'positive':item.status==='CANCELLED'?'neutral':'info'}>Appointment · {statusText(item.status)}</StatusPill>
+                {item.payment_status && <StatusPill tone={item.payment_status === 'PAID' ? 'positive' : ['PENDING','PARTIAL'].includes(item.payment_status)?'warning':'neutral'}>Payment · {statusText(item.payment_status)}{item.balance_due != null && Number(item.balance_due)>0 && ` · ${currency(item.balance_due)} due`}</StatusPill>}
               </div>
             </div>
             {item.slot_start && <p className="mt-2 text-sm text-slate-700 tabular-nums"><Clock3 className="mr-1 inline h-4 w-4" aria-hidden />
               {slotTime(item.slot_start)}{item.slot_end && '–' + slotTime(item.slot_end)} IST</p>}
             <p className="text-sm font-medium">{item.doctor_name} · {item.department}</p>
-            {item.status==='BOOKED' && item.preferred_date>opdDate() && <p className="text-sm text-sky-800">Check-in opens on the visit date.</p>}
+            {item.status==='BOOKED' && item.preferred_date>opdDate() && <p className="text-sm text-sky-800">Check-in opens on the visit date (IST).</p>}
+            {item.status==='BOOKED' && item.preferred_date<opdDate() && <p className="text-sm text-amber-900">Visit date passed. Review before rescheduling or marking a no-show.</p>}
             {item.request_note && <p className="mt-2 whitespace-pre-wrap break-words text-sm text-slate-700">{item.request_note}</p>}
             <div className="mt-2 flex flex-wrap gap-2">
               <StatusPill>Visit type · {item.visit_type==='FOLLOW_UP'?'Follow-up':statusText(item.visit_type)}</StatusPill>
@@ -287,7 +298,7 @@ function Workspace({ role }: { role: string }) {
                   onClick={() => setConfirmAction({ item, action: 'no-show' })}>Mark no-show</button>}
               </>}
               {['PENDING','BOOKED'].includes(item.status) && <button className="clinical-button" type="button"
-                onClick={() => setConfirmAction({ item, action: 'cancel' })}>Cancel</button>}
+                onClick={() => { setReason(''); setConfirmAction({ item, action: 'cancel' }); }}>Cancel</button>}
               {item.bill_id && ['SUPER_ADMIN','HOSPITAL_ADMIN'].includes(role) && <button className="clinical-button" type="button" onClick={() => {
                 const popup = invoiceWindow();
                 void openInvoice(item.bill_id!, popup).catch(() => {
@@ -313,9 +324,17 @@ function Workspace({ role }: { role: string }) {
     {confirmAction && <AppointmentDialog label="Confirm appointment status change" onClose={() => { if (!busy) setConfirmAction(null); }}>
       <h2 className="font-semibold">{confirmAction.action === 'cancel' ? 'Cancel appointment?' : 'Mark as no-show?'}</h2>
       <p className="text-sm text-slate-700">{confirmAction.item.patient_name} · {confirmAction.item.preferred_date}. The slot will be released.</p>
+      {confirmAction.action === 'cancel' && <label className="block text-sm font-medium">Cancellation reason *
+        <select required disabled={busy} value={reason} onChange={e => setReason(e.target.value)} className="clinical-field mt-1 w-full">
+          <option value="">Select a reason</option><option value="PATIENT_REQUEST">Patient request</option>
+          <option value="DOCTOR_UNAVAILABLE">Doctor unavailable</option><option value="DUPLICATE">Duplicate booking</option>
+          <option value="SCHEDULING_ERROR">Scheduling error</option><option value="OTHER">Other</option>
+        </select>
+      </label>}
       <div className="flex justify-end gap-2">
         <button className="clinical-button" type="button" disabled={busy} onClick={() => setConfirmAction(null)}>Go back</button>
-        <button className="clinical-primary" type="button" disabled={busy} onClick={() => void perform(confirmAction.item, confirmAction.action)}>Confirm</button>
+        <button className="clinical-primary" type="button" disabled={busy || (confirmAction.action === 'cancel' && !reason)}
+          onClick={() => void perform(confirmAction.item, confirmAction.action, confirmAction.action === 'cancel' ? {reason} : undefined)}>Confirm</button>
       </div>
       {noticeError && <p role="alert" className="text-sm text-rose-700">{notice}</p>}
     </AppointmentDialog>}
@@ -393,7 +412,10 @@ function BookingForm({ deskPay, doctors, source, requested, role, onBooked }: {
   const [referrer, setReferrer] = useState('');
   const [referrers, setReferrers] = useState<{ external: Referrer[]; internal: Referrer[] }>({ external: [], internal: [] });
   const [addReferrer, setAddReferrer] = useState(false);
-  const [followup, setFollowup] = useState<{
+  const [retry, setRetry] = useState(0);
+  const [quoteError, setQuoteError] = useState(false);
+  const [preview, setPreview] = useState<{
+    selection: string; expires_on: string | null; preview_key: string;
     eligible: boolean; free: boolean; tariff: AppointmentTariff | null; membership_discount_percent: string | number;
   } | null>(null);
   const requestId = useRef<string | null>(null);
@@ -403,6 +425,12 @@ function BookingForm({ deskPay, doctors, source, requested, role, onBooked }: {
   const canPay = canDiscount || deskPay;
   const departments = [...new Map(doctors.map(value => [value.department_id, value.department]))];
   const existingId = source?.patient_id || patient?.id;
+  const selection = JSON.stringify([existingId, doctor, day, retry]);
+  const followup = preview?.selection === selection ? preview : null;
+  const waiting = !!existingId && !followup;
+  useEffect(() => {
+    setFree(false); setDiscount(''); setTender(''); setMethod('');
+  }, [existingId, doctor, day]);
   useEffect(() => {
     const controller = new AbortController();
     appointmentApi.read<{ external: Referrer[]; internal: Referrer[] }>('/referrers', undefined, controller.signal).then(setReferrers)
@@ -426,15 +454,15 @@ function BookingForm({ deskPay, doctors, source, requested, role, onBooked }: {
     return () => controller.abort();
   }, [selectedPatientId, requested]);
   useEffect(() => {
-    setFollowup(null);
+    setPreview(null); setQuoteError(false);
     if (!existingId || !doctor || !day) return;
     const controller = new AbortController();
-    appointmentApi.read<NonNullable<typeof followup>>('/follow-up',
+    appointmentApi.read<Omit<NonNullable<typeof preview>, "selection">>('/follow-up',
       { patient_id: existingId, doctor_id: doctor, visit_date: day }, controller.signal).then(result => {
-        if (!controller.signal.aborted) setFollowup(result);
-      }).catch(failure => { if (!controller.signal.aborted) setError(patientError(failure)); });
+        if (!controller.signal.aborted) setPreview({ ...result, selection });
+      }).catch(() => { if (!controller.signal.aborted) setQuoteError(true); });
     return () => controller.abort();
-  }, [existingId, doctor, day]);
+  }, [existingId, doctor, day, selection]);
   // Scheduled slots always use the doctor tariff selected and verified by the server.
   const tariff = followup?.tariff ?? item;
   const waived = free || !!followup?.free;
@@ -449,6 +477,7 @@ function BookingForm({ deskPay, doctors, source, requested, role, onBooked }: {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (waiting) return;
     if (saving || !item || !focus.selected) { setError('Select an available consultation slot.'); return; }
     if (discount && !waived && rawDiscount > price) { setError('Discount exceeds the consultation fee.'); return; }
     setSaving(true); setError('');
@@ -466,7 +495,7 @@ function BookingForm({ deskPay, doctors, source, requested, role, onBooked }: {
           ...(entered.get('exact_dob') === 'true' ? { date_of_birth: draft.date_of_birth } : {}),
           ...(draft.relationship ? { emergency_details: { relationship: draft.relationship } } : {}),
         } }),
-        free_visit: free, health_card: card,
+        preview_key: followup?.preview_key, free_visit: free, health_card: card,
         ...(remarks.trim() ? { remarks: remarks.trim() } : {}),
         ...(discount && !waived ? { ['discount_' + discountType]: Number(discount) } : {}),
         ...(referrer ? { [external ? 'external_referrer_id' : 'internal_referrer_id']: referrer } : {}),
@@ -479,6 +508,7 @@ function BookingForm({ deskPay, doctors, source, requested, role, onBooked }: {
       onBooked(saved, false);
     } catch (failure) {
       popup?.close();
+      if (existingId) setRetry(n => n + 1);
       setError(patientError(failure));
       state.reload();
     } finally { setSaving(false); }
@@ -508,9 +538,16 @@ function BookingForm({ deskPay, doctors, source, requested, role, onBooked }: {
         <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <h2 className="text-lg font-bold">Visit information</h2>
-            {existingId && doctor && day && !followup && <span role="status">{error?'Eligibility unavailable':'Checking follow-up…'}</span>}
+            {waiting && doctor && day && (quoteError
+              ? <button type="button" className="clinical-button" onClick={() => setRetry(n => n+1)}>Eligibility unavailable · Retry</button>
+              : <span role="status">Checking follow-up…</span>)}
             {followup && !followup.eligible && <StatusPill>New visit</StatusPill>}
-            {followup?.eligible && <StatusPill tone="info">{followup.free ? 'Free follow-up eligible' : 'Follow-up eligible'}</StatusPill>}
+            {followup?.eligible && <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
+              <StatusPill tone={waived ? 'positive' : 'info'}>{waived ? 'Free follow-up' : 'Paid follow-up'}</StatusPill>
+              {followup.expires_on && <span>Eligible through {new Date(followup.expires_on+'T00:00:00+05:30').toLocaleDateString('en-GB',
+                {day:'numeric',month:'short',year:'numeric',timeZone:'Asia/Kolkata'})} IST</span>}
+              <strong>Fee {currency(total)}</strong>
+            </div>}
           </div>
           {!doctors.length && <EmptyState title="No eligible doctors">
             Ask an administrator to enable appointments and assign a consultation tariff in Doctors &amp; Staff.
@@ -560,6 +597,8 @@ function BookingForm({ deskPay, doctors, source, requested, role, onBooked }: {
         </section>
         <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
           <h2 className="text-lg font-bold">Billing information</h2>
+          {waiting && <p role="status" className="text-sm">Fees will appear once the visit details are verified.</p>}
+          <fieldset hidden={waiting} disabled={waiting} className="space-y-3">
           <label className="flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={card} onChange={e => setCard(e.target.checked)} /> Health card presented</label>
           <div className="overflow-x-auto">
             <table className="w-full min-w-64 text-left text-sm tabular-nums">
@@ -604,15 +643,16 @@ function BookingForm({ deskPay, doctors, source, requested, role, onBooked }: {
             </label>
             <p className="text-sm font-medium tabular-nums text-slate-800 sm:col-span-2">Change / return {currency(change)}</p>
           </div>}
+          </fieldset>
         </section>
       </div>
     </div>
     <footer className="sticky bottom-2 z-20 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-slate-200 bg-white p-3 shadow-lg">
       {error && <p role="alert" className="mr-auto text-sm font-medium text-rose-700">{error}</p>}
-      {canDiscount && <button type="submit" className="clinical-button" value="print" disabled={saving || !focus.selected}>
+      {canDiscount && <button type="submit" className="clinical-button" value="print" disabled={saving || waiting || !focus.selected}>
         <Printer className="h-4 w-4" aria-hidden /> Book &amp; print invoice
       </button>}
-      <button type="submit" className="clinical-primary" disabled={saving || !focus.selected}>
+      <button type="submit" className="clinical-primary" disabled={saving || waiting || !focus.selected}>
         <Check className="h-4 w-4" aria-hidden /> {saving ? 'Booking…' : 'Book appointment'}
       </button>
     </footer>

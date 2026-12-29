@@ -131,7 +131,7 @@ async def test_appointment_slots_concurrent_capacity_reschedule_and_cancel():
         assert retried["id"] == first["id"]
         assert (await call(admin, "GET", endpoint))["slots"][0]["status"] == "BOOKED"
         duplicate = await call(admin, "POST", APPT + "/search", {"query": "Concurrency"})
-        assert len(duplicate["items"]) == 2
+        assert len(duplicate["items"]) == 2 and duplicate["counts"]["BOOKED"] == 2
         losing_input = data[next(index for index, result in enumerate(results) if result.status_code == 409)]
         losing_phone = losing_input["patient"]["phone"]
         assert (await call(admin, "POST", "/api/v1/patients/search", {"query": losing_phone}))["total"] == 0
@@ -142,7 +142,12 @@ async def test_appointment_slots_concurrent_capacity_reschedule_and_cancel():
         })
         assert rescheduled["bill_id"] == first["bill_id"]
         assert (await call(admin, "GET", endpoint))["slots"][0]["remaining_capacity"] == 1
-        cancelled = await call(admin, "POST", APPT + "/" + first["id"] + "/cancel")
+        await call(admin, "POST", APPT + "/", booking(
+            doctor, department, start(day, 10, 30), patient_id=first["patient_id"]), 409)
+        cancel_url = APPT + "/" + first["id"] + "/cancel"
+        await call(admin, "POST", cancel_url, {"reason": "INVALID"}, 422)
+        cancelled = await call(admin, "POST", cancel_url, {"reason": "PATIENT_REQUEST"})
+        assert Decimal(str(cancelled["balance_due"])) == 0
         assert cancelled["status"] == "CANCELLED"
         assert cancelled["payment_status"] == "CANCELLED"
         assert (await call(admin, "GET", endpoint))["slots"][2]["remaining_capacity"] == 2
@@ -197,9 +202,24 @@ async def test_check_in_ledger_cash_change_free_followup_and_encrypted_registrat
         })
         preview = await call(admin, "GET", APPT + "/follow-up"
                              + f"?patient_id={visit['patient_id']}&doctor_id={doctor}&visit_date={day}")
-        assert preview["eligible"] and preview["free"]
+        assert preview["eligible"] and preview["free"] and preview["expires_on"]
+        query = APPT + f"/follow-up?patient_id={visit['patient_id']}&doctor_id={doctor}&visit_date="
+        assert (await call(admin, "GET", query + preview["expires_on"]))["eligible"]
+        after = datetime.fromisoformat(preview["expires_on"]).date() + timedelta(days=1)
+        assert not (await call(admin, "GET", query + str(after)))["eligible"]
+        await call(admin, "PUT", APPT + "/settings", {
+            "appointment_followup_days": 7, "appointment_free_followup": False,
+        })
+        paid = await call(admin, "GET", query + str(day))
+        assert paid["eligible"] and not paid["free"] and Decimal(str(paid["tariff"]["unit_price"])) == 100
+        await call(admin, "POST", APPT + "/", booking(
+            doctor, department, start(day, 10, 15), patient_id=visit["patient_id"], preview_key=preview["preview_key"],
+        ), 409)
+        await call(admin, "PUT", APPT + "/settings", {
+            "appointment_followup_days": 7, "appointment_free_followup": True,
+        })
         followup = await call(admin, "POST", APPT + "/", booking(
-            doctor, department, start(day, 10, 15), patient_id=visit["patient_id"],
+            doctor, department, start(day, 10, 15), patient_id=visit["patient_id"], preview_key=preview["preview_key"],
         ), 201)
         assert followup["followup_eligible"] and followup["free_visit"]
         assert followup["visit_type"] == "FOLLOW_UP"
@@ -301,6 +321,8 @@ async def test_optional_cashier():
         await call(desk, "POST", APPT + "/", data, 403)
         await call(admin, "PUT", grant, flags)
         visit = await call(desk, "POST", APPT + "/", data, 201)
+        assert "balance_due" not in visit
+        assert "balance_due" not in (await call(desk, "GET", APPT + "/"))["items"][0]
         query = {"uhid": visit["uhid"]}
         bill = (await call(desk, "POST", base + "/lookup", query))[0]
         assert Decimal(str(bill["due"])) > 0
