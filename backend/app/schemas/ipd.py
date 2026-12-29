@@ -78,6 +78,9 @@ class SplitUpdate(IPDRequest):
 
 
 class AdvanceMovement(IPDRequest):
+    funds_returned: Literal[True] | None = None
+    override: Literal[True] | None = None
+    justification: str | None = Field(None, min_length=8, max_length=300)
     request_id: UUID
     kind: Literal["APPLY", "REFUND"]
     amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2, allow_inf_nan=False)

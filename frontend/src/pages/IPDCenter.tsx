@@ -9,6 +9,7 @@ import { useAuth } from '../context/AuthContext';
 type Bed = { id: string; bed_number: string; ward: string; floor: number; bed_type: string; status: string; admission_id: string | null; daily_charge: number; nursing_daily?: number|null; started_at?: string; admission_date?:string; stay_bed?:number; stay_nursing?:number };
 type Entry = { id: string; name: string; price: number; registration_number: string; department: string; full_name: string };
 type Bill = {
+  shares_locked:boolean;
   advance_balance: number;
   movements: {receipt_number:string;kind:string;amount:number;recorded_at:string;document_number:string;method:string}[];
   advances: {available:number;receipt_number:string;received_at:string;amount:number;method:string;depositor:string}[];
@@ -93,9 +94,13 @@ function Advances({bill,path,patient,busy,collect,move,admin}: {
   const [change,setChange]=useState<{number:string;kind:string;limit:number;method:string}|null>(null);
   const [value,setValue]=useState('');
   const [reason,setReason]=useState('');
+  const [returned,setReturned]=useState(false);
+  const [override,setOverride]=useState(false);
+  const [why,setWhy]=useState('');
   const selfDue=Number(bill.payers.find(p=>p.payer==='SELF_PAY')?.balance_due ?? 0);
   const start=(row:Bill['advances'][number],kind:string)=>{
     const limit=kind==='REFUND'?Number(row.available):Math.min(selfDue,Number(row.available));
+    setReturned(false);setOverride(false);setWhy('');
     setChange({number:row.receipt_number,kind,limit,method:row.method});
     setValue(kind==='APPLY'?limit.toFixed(2):'');setReason('');setError('');
   };
@@ -104,7 +109,8 @@ function Advances({bill,path,patient,busy,collect,move,admin}: {
     const key='movement:'+patient.id+':'+change.number+':'+change.kind;
     const request_id=sessionStorage.getItem(key)||crypto.randomUUID();
     sessionStorage.setItem(key,request_id);
-    const ok=await move(change.number,{kind:change.kind,amount:value,request_id,reason:reason.trim()||null});
+    const ok=await move(change.number,{kind:change.kind,amount:value,request_id,reason:reason.trim()||null,
+      ...(change.kind==='REFUND'?{funds_returned:returned,...(risk?{override,justification:why.trim()}:{})}:{})});
     if(ok) sessionStorage.removeItem(key);
     else setError('Review the ledger before retrying this transaction.');
     setChange(null);
@@ -141,6 +147,11 @@ function Advances({bill,path,patient,busy,collect,move,admin}: {
   }
   const credit = Number(bill.advance_balance);
   const net = due(bill)+Number(bill.estimated_unposted_stay)-credit;
+  const excess=Math.max(0,Math.round(-net*100)/100);
+  const requested=Number(value)||0;
+  const risk=change?.kind==='REFUND' && !bill.billing_stopped_at &&
+    (requested>excess || requested===change.limit || bill.items.some(i=>i.ipd_unpriced));
+  const blocked=!!bill.billing_stopped_at && requested>excess;
   const projected=net-Number(amount);
   const preview=<p className="rounded-lg bg-emerald-50 p-3 font-semibold text-emerald-900 sm:col-span-2">
     Deposit {money(Number(amount))} / Estimated {projected<0?'credit':'payable'} after deposit {money(Math.abs(projected))}
@@ -148,9 +159,10 @@ function Advances({bill,path,patient,busy,collect,move,admin}: {
   return <section className="space-y-3 rounded-xl border border-sky-200 bg-sky-50/50 p-4">
     <div className="flex flex-wrap justify-between gap-3 tabular-nums">
       <h4 className="font-semibold">Unapplied advances {money(credit)}</h4>
-      <span>{net<0?'Estimated excess credit':'Estimated net after advances'} <strong>{money(Math.abs(net))}</strong></span>
+      <span className={net<0?'rounded-lg bg-emerald-100 px-3 py-1 text-emerald-900':''}>{net<0?'Estimated excess credit':'Estimated net after advances'} <strong>{money(Math.abs(net))}</strong></span>
     </div>
     <p className="text-sm">Only applied credit reduces posted self-pay dues. Refunds return held funds using the original method.</p>
+    {credit>0 && !selfDue && <p className="text-sm">Apply credit becomes available when there are posted self-pay dues.</p>}
     {!!bill.advances.length && <details open><summary className="cursor-pointer font-semibold">Advance history ({bill.advances.length})</summary>
     {bill.advances.map(row=><div key={row.receipt_number} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-white p-3 text-sm">
       <div><strong>{row.receipt_number}</strong><p>{dateIST(row.received_at)} · {human(row.depositor)} · {row.method}</p></div>
@@ -169,13 +181,27 @@ function Advances({bill,path,patient,busy,collect,move,admin}: {
     </details>}
     {change && <Review title={change.kind==='APPLY'?'Apply credit to self pay':'Record advance refund'}
       caption={change.kind==='APPLY'?'Confirm application':'Confirm refund recorded'} onClose={()=>setChange(null)}
-      disabled={busy || !/^\d+(?:\.\d{1,2})?$/.test(value) || Number(value)<=0 || Number(value)>change.limit || (change.kind==='REFUND' && reason.trim().length<3)}
+      disabled={busy || !/^\d+(?:\.\d{1,2})?$/.test(value) || Number(value)<=0 || Number(value)>change.limit || (change.kind==='REFUND' && (!returned || blocked || reason.trim().length<3 || (risk && (!override || why.trim().length<8))))}
       onAccept={()=>void processChange()}>
       <strong>{patient.full_name} / {patient.registration_number}</strong>
       <p>{change.number} / Maximum {money(change.limit)}</p>
-      <label>Amount (INR)<input className={input} inputMode="decimal" value={value} onChange={e=>setValue(e.target.value)}/></label>
-      {change.kind==='REFUND'?<><label>Refund reason<input className={input} maxLength={200} value={reason} onChange={e=>setReason(e.target.value)}/></label>
-        <p>Confirm {money(Number(value)||0)} was already returned via {change.method}. This records the refund only. No bank transfer will be initiated.</p></>:
+      {change.kind==='REFUND' && <>
+        <p>Held across receipts <strong>{money(credit)}</strong> / Outstanding {money(credit+net)}</p>
+        <p className="font-semibold text-emerald-900">Estimated excess credit {money(excess)}</p>
+        {excess>0 && <button className={button} onClick={()=>{setReturned(false);setValue(Math.min(change.limit,excess).toFixed(2))}}>Use excess up to {money(Math.min(excess,change.limit))}</button>}
+      </>}
+      <label className="block space-y-1">Amount (INR)<input className={input} inputMode="decimal" value={value} onChange={e=>{setValue(e.target.value);setReturned(false);setOverride(false)}}/></label>
+      {change.kind==='REFUND'?<>
+        <label className="block pt-2">Refund reason<input className={input} maxLength={200} value={reason} onChange={e=>setReason(e.target.value)}/></label>
+        {requested>change.limit?<p role="alert">Exceeds this receipt balance.</p>:<p>Remaining advance {money(credit-requested)}</p>}
+        {blocked && <p role="alert">Posted dues must stay covered. Apply credit first.</p>}
+        {risk && <div className="space-y-2 rounded-lg bg-amber-100 p-3 text-amber-950">
+          <p>This would exhaust this receipt, exceed estimated credit or leave unpriced items. Estimated shortfall {money(Math.max(0,net+requested))}.</p>
+          <label className="block"><input type="checkbox" checked={override} onChange={e=>setOverride(e.target.checked)}/> Authorize admin override</label>
+          <label className="block">Override justification (8+ characters)<input className={input} value={why} maxLength={300} onChange={e=>setWhy(e.target.value)}/></label>
+        </div>}
+        <label className="block pt-2"><input type="checkbox" checked={returned} onChange={e=>setReturned(e.target.checked)}/> I confirm {money(requested)} was returned via {change.method}.</label>
+        <p>No bank transfer will be initiated.</p></>:
         <p>This reduces posted dues without collecting new funds.</p>}
     </Review>}
     {!bill.billing_stopped_at && <details>
@@ -596,7 +622,7 @@ export function IPDCenter() {
           collect={data=>act('post',path+'/advances',data,'Advance recorded.')}/>}
         <StayHistory bill={bill}/>
         <h4 className="font-semibold">Posted charges and payer balances</h4>
-        <p className="text-sm text-slate-600">{bill.bill_number}</p>
+        <p className="text-sm text-slate-600">{bill.bill_number.startsWith('Legacy-')?'Earlier invoice / '+dateIST(bill.admission_date):bill.bill_number}</p>
         <div className="overflow-x-auto"><table className="clinical-table">
           <thead><tr><th className="px-3 py-2.5">Charge</th><th className="px-3 py-2.5 text-right">Amount</th></tr></thead>
           <tbody>{bill.items.map(i=><tr key={i.id}>
@@ -610,7 +636,8 @@ export function IPDCenter() {
           <p className="flex justify-between gap-2">Due <strong>{money(p.balance_due)}</strong></p>
           <p className="flex justify-between gap-2">Received <strong>{money(p.paid)}</strong></p>
         </div>)}</div>
-        {billing && <details><summary>Set payer percentages</summary>
+        {bill.shares_locked && <p className="text-sm text-slate-600">Payer shares locked after payment.</p>}
+        {billing && !bill.shares_locked && <details><summary>Set payer percentages</summary>
           <Form caption="Save payer shares" busy={busy} fields={payers.map(p=>({key:p,label:human(p)+' %',type:'number',initial:String((bill.payers.find(x=>x.payer===p)?.share_bps??0)/100)}))}
             onSubmit={v=>put(path+'/payer-splits',{shares:Object.fromEntries(Object.entries(v).map(([p,value])=>[p,Math.round(Number(value)*100)]))},'Payer shares saved.')}/>
         </details>}

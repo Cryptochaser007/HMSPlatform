@@ -209,7 +209,11 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
             assert applied[0] == applied[1]
             await call(admin, "POST", move, dict(application, amount=1), 409)
             credit = {"kind": "REFUND", "request_id": str(uuid4()), "amount": "10", "reason": "Test refund"}
+            await call(admin, "POST", move, credit, 422)
+            credit["funds_returned"] = True
             await call(admin, "POST", move, dict(credit, amount=5000), 409)
+            await call(admin, "POST", move, dict(credit, amount="4830.43"), 409)
+            await call(admin, "POST", move, dict(credit, amount="4830.43", override=True), 409)
             refunded = await call(admin, "POST", move, credit, 201)
             assert refunded == await call(admin, "POST", move, credit, 201)
             voucher = case + "/returns/" + refunded["document_number"] + "/pdf"
@@ -219,6 +223,12 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
             assert updated["advance_balance"] == 4830.43 and updated["payers"][0]["balance_due"] == 0
             await call(admin, "POST", case + "/post-final-stay")
             await call(admin, "POST", case + "/settlement", status=409)
+            final = await call(admin, "GET", case + "/bill")
+            extra = final["payers"][0]["balance_due"]
+            if extra:
+                await call(admin, "POST", move, dict(application, request_id=str(uuid4()), amount=extra), 201)
+            updated = await call(admin, "GET", case + "/bill")
+            assert updated["shares_locked"]
             for receipt in updated["advances"]:
                 await call(admin, "POST", url + "/" + receipt["receipt_number"] + "/movements",
                            dict(credit, request_id=str(uuid4()), amount=receipt["available"]), 201)
@@ -226,7 +236,7 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
             day = datetime.fromisoformat(updated["advances"][0]["received_at"])
             day_str = (day.astimezone(UTC) + timedelta(hours=5, minutes=30)).date().isoformat()
             shift = await call(admin, "GET", "/api/v1/billing/eod-summary?date=" + day_str)
-            assert shift["net_collections"] == 0 and shift["net_funds"] == 169.82
+            assert shift["net_collections"] == 0 and shift["net_funds"] == pytest.approx(169.82+extra)
             assert sum(row["closing"] for row in shift["advances"]) == 0
             return
 

@@ -404,6 +404,9 @@ async def ledger(db: AsyncSession, hid: str, aid: Any) -> dict:
         aid=aid,
     )
     bid = header["id"]
+    header["shares_locked"] = bool(await db.scalar(text("""
+        SELECT EXISTS(SELECT FROM public.payments WHERE hospital_id=:hid AND bill_id=:bid AND NOT is_deleted)
+    """), {"hid": hid, "bid": bid}))
     header["items"] = await rows(
         db,
         """
@@ -519,8 +522,14 @@ async def collect_advance(db: AsyncSession, user: dict, aid: Any, data: ipd.Adva
 async def move_advance(db: AsyncSession, user: dict, aid: Any, number: str, data: ipd.AdvanceMovement):
     hid = user["hospital_id"]
     case = await lock_case(db, hid, aid)
-    if data.kind == "REFUND" and not data.reason:
-        raise HTTPException(422, "Enter a refund reason")
+    evidence = data.reason
+    if data.kind == "REFUND":
+        if user["role"] not in {"SUPER_ADMIN", "HOSPITAL_ADMIN"}:
+            raise HTTPException(403, "Administrator required")
+        if not data.reason or not data.funds_returned:
+            raise HTTPException(422, "Provide a reason and confirm funds were returned")
+        evidence = json.dumps({"reason": data.reason, "returned": True, "override": data.override,
+                               "justification": data.justification})
     receipt = await one(db, """
         SELECT request_id,amount FROM public.ipd_advances
         WHERE hospital_id=:hid AND admission_id=:aid AND receipt_number=:num
@@ -533,7 +542,7 @@ async def move_advance(db: AsyncSession, user: dict, aid: Any, number: str, data
         reason = decrypt_field(row["reason_cipher"]) if row["reason_cipher"] else None
         if (row["advance_id"] != receipt["request_id"] or row["amount"] != data.amount
                 or row["kind"] != data.kind or str(row["actor_id"]) != str(user["user_id"])
-                or reason != data.reason):
+                or reason != evidence):
             raise HTTPException(409, "Request already used with different details")
         return {"document_number": row["document_number"]}
     used = await db.scalar(text("""
@@ -550,6 +559,18 @@ async def move_advance(db: AsyncSession, user: dict, aid: Any, number: str, data
         document = payment.receipt_number
     else:
         await run(db, "SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))", key=f"advance:{hid}")
+        await run(db, "SELECT id FROM public.bills WHERE id=:bid AND hospital_id=:hid FOR UPDATE",
+                  bid=case["bill_id"], hid=hid)
+        view = await ledger(db, hid, aid)
+        due = sum(p["balance_due"] for p in view["payers"])
+        excess = view["advance_balance"] - due - view["estimated_unposted_stay"]
+        if view["billing_stopped_at"]:
+            if data.amount > excess:
+                raise HTTPException(409, "Reserve posted dues. Refresh and apply credit before refunding.")
+        elif (data.amount > excess or data.amount == receipt["amount"]-used
+              or any(i["ipd_unpriced"] for i in view["items"])) and (
+                  not data.override or not data.justification):
+            raise HTTPException(409, "Refresh balances. This refund requires explicit override and justification.")
         seq = await db.scalar(text("""
             SELECT count(*)+1 FROM public.ipd_advance_movements WHERE hospital_id=:hid AND kind='REFUND'
         """), {"hid": hid})
@@ -561,7 +582,7 @@ async def move_advance(db: AsyncSession, user: dict, aid: Any, number: str, data
         ON CONFLICT DO NOTHING RETURNING document_number
     """), {"hid": hid, "rid": data.request_id, "adv": receipt["request_id"], "actor": user["user_id"],
            "kind": data.kind, "amount": data.amount, "num": document,
-           "reason": encrypt_field(data.reason) if data.reason else None})
+           "reason": encrypt_field(evidence) if evidence else None})
     if not saved:
         raise HTTPException(409, "Advance movement already recorded")
     await audit(db, user, "IPDAdvanceMovement", data.request_id, AuditAction.CREATE)
