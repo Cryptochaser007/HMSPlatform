@@ -209,7 +209,9 @@ function Advances({bill,path,patient,busy,collect,move,admin}: {
     </Review>}
     {!bill.billing_stopped_at && <details>
       <summary className="cursor-pointer font-semibold text-sky-900">Collect advance</summary>
-      <p className="my-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">Pilot testing only. Use synthetic funds. Reconcile all credit before discharge.</p>
+      <p className="my-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">{window.location.hostname === 'hmsplatform-rho.vercel.app'
+        ? 'Record only funds already received. Apply or return remaining credit before discharge.'
+        : 'Pilot testing only. Use synthetic funds. Reconcile all credit before discharge.'}</p>
       <form ref={entry} className="grid gap-3 text-sm sm:grid-cols-2" onSubmit={submit}>
         <label>Deposit amount (INR)<input className={input} name="amount" value={amount} onChange={e=>setAmount(e.target.value)} type="number" min="0.01" max="99999999.99" step="0.01" required/></label>
         <label>Deposited by<select className={input} name="depositor" required value={who} onChange={e=>setWho(e.target.value)}>

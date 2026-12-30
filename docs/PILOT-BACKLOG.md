@@ -1,5 +1,10 @@
 # OCI Pilot functional testing
 
+## Follow-up after Phase I
+
+- [ ] Review the IPD Command Center workflow from admission through transfers, billing clearance, discharge and bed turnover with clinical and billing staff.
+- [ ] Review the discharge summary page separately, including draft review, signing, printing and reprint permissions.
+
 ## Release register · 29 Dec 2026
 
 Production source d1fb635 matches main 8a270ba. This register supersedes old demo labels. The numbered scenarios below remain acceptance and regression references.
