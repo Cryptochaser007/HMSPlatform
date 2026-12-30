@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 from uuid import uuid4
 
 import asyncpg
@@ -240,7 +241,10 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
             await call(admin, "POST", case + "/settlement")
             settled = await call(admin, "GET", case + "/bill")
             assert settled["settlement"]["ready"] and settled["settlement"]["direct"] == 0
-            assert (await admin.get(statement)).content.startswith(b"%PDF-")
+            # A short settled admission should print on one sheet, including its refund.
+            pdf = (await admin.get(statement)).content
+            assert pdf.startswith(b"%PDF-")
+            assert len(re.findall(rb"/Type\s*/Page\b", pdf)) == 1
             day = datetime.fromisoformat(updated["advances"][0]["received_at"])
             day_str = (day.astimezone(UTC) + timedelta(hours=5, minutes=30)).date().isoformat()
             shift = await call(admin, "GET", "/api/v1/billing/eod-summary?date=" + day_str)
