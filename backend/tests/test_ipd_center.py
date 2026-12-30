@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 from uuid import uuid4
 
 import asyncpg
@@ -45,7 +46,8 @@ async def login(client, email):
 
 
 @pytest.mark.asyncio
-async def test_ipd_admission_billing_emar_and_discharge():
+@pytest.mark.parametrize("icu_only", [False, True])
+async def test_ipd_admission_billing_emar_and_discharge(icu_only):
     transport = ASGITransport(app=app)
     async with (
         AsyncClient(transport=transport, base_url="https://test") as admin,
@@ -133,6 +135,123 @@ async def test_ipd_admission_billing_emar_and_discharge():
                 201,
             )
         )["id"]
+        await call(admin, "PUT", base + f"/beds/{target['id']}/tariff",
+                   {"bed_daily": "500", "nursing_daily": "0"})
+        if icu_only:
+            from datetime import UTC, datetime, timedelta
+            from decimal import Decimal
+
+            from app.services.billing_service import billing_service
+
+            admission = await call(admin, "POST", base + "/admissions",
+                                   {"encounter_id": encounter, "bed_id": target["id"]}, 201)
+            case = base + "/admissions/" + admission["admission_id"]
+            await call(admin, "PUT", base + "/charge-tariffs", {"code": "SUPPLY:TEST", "price": "169.82"})
+            await call(nurse, "POST", case + "/supplies",
+                       {"event_id": str(uuid4()), "code": "TEST", "quantity": 1}, 201)
+            initial = await call(admin, "GET", case + "/bill")
+            assert initial["total_amount"] == initial["payers"][0]["allocated"] == 169.82
+            assert initial["last_transfer_at"] is None
+            statement = base + "/bills/" + initial["id"] + "/statement/pdf"
+            assert not initial["settlement"]["ready"]
+            assert (await admin.get(statement)).content.startswith(b"%PDF-")
+            await call(other, "GET", statement, status=404)
+            await call(doctor, "GET", statement, status=403)
+            clock = datetime.fromisoformat(initial["stays"][0]["started_at"]) + timedelta(minutes=5)
+            owner = await asyncpg.connect(OWNER)
+            try:
+                tenant = str(await owner.fetchval("SELECT hospital_id FROM users WHERE id=$1", admin_id))
+            finally:
+                await owner.close()
+
+            async def five_minutes():
+                async with async_session_factory() as session:
+                    await session.execute(text("SELECT set_config('app.current_hospital_id',:hid,true)"),
+                                          {"hid": tenant})
+                    return await billing_service.open_stay_lines(session, initial["id"], clock)
+
+            bed, nursing = await five_minutes()
+            assert bed["total"] == Decimal("1.74") and nursing["total"] == bed["gst"] == 0
+            await call(admin, "PUT", "/api/v1/billing/tariffs",
+                       {"service_code": "BED_CHARGE", "service_name": "Synthetic bed",
+                        "category": "IPD_BED", "unit_price": 500, "gst_percentage": 5})
+            bed, nursing = await five_minutes()
+            assert bed["gst"] == Decimal("0.09") and bed["total"] == Decimal("1.83")
+            refreshed = await call(admin, "GET", case + "/bill")
+            assert refreshed["items"] == initial["items"] and refreshed["payers"] == initial["payers"]
+            url = case + "/advances"
+            deposit = {"request_id": str(uuid4()), "amount": "5000.25", "method": "CASH", "depositor": "RELATIVE",
+                       "depositor_name": "Test Relative", "relationship": "Sibling", "mobile": "9999999999"}
+            for denied in (doctor, nurse):
+                await call(denied, "POST", url, deposit, 403)
+            await call(other, "POST", url, deposit, 404)
+            await call(admin, "POST", url, dict(deposit, depositor_name=None), 422)
+            for invalid in ("-1", "0", "0.001"):
+                await call(admin, "POST", url, dict(deposit, amount=invalid), 422)
+            pair = await asyncio.gather(*(call(admin, "POST", url, deposit, 201) for _ in range(2)))
+            assert pair[0] == pair[1] and pair[0]["receipt_number"].startswith("ADV-")
+            await call(admin, "POST", url, dict(deposit, amount=1), 409)
+            pdf = url + "/" + pair[0]["receipt_number"] + "/pdf"
+            assert (await admin.get(pdf)).content.startswith(b"%PDF-")
+            await call(other, "GET", pdf, status=404)
+            await call(nurse, "GET", pdf, status=403)
+            digital = dict(deposit, request_id=str(uuid4()), amount=10, method="UPI")
+            await call(admin, "POST", url, digital, 422)
+            digital["reference"] = "TEST1234"
+            await call(admin, "POST", url, digital, 201)
+            await call(admin, "POST", url, dict(digital, request_id=str(uuid4())), 409)
+            after = await call(admin, "GET", case + "/bill")
+            assert after["advance_balance"] == 5010.25 and len(after["advances"]) == 2
+            assert after["items"] == initial["items"] and after["payers"] == initial["payers"]
+            await call(admin, "POST", case + "/settlement", status=409)
+            move = url + "/" + pair[0]["receipt_number"] + "/movements"
+            application = {"kind": "APPLY", "request_id": str(uuid4()), "amount": "169.82"}
+            await call(other, "POST", move, application, 404)
+            await call(nurse, "POST", move, application, 403)
+            await call(admin, "POST", move, dict(application, amount=170), 409)
+            await call(admin, "POST", case + "/payments", {"payment_id": str(uuid4()), "amount": 1,
+                       "payment_method": "ADVANCE", "payer": "SELF_PAY"}, 422)
+            applied = await asyncio.gather(*(call(admin, "POST", move, application, 201) for _ in range(2)))
+            assert applied[0] == applied[1]
+            await call(admin, "POST", move, dict(application, amount=1), 409)
+            credit = {"kind": "REFUND", "request_id": str(uuid4()), "amount": "10", "reason": "Test refund"}
+            await call(admin, "POST", move, credit, 422)
+            credit["funds_returned"] = True
+            await call(admin, "POST", move, dict(credit, amount=5000), 409)
+            await call(admin, "POST", move, dict(credit, amount="4830.43"), 409)
+            await call(admin, "POST", move, dict(credit, amount="4830.43", override=True), 409)
+            refunded = await call(admin, "POST", move, credit, 201)
+            assert refunded == await call(admin, "POST", move, credit, 201)
+            voucher = case + "/returns/" + refunded["document_number"] + "/pdf"
+            assert (await admin.get(voucher)).content.startswith(b"%PDF-")
+            await call(other, "GET", voucher, status=404)
+            updated = await call(admin, "GET", case + "/bill")
+            assert updated["advance_balance"] == 4830.43 and updated["payers"][0]["balance_due"] == 0
+            await call(admin, "POST", case + "/post-final-stay")
+            await call(admin, "POST", case + "/settlement", status=409)
+            final = await call(admin, "GET", case + "/bill")
+            extra = final["payers"][0]["balance_due"]
+            if extra:
+                await call(admin, "POST", move, dict(application, request_id=str(uuid4()), amount=extra), 201)
+            updated = await call(admin, "GET", case + "/bill")
+            assert updated["shares_locked"]
+            for receipt in updated["advances"]:
+                await call(admin, "POST", url + "/" + receipt["receipt_number"] + "/movements",
+                           dict(credit, request_id=str(uuid4()), amount=receipt["available"]), 201)
+            await call(admin, "POST", case + "/settlement")
+            settled = await call(admin, "GET", case + "/bill")
+            assert settled["settlement"]["ready"] and settled["settlement"]["direct"] == 0
+            # A short settled admission should print on one sheet, including its refund.
+            pdf = (await admin.get(statement)).content
+            assert pdf.startswith(b"%PDF-")
+            assert len(re.findall(rb"/Type\s*/Page\b", pdf)) == 1
+            day = datetime.fromisoformat(updated["advances"][0]["received_at"])
+            day_str = (day.astimezone(UTC) + timedelta(hours=5, minutes=30)).date().isoformat()
+            shift = await call(admin, "GET", "/api/v1/billing/eod-summary?date=" + day_str)
+            assert shift["net_collections"] == 0 and shift["net_funds"] == pytest.approx(169.82+extra)
+            assert sum(row["closing"] for row in shift["advances"]) == 0
+            return
+
         package = (
             await call(
                 admin,
@@ -203,6 +322,12 @@ async def test_ipd_admission_billing_emar_and_discharge():
             await call(nurse, "PUT", base + f"/beds/{first['id']}/status", {"status": "CLEANING"})
             await call(nurse, "PUT", base + f"/beds/{first['id']}/status", {"status": "COMPLETE"})
             amounts = await call(admin, "GET", case + "/bill")
+            previous, current = amounts["stays"]
+            assert previous["ended_at"] == amounts["last_transfer_at"] == current["started_at"]
+            assert current["ended_at"] is None
+            assert previous["lines"][1]["included"] and previous["lines"][1]["total"] == 0
+            assert previous["lines"][0]["total"] == pytest.approx(600, abs=0.05)
+            assert sum(line["total"] for line in current["lines"]) == amounts["estimated_unposted_stay"]
             lines = {row["ipd_charge_code"]: row for row in amounts["items"]}
             assert lines["BED_CHARGE"]["total"] == pytest.approx(600, abs=0.05)
             assert lines["NURSING"]["is_package_included"] and lines["NURSING"]["total"] == 0
@@ -217,6 +342,8 @@ async def test_ipd_admission_billing_emar_and_discharge():
             assert {
                 row["threshold"] for row in await call(admin, "GET", base + "/billing-alerts")
             } == {80}
+            assert await call(admin, "GET", base + f"/billing-alerts?admission_id={aid}")
+            assert not await call(admin, "GET", base + f"/billing-alerts?admission_id={uuid4()}")
             for price, threshold in ((100, 95), (100, 100)):
                 code = f"EXTRA{threshold}"
                 await call(
@@ -488,6 +615,8 @@ async def test_ipd_admission_billing_emar_and_discharge():
                 await call(admin, "POST", case + "/payments", request, 201)
                 await call(admin, "POST", case + "/payments", request, 201)
             finish = await call(doctor, "POST", case + "/discharge", summary, 201)
+            reprint = await admin.get(base + "/bills/" + posted["id"] + "/statement/pdf")
+            assert reprint.content.startswith(b"%PDF-") and "no-store" in reprint.headers["cache-control"]
             assert (await call(doctor, "GET", case + "/discharge"))["summary_payload"]["sections"][
                 "Overview"
             ] == "Synthetic discharge"

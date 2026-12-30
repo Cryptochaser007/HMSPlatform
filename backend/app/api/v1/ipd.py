@@ -3,7 +3,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from sqlalchemy import select
@@ -198,17 +198,102 @@ async def export_preauth(aid: UUID, db: DB, user: Billing):
     }
 
 
+@router.post("/admissions/{aid}/advances", status_code=201)
+async def receive_advance(aid: UUID, data: ipd.Advance, db: DB, user: Collector):
+    return await service.collect_advance(db, user, aid, data)
+
+
+@router.post("/admissions/{aid}/advances/{number}/movements", status_code=201)
+async def advance_movement(aid: UUID, number: str, data: ipd.AdvanceMovement, db: DB, user: Collector):
+    if data.kind == "REFUND" and user["role"] not in {"HOSPITAL_ADMIN", "SUPER_ADMIN"}:
+        raise HTTPException(403, "Only an administrator can refund an advance")
+    return await service.move_advance(db, user, aid, number, data)
+
+
+@router.post("/admissions/{aid}/post-final-stay")
+async def post_final_stay(aid: UUID, db: DB, user: Billing):
+    return await service.settle_stay(db, user, aid, post_only=True)
+
+
+@router.get("/admissions/{aid}/advances/{number}/pdf")
+async def print_advance(aid: UUID, number: str, db: DB, user: Finance):
+    from app.services.billing_pdf import advance_pdf
+
+    hid = user["hospital_id"]
+    receipt = await service.one(db, """
+        SELECT h.name AS hospital,r.receipt_cipher,r.request_id,r.receipt_number,r.amount,r.received_at,r.method,r.depositor
+        FROM public.ipd_advances r JOIN public.hospitals h ON h.id=r.hospital_id
+        WHERE r.hospital_id=:hid AND r.admission_id=:aid AND r.receipt_number=:number
+    """, "Advance receipt not found", hid=hid, aid=aid, number=number)
+    patient = await service.admission_identity(db, hid, aid)
+    await service.audit(db, user, "IPDAdvance", receipt["request_id"], AuditAction.PRINT)
+    if receipt["receipt_cipher"]:
+        import json
+
+        from app.core.encryption import decrypt_field
+
+        receipt["snapshot"] = json.loads(decrypt_field(receipt.pop("receipt_cipher")))
+    return Response(advance_pdf(receipt, patient), media_type="application/pdf",
+                    headers={"Cache-Control": "private, no-store"})
+
+
+@router.get("/admissions/{aid}/returns/{number}/pdf")
+async def print_return(aid: UUID, number: str, db: DB, user: Finance):
+    from app.services.billing_pdf import advance_pdf
+
+    hid = user["hospital_id"]
+    receipt = await service.one(db, """
+        SELECT h.name AS hospital,m.request_id,m.document_number AS receipt_number,
+          m.amount,m.recorded_at AS received_at,r.method,r.depositor,r.receipt_number AS original,
+          u.full_name AS cashier
+        FROM public.ipd_advance_movements m JOIN public.ipd_advances r
+          ON (m.hospital_id,m.advance_id)=(r.hospital_id,r.request_id)
+        JOIN public.hospitals h ON h.id=r.hospital_id
+        JOIN public.users u ON u.hospital_id=m.hospital_id AND u.id=m.actor_id
+        WHERE m.hospital_id=:hid AND r.admission_id=:aid AND m.document_number=:number AND m.kind='REFUND'
+    """, "Return not found", hid=hid, aid=aid, number=number)
+    patient = await service.admission_identity(db, hid, aid)
+    await service.audit(db, user, "IPDAdvanceMovement", receipt["request_id"], AuditAction.PRINT)
+    return Response(advance_pdf(receipt, patient), media_type="application/pdf",
+                    headers={"Cache-Control": "private, no-store"})
+
+
+@router.get("/bills/{bid}/statement/pdf")
+async def financial_statement(bid: UUID, db: DB, user: Finance):
+    from app.services.billing_pdf import ipd_statement
+
+    hid = user["hospital_id"]
+    case = await service.one(db, """
+        SELECT c.admission_id,h.name FROM public.ipd_cases c JOIN public.hospitals h ON h.id=c.hospital_id
+        WHERE c.bill_id=:bid AND c.hospital_id=:hid
+    """, "Inpatient bill not found", hid=hid, bid=bid)
+    aid = case["admission_id"]
+    bill = await service.ledger(db, hid, aid)
+    if str(bill["id"]) != str(bid):
+        raise HTTPException(409, "Bill changed. Refresh before printing.")
+    patient = await service.admission_identity(db, hid, aid)
+    await service.audit(db, user, "IPDStatement", bid, AuditAction.PRINT)
+    return Response(ipd_statement(case["name"], patient, bill), media_type="application/pdf",
+                    headers={"Cache-Control": "private, no-store",
+                             "Content-Disposition": 'attachment; filename="ipd-statement.pdf"'})
+
+
 @router.get("/billing-alerts")
-async def alerts(db: DB, user: Finance):
+async def alerts(db: DB, user: Finance, admission_id: UUID | None = None):
     return await service.rows(
         db,
         """
-        SELECT a.preauth_id,p.admission_id,a.threshold,a.created_at,p.approved_amount,p.utilized_amount
+        SELECT b.bed_number,w.name AS ward,a.preauth_id,p.admission_id,a.threshold,a.created_at,p.approved_amount,p.utilized_amount
         FROM public.ipd_billing_alerts a JOIN public.ipd_insurance_preauths p
           ON (p.hospital_id,p.id)=(a.hospital_id,a.preauth_id)
-        WHERE p.hospital_id=:hid ORDER BY a.created_at DESC,a.threshold DESC LIMIT 100
+        JOIN public.admissions v ON (v.hospital_id,v.id)=(p.hospital_id,p.admission_id)
+        JOIN public.beds b ON (b.hospital_id,b.id)=(v.hospital_id,v.bed_id)
+        JOIN public.wards w ON (w.hospital_id,w.id)=(b.hospital_id,b.ward_id)
+        WHERE p.hospital_id=:hid AND v.status='ADMITTED'
+          AND (CAST(:aid AS uuid) IS NULL OR p.admission_id=:aid)
+        ORDER BY a.created_at DESC,a.threshold DESC LIMIT 100
     """,
-        hid=user["hospital_id"],
+        hid=user["hospital_id"], aid=admission_id,
     )
 
 

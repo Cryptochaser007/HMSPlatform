@@ -77,6 +77,37 @@ class SplitUpdate(IPDRequest):
         return self
 
 
+class AdvanceMovement(IPDRequest):
+    funds_returned: Literal[True] | None = None
+    override: Literal[True] | None = None
+    justification: str | None = Field(None, min_length=8, max_length=300)
+    request_id: UUID
+    kind: Literal["APPLY", "REFUND"]
+    amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2, allow_inf_nan=False)
+    reason: str | None = Field(None, min_length=3, max_length=200)
+
+
+class Advance(IPDRequest):
+    request_id: UUID
+    depositor_name: str | None = Field(None, min_length=2, max_length=60)
+    relationship: str | None = Field(None, min_length=2, max_length=40)
+    mobile: str | None = Field(None, pattern=r"^[6-9][0-9]{9}$")
+    amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2, allow_inf_nan=False)
+    method: Literal["CASH", "CARD", "UPI", "NEFT"]
+    depositor: Literal["PATIENT", "RELATIVE", "OTHER"]
+    reference: str | None = Field(default=None, pattern=r"^[A-Za-z0-9./_-]{4,64}$")
+
+    @model_validator(mode="after")
+    def check_reference(self) -> Self:
+        if self.depositor != "PATIENT" and not (self.depositor_name and self.relationship):
+            raise ValueError("Enter the depositor name and relationship")
+        if self.depositor == "PATIENT" and (self.depositor_name or self.relationship or self.mobile):
+            raise ValueError("Use patient details for a self deposit")
+        if (self.method == "CASH") == bool(self.reference):
+            raise ValueError("Provide a transaction reference only for non-cash advances")
+        return self
+
+
 class PayerPayment(IPDRequest):
     payment_id: UUID
     payer: Payer

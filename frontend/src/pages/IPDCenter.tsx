@@ -9,6 +9,19 @@ import { useAuth } from '../context/AuthContext';
 type Bed = { id: string; bed_number: string; ward: string; floor: number; bed_type: string; status: string; admission_id: string | null; daily_charge: number; nursing_daily?: number|null; started_at?: string; admission_date?:string; stay_bed?:number; stay_nursing?:number };
 type Entry = { id: string; name: string; price: number; registration_number: string; department: string; full_name: string };
 type Bill = {
+  id:string;
+  settlement:{ready:boolean;steps:string[];due:number;direct:number;applied:number;deposits:number;returned:number;received:number};
+  payments:{document_number:string;at_time:string;kind:string;amount:number;method:string;payer:string}[];
+  shares_locked:boolean;
+  advance_balance: number;
+  movements: {receipt_number:string;kind:string;amount:number;recorded_at:string;document_number:string;method:string}[];
+  advances: {available:number;receipt_number:string;received_at:string;amount:number;method:string;depositor:string}[];
+  estimated_at: string; admission_date: string; last_transfer_at: string | null;
+  stays: {
+    ward: string; bed_number: string; started_at: string; ended_at: string | null;
+    bed_daily: number; nursing_daily: number;
+    lines: { code: string; base: number; gst: number; included: boolean; total: number }[];
+  }[];
   bill_number: string; total_amount: number; estimated_unposted_stay: number; billing_stopped_at: string | null;
   items: { id: string; description: string; total: number; ipd_charge_code: string; is_package_included: boolean; ipd_unpriced: boolean }[];
   payers: { payer: string; share_bps: number; paid: number; allocated: number; balance_due:number }[];
@@ -30,6 +43,240 @@ const input = 'clinical-field';
 const human = (value: string) => value.toLowerCase().replace(/_/g,' ').replace(/^./,c=>c.toUpperCase());
 const money = (amount: number) => new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR'}).format(amount);
 const dateIST = (date:string) => new Date(date).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST';
+function elapsed(start: string, end: string) {
+  const minutes = Math.max(0, Math.floor((Date.parse(end) - Date.parse(start)) / 60000));
+  return minutes < 1 ? 'Under 1 min' : [Math.floor(minutes / 1440) + 'd',
+    Math.floor(minutes / 60) % 24 + 'h', minutes % 60 + 'm'].filter(v => !v.startsWith('0')).join(' ');
+}
+
+function due(bill: Bill) {
+  return bill.payers.reduce((sum,p)=>sum+Number(p.balance_due),0);
+}
+
+function FinancialSummary({bill}: {bill: Bill}) {
+  const estimate = Number(bill.estimated_unposted_stay);
+  const received = bill.payers.reduce((sum,p)=>sum+Number(p.paid),0);
+  return <>
+    <div className="grid gap-3 tabular-nums sm:grid-cols-2 xl:grid-cols-4">
+      {([['Posted charges',bill.total_amount],['Unposted estimate',estimate],['Net received',received],
+        ['Outstanding before advances',due(bill)+estimate]] as const).map(([label,value],index)=>
+        <div key={label} className={'rounded-xl p-4 '+(index===3?'bg-sky-900 text-white':'bg-slate-50 text-slate-900')}>
+          <p className="text-sm">{label}</p><strong className="text-xl">{money(value)}</strong>
+        </div>)}
+    </div>
+    <p className="font-semibold">Due now {money(due(bill))} · Projected charges {money(Number(bill.total_amount)+estimate)}</p>
+    <p className="text-sm text-slate-600">{bill.billing_stopped_at ? 'Billing closed '+dateIST(bill.billing_stopped_at) :
+      'Refresh to update the estimate. Charges post at transfer or billing closure.'}</p>
+  </>;
+}
+
+function Review({title,caption,children,onClose,onAccept,disabled}: {
+  disabled?:boolean;title:string;caption:string;children:ReactNode;onClose:()=>void;onAccept:()=>void
+}) {
+  const modal=useRef<HTMLDialogElement>(null);
+  useEffect(()=>{const el=modal.current!;el.showModal();return ()=>el.close()},[]);
+  return <dialog ref={modal} aria-label={title} onCancel={onClose}
+    className="m-auto w-[min(92vw,30rem)] rounded-2xl p-6 text-slate-900 shadow-xl backdrop:bg-slate-950/50">
+    <h3 className="mb-4 text-xl font-semibold">{title}</h3>
+    <div className="space-y-2 rounded-xl bg-sky-50 p-4 text-sm">{children}</div>
+    <div className="mt-5 flex flex-wrap justify-end gap-2">
+      <button className={button} onClick={onClose}>Cancel</button>
+      <button className={primary} disabled={disabled} onClick={onAccept}>{caption}</button>
+    </div>
+  </dialog>;
+}
+
+function Advances({bill,path,patient,busy,collect,move,admin}: {
+  admin:boolean;
+  move:(number:string,data:object)=>Promise<boolean|undefined>;
+  bill: Bill; path: string; patient: Identity; busy: boolean;
+  collect: (data: object) => Promise<boolean | undefined>;
+}) {
+  const [method,setMethod] = useState('CASH');
+  const [error,setError] = useState('');
+  const [change,setChange]=useState<{number:string;kind:string;limit:number;method:string}|null>(null);
+  const [value,setValue]=useState('');
+  const [reason,setReason]=useState('');
+  const [returned,setReturned]=useState(false);
+  const [override,setOverride]=useState(false);
+  const [why,setWhy]=useState('');
+  const selfDue=Number(bill.payers.find(p=>p.payer==='SELF_PAY')?.balance_due ?? 0);
+  const start=(row:Bill['advances'][number],kind:string)=>{
+    const limit=kind==='REFUND'?Number(row.available):Math.min(selfDue,Number(row.available));
+    setReturned(false);setOverride(false);setWhy('');
+    setChange({number:row.receipt_number,kind,limit,method:row.method});
+    setValue(kind==='APPLY'?limit.toFixed(2):'');setReason('');setError('');
+  };
+  async function processChange(){
+    if(!change || busy) return;
+    const key='movement:'+patient.id+':'+change.number+':'+change.kind;
+    const request_id=sessionStorage.getItem(key)||crypto.randomUUID();
+    sessionStorage.setItem(key,request_id);
+    const ok=await move(change.number,{kind:change.kind,amount:value,request_id,reason:reason.trim()||null,
+      ...(change.kind==='REFUND'?{funds_returned:returned,...(risk?{override,justification:why.trim()}:{})}:{})});
+    if(ok) sessionStorage.removeItem(key);
+    else setError('Review the ledger before retrying this transaction.');
+    setChange(null);
+  }
+  const [who,setWho]=useState('');
+  const [amount,setAmount]=useState('');
+  const [review,setReview]=useState<Values|null>(null);
+  const entry=useRef<HTMLFormElement>(null);
+  const pendingKey = 'ipd-advance:'+patient.id;
+  const request = useRef('');
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form)) as Values;
+    if (!data.mobile) delete (data as Partial<Values>).mobile;
+    setReview(data);
+  }
+  async function accept(data:Values) {
+    setReview(null);
+    setError('');
+    request.current ||= sessionStorage.getItem(pendingKey) || crypto.randomUUID();
+    sessionStorage.setItem(pendingKey,request.current);
+    if (await collect({...data,request_id:request.current})) {
+      sessionStorage.removeItem(pendingKey);
+      request.current = '';
+      entry.current?.reset();
+      entry.current?.closest('details')?.removeAttribute('open');
+      setAmount('');setWho('');
+      setMethod('CASH');
+
+    } else {
+      setError('Check the latest receipt history before retrying. Retry the same transaction without changing its details.');
+    }
+  }
+  const credit = Number(bill.advance_balance);
+  const net = due(bill)+Number(bill.estimated_unposted_stay)-credit;
+  const excess=Math.max(0,Math.round(-net*100)/100);
+  const requested=Number(value)||0;
+  const risk=change?.kind==='REFUND' && !bill.billing_stopped_at &&
+    (requested>excess || requested===change.limit || bill.items.some(i=>i.ipd_unpriced));
+  const blocked=!!bill.billing_stopped_at && requested>excess;
+  const projected=net-Number(amount);
+  const preview=<p className="rounded-lg bg-emerald-50 p-3 font-semibold text-emerald-900 sm:col-span-2">
+    Deposit {money(Number(amount))} / Estimated {projected<0?'credit':'payable'} after deposit {money(Math.abs(projected))}
+  </p>;
+  return <section className="space-y-3 rounded-xl border border-sky-200 bg-sky-50/50 p-4">
+    <div className="flex flex-wrap justify-between gap-3 tabular-nums">
+      <h4 className="font-semibold">Unapplied advances {money(credit)}</h4>
+      <span className={net<0?'rounded-lg bg-emerald-100 px-3 py-1 text-emerald-900':''}>{net<0?'Estimated excess credit':'Estimated net after advances'} <strong>{money(Math.abs(net))}</strong></span>
+    </div>
+    <p className="text-sm">Only applied credit reduces posted self-pay dues. Refunds return held funds using the original method.</p>
+    {credit>0 && !selfDue && <p className="text-sm">Apply credit becomes available when there are posted self-pay dues.</p>}
+    {!!bill.advances.length && <details open><summary className="cursor-pointer font-semibold">Advance history ({bill.advances.length})</summary>
+    {bill.advances.map(row=><div key={row.receipt_number} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-white p-3 text-sm">
+      <div><strong>{row.receipt_number}</strong><p>{dateIST(row.received_at)} · {human(row.depositor)} · {row.method}</p></div>
+      <div>Deposited {money(row.amount)}<br/><strong>Available {money(row.available)}</strong></div>
+      {Number(row.available)>0 && <div className="flex flex-wrap gap-2">
+        <button className={button} disabled={busy || selfDue<=0} onClick={()=>start(row,'APPLY')}>Apply credit</button>
+        {admin && <button className={button} disabled={busy} onClick={()=>start(row,'REFUND')}>Record refund</button>}
+      </div>}
+      <button className={button} onClick={()=>void ipdApi.advanceReceipt(path,row.receipt_number).catch(()=>setError('Receipt download failed. Retry the download only.'))}>Advance receipt PDF</button>
+    </div>)}
+    {bill.movements?.map(m=><div key={m.document_number} className="flex flex-wrap justify-between gap-2 border-t py-3 text-sm">
+      <div><strong>{m.kind==='APPLY'?'Applied':'Refunded'} {money(m.amount)} / {m.document_number}</strong>
+        <p>{dateIST(m.recorded_at)} / {m.receipt_number} / {m.method}</p></div>
+      {m.kind==='REFUND' && <button className={button} onClick={()=>void ipdApi.advanceReceipt(path,m.document_number,'returns').catch(()=>setError('Refund PDF unavailable.'))}>Refund PDF</button>}
+    </div>)}
+    </details>}
+    {change && <Review title={change.kind==='APPLY'?'Apply credit to self pay':'Record advance refund'}
+      caption={change.kind==='APPLY'?'Confirm application':'Confirm refund recorded'} onClose={()=>setChange(null)}
+      disabled={busy || !/^\d+(?:\.\d{1,2})?$/.test(value) || Number(value)<=0 || Number(value)>change.limit || (change.kind==='REFUND' && (!returned || blocked || reason.trim().length<3 || (risk && (!override || why.trim().length<8))))}
+      onAccept={()=>void processChange()}>
+      <strong>{patient.full_name} / {patient.registration_number}</strong>
+      <p>{change.number} / Maximum {money(change.limit)}</p>
+      {change.kind==='REFUND' && <>
+        <p>Held across receipts <strong>{money(credit)}</strong> / Outstanding {money(credit+net)}</p>
+        <p className="font-semibold text-emerald-900">Estimated excess credit {money(excess)}</p>
+        {excess>0 && <button className={button} onClick={()=>{setReturned(false);setValue(Math.min(change.limit,excess).toFixed(2))}}>Use excess up to {money(Math.min(excess,change.limit))}</button>}
+      </>}
+      <label className="block space-y-1">Amount (INR)<input className={input} inputMode="decimal" value={value} onChange={e=>{setValue(e.target.value);setReturned(false);setOverride(false)}}/></label>
+      {change.kind==='REFUND'?<>
+        <label className="block pt-2">Refund reason<input className={input} maxLength={200} value={reason} onChange={e=>setReason(e.target.value)}/></label>
+        {requested>change.limit?<p role="alert">Exceeds this receipt balance.</p>:<p>Remaining advance {money(credit-requested)}</p>}
+        {blocked && <p role="alert">Posted dues must stay covered. Apply credit first.</p>}
+        {risk && <div className="space-y-2 rounded-lg bg-amber-100 p-3 text-amber-950">
+          <p>This would exhaust this receipt, exceed estimated credit or leave unpriced items. Estimated shortfall {money(Math.max(0,net+requested))}.</p>
+          <label className="block"><input type="checkbox" checked={override} onChange={e=>setOverride(e.target.checked)}/> Authorize admin override</label>
+          <label className="block">Override justification (8+ characters)<input className={input} value={why} maxLength={300} onChange={e=>setWhy(e.target.value)}/></label>
+        </div>}
+        <label className="block pt-2"><input type="checkbox" checked={returned} onChange={e=>setReturned(e.target.checked)}/> I confirm {money(requested)} was returned via {change.method}.</label>
+        <p>No bank transfer will be initiated.</p></>:
+        <p>This reduces posted dues without collecting new funds.</p>}
+    </Review>}
+    {!bill.billing_stopped_at && <details>
+      <summary className="cursor-pointer font-semibold text-sky-900">Collect advance</summary>
+      <p className="my-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">{window.location.hostname === 'hmsplatform-rho.vercel.app'
+        ? 'Record only funds already received. Apply or return remaining credit before discharge.'
+        : 'Pilot testing only. Use synthetic funds. Reconcile all credit before discharge.'}</p>
+      <form ref={entry} className="grid gap-3 text-sm sm:grid-cols-2" onSubmit={submit}>
+        <label>Deposit amount (INR)<input className={input} name="amount" value={amount} onChange={e=>setAmount(e.target.value)} type="number" min="0.01" max="99999999.99" step="0.01" required/></label>
+        <label>Deposited by<select className={input} name="depositor" required value={who} onChange={e=>setWho(e.target.value)}>
+          <option value="">Choose</option><option value="RELATIVE">Relative</option><option value="PATIENT">Patient</option><option value="OTHER">Other</option>
+        </select></label>
+        {who && who!=='PATIENT' && <>
+          <label>Depositor name<input className={input} name="depositor_name" required minLength={2} maxLength={60}/></label>
+          <label>Relationship<input className={input} name="relationship" required minLength={2} maxLength={40}/></label>
+          <label>Mobile (optional, last four digits retained)<input className={input} name="mobile" inputMode="numeric" pattern="[6-9][0-9]{9}"/></label>
+        </>}
+        <label>Deposit method<select className={input} name="method" value={method} onChange={e=>setMethod(e.target.value)}>
+          {['CASH','UPI','CARD','NEFT'].map(v=><option key={v}>{v}</option>)}
+        </select></label>
+        {method!=='CASH' && <label>Transaction reference<input className={input} name="reference" required minLength={4} maxLength={64}/></label>}
+        <div className="sm:col-span-2"><button className={primary} disabled={busy}>Review advance</button></div>
+        {Number(amount)>0 && preview}
+      </form>
+    </details>}
+    {error && <p role="alert" className="text-red-800">{error}</p>}
+    {review && <Review title="Confirm advance deposit" caption={'Confirm '+money(Number(amount))+' deposit'}
+      onClose={()=>setReview(null)} onAccept={()=>void accept(review)}>
+      <strong>{patient.full_name} / {patient.registration_number}</strong>
+      <p>{bill.stays[bill.stays.length-1]?.ward} / {bill.stays[bill.stays.length-1]?.bed_number}</p>
+      <p>From {review.depositor_name || patient.full_name} ({review.relationship || human(who)}) via {method}</p>
+      <p>Available before deposit {money(credit)}</p>
+      {preview}
+      <p>Confirm funds received. This deposit does not pay an invoice.</p>
+    </Review>}
+  </section>;
+}
+
+function StayHistory({bill}: {bill: Bill}) {
+  if (!bill.stays?.length) return null;
+  return <section className="space-y-3 rounded-xl border border-slate-200 p-4 text-sm tabular-nums">
+    <div className="flex flex-wrap justify-between gap-2">
+      <h3 className="font-semibold">Bed stay history</h3>
+      <span>As of {dateIST(bill.estimated_at)}</span>
+    </div>
+    <p>Admitted {dateIST(bill.admission_date)} ({elapsed(bill.admission_date,bill.estimated_at)}) ·
+      {bill.last_transfer_at ? ' Last transfer ' + dateIST(bill.last_transfer_at) : ' No transfers'}</p>
+    {bill.stays.slice().reverse().map(stay =>
+      <details key={stay.started_at} open={!stay.ended_at} className="rounded-lg border-l-4 border-sky-200 bg-slate-50 p-3">
+        <summary className="cursor-pointer">
+          {!stay.ended_at && <span className="mr-2 rounded-full bg-emerald-100 px-2 py-1 text-xs font-semibold text-emerald-900">Current stay</span>}
+          <strong>{stay.ward} · {stay.bed_number}</strong> · {stay.ended_at ? 'Posted' : 'Unposted estimate'}
+          {' '}{stay.lines.length ? money(stay.lines.reduce((n,l) => n + Number(l.total),0)) : 'Breakdown unavailable'}
+          <span className="block text-xs text-slate-600">{dateIST(stay.started_at)} to {stay.ended_at ? dateIST(stay.ended_at) : 'now'}
+            {' ' }({elapsed(stay.started_at,stay.ended_at ?? bill.estimated_at)})</span>
+        </summary>
+        <p className="mt-2 font-semibold">Combined rate {money(Number(stay.bed_daily)+Number(stay.nursing_daily))}/day before GST and package coverage</p>
+        {stay.lines.map(line => {
+          const bed = line.code === 'BED_CHARGE';
+          const rate = bed ? stay.bed_daily : stay.nursing_daily;
+          return <div key={line.code} className="mt-2 flex flex-wrap justify-between gap-2 border-t pt-2">
+            <div>{bed ? 'Bed' : 'Nursing'} · {money(rate)}/day · {money(Number(rate)/24)}/hr
+              <p className="text-xs text-slate-600">Prorated {money(line.base)} · GST {money(line.gst)}
+                {line.included && <span className="text-emerald-800"> · Package covers {money(line.base)}</span>}</p>
+            </div>
+            <strong>{money(line.total)}</strong>
+          </div>;
+        })}
+      </details>)}
+  </section>;
+}
+
 function BedRates({bed, destination=false}:{bed:Bed; destination?:boolean}) {
   const active = !!bed.started_at && !destination;
   const daily = active ? bed.stay_bed : bed.daily_charge;
@@ -87,6 +334,7 @@ export function IPDCenter() {
   const intake = admin || doctor || role==='FRONT_DESK';
   const transfer = admin || doctor || nurse;
   const manageBed = admin || nurse || role==='FRONT_DESK';
+  const [closing,setClosing]=useState('');
   const [tab,setTab] = useState('Census');
   const [beds,setBeds] = useState<Bed[]>([]);
   const [inventoryReady,setInventoryReady] = useState(false);
@@ -143,7 +391,7 @@ export function IPDCenter() {
       if (current()) {setCandidates(visits);setPackages(catalog);}
     }
     if (tab==='Billing' && finance) {
-      const feed = await ipdApi.read<Info[]>('/billing-alerts');
+      const feed = await ipdApi.read<Info[]>('/billing-alerts', aid ? {admission_id:aid} : undefined);
       if (!current()) return;
       setAlerts(feed);
       if (aid) {
@@ -175,7 +423,7 @@ export function IPDCenter() {
   }
 
   useEffect(()=>{
-    setBill(null);setPreauth(null);setDoses([]);setMedication([]);setSurgery([]);setVitals([]);setDraft(null);setTemplate(null);
+    setAlerts([]);setBill(null);setPreauth(null);setDoses([]);setMedication([]);setSurgery([]);setVitals([]);setDraft(null);setTemplate(null);
     setError('');
     void refresh().catch(e=>setError(message(e)));
     const timer = window.setInterval(() => {
@@ -192,8 +440,16 @@ export function IPDCenter() {
     const version = refreshVersion.current;
     setBusy(true);setError('');setNotice('');
     try {
-      await ipdApi.write(method,url,data);
-      if (version === refreshVersion.current) {setNotice(result);await refresh();}
+      const saved=await ipdApi.write<{receipt_number?:string;document_number?:string}>(method,url,data);
+      if (version === refreshVersion.current) {
+        setNotice(saved?.receipt_number ? result+' '+saved.receipt_number+' / Download the PDF in advance history.' : result+' '+(saved?.document_number||''));
+        try { await refresh(); }
+        catch {
+          if (url.includes('/advances')) setBill(null);
+          setError('Saved. Refresh to see the latest ledger before continuing.');
+        }
+      }
+      return true;
     }
     catch (e) { setError(message(e)); }
     finally { mutationPending.current = false; setBusy(false); }
@@ -360,28 +616,58 @@ export function IPDCenter() {
     {tab!=='Census' && aid && !verified && !error && <Skeleton label="Loading the admission" />}
 
 {tab==='Billing' && <div className="space-y-4">
-      {billing && <Panel title="Billing configuration">
-        <details><summary>Define charge tariff</summary><Form caption="Save tariff" busy={busy} fields={[{key:'code',label:'Charge code (for example SUPPLY:SYRINGE)'},{key:'price',label:'Price (₹)',type:'number'}]} onSubmit={v=>put('/charge-tariffs',v,'Tariff saved.')}/></details>
-        <details><summary>Create a care package</summary><Form caption="Create package" busy={busy} fields={[{key:'name',label:'Package name'},{key:'price',label:'Price (₹)',type:'number'},{key:'codes',label:'Included charge codes, comma-separated',optional:true}]}
-          onSubmit={v=>post('/packages',{name:v.name,price:v.price,inclusion_codes:v.codes.split(',').map(s=>s.trim()).filter(Boolean)},'Care package created.')}/></details>
-      </Panel>}
-      {alerts.length>0 && <Panel title="Pre-authorization notifications"><ul className="space-y-2 text-sm">{alerts.map(a=><li key={String(a.preauth_id)+a.threshold} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3">
-        <span>Case <span className="font-mono">{String(a.admission_id).slice(0,8)}</span></span>
+      {alerts.some(a=>!aid || a.admission_id===aid) && <Panel title={aid?"Pre-authorization alerts for this admission":"Hospital-wide pre-authorization alerts"}><ul className="space-y-2 text-sm">{alerts.filter(a=>!aid || a.admission_id===aid).map(a=><li key={String(a.preauth_id)+a.threshold} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3">
+        <span>{a.ward} / {a.bed_number} {aid && identity?.registration_number}</span>
         <StatusPill tone={Number(a.threshold)>=100?'danger':'warning'}>{a.threshold===100?'Approved cap exceeded':a.threshold+'% of approved cap reached'}</StatusPill>
       </li>)}</ul></Panel>}
       {aid && verified && bill && <><Panel title="Running bill">
-        {selected && <BedRates bed={selected}/>}
-        <p className="font-semibold tabular-nums">Due now {money(bill.payers.reduce((sum,p)=>sum+Number(p.balance_due),0))} · Projected charges {money(Number(bill.total_amount)+Number(bill.estimated_unposted_stay))}</p>
-        <p className="text-sm">Estimates post on transfer or billing closure. Refresh for the latest estimate.</p>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div className="rounded-xl bg-sky-50 p-4"><p className="text-sm text-sky-900">Posted charges</p><strong className="text-2xl">{money(bill.total_amount)}</strong></div>
-          <div className="rounded-xl bg-slate-100 p-4"><p className="text-sm text-slate-700">Current stay estimate</p><strong className="text-2xl">{money(bill.estimated_unposted_stay)}</strong></div>
+        <div className="space-y-2 rounded-xl bg-white py-2 xl:sticky xl:top-16 xl:z-10">
+          <FinancialSummary bill={bill}/>
         </div>
-        <p className="text-sm text-slate-600">{bill.bill_number}</p>
+        {bill.settlement && <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="font-semibold">Discharge settlement</h4>
+            <StatusPill tone={bill.settlement.ready?'positive':'warning'}>{bill.settlement.ready?'Financially settled':'Interim statement'}</StatusPill>
+          </div>
+          <div className="grid gap-3 text-sm tabular-nums sm:grid-cols-3">
+            {([['Direct payments, net',bill.settlement.direct],['Applied credit',bill.settlement.applied],
+              ['Posted dues',bill.settlement.due],['Deposited',bill.settlement.deposits],
+              ['Returned',bill.settlement.returned],['Still held',bill.advance_balance]] as const).map(([label,value])=>
+                <div key={label}>{label}<strong className="block">{money(value)}</strong></div>)}
+          </div>
+          {bill.settlement.ready?<p className="text-sm text-emerald-900">Financial checks passed. The clinician must complete the discharge separately.</p>:
+            <ol className="list-decimal space-y-1 pl-5 text-sm">{bill.settlement.steps.map(step=><li key={step}>{step}</li>)}</ol>}
+          <div className="flex flex-wrap gap-2">
+        {billing && !bill.billing_stopped_at && <>
+          <button className={button} disabled={busy} onClick={()=>setClosing(aid)}>{Number(bill.advance_balance)>0?'Post final stay charges':'Close billing for discharge'}</button>
+          {closing===aid && <Review title="Review billing closure" caption={Number(bill.advance_balance)>0?'Stop accrual and post charges':'Close billing'} onClose={()=>setClosing('')}
+            onAccept={()=>{setClosing('');post(path+(Number(bill.advance_balance)>0?'/post-final-stay':'/settlement'),undefined,'Stay charges posted. Reconcile balances and advances before discharge.')}}>
+            <strong>{identity?.full_name} / {identity?.registration_number}</strong>
+            <p>Projected charges {money(Number(bill.total_amount)+Number(bill.estimated_unposted_stay))}</p>
+            <p>Estimated outstanding {money(due(bill)+Number(bill.estimated_unposted_stay))}</p>
+            <p>This stops accrual and posts final charges. Resolve all credits and dues before discharge.</p>
+          </Review>}
+        </>}
+        {billing && bill.billing_stopped_at && <button className={button} disabled={busy} onClick={()=>post(path+'/reopen',undefined,'Billing reopened and stay accrual resumed.')}>Reopen inpatient billing</button>}
+          <button className={button} onClick={()=>void ipdApi.statement(bill.id).catch(()=>setError('Statement unavailable. Refresh and retry.'))}>IPD statement PDF</button>
+          </div>
+          {bill.payments.length>0 && <details><summary className="cursor-pointer font-semibold">Invoice transactions ({bill.payments.length})</summary>
+            {bill.payments.slice().reverse().map(p=><div className="flex flex-wrap justify-between gap-2 border-t py-2 text-sm" key={p.document_number}>
+              <span>{dateIST(p.at_time)} / {p.document_number} / {human(p.payer)}</span>
+              <strong>{p.method==='ADVANCE'?'Applied credit':human(p.kind)+' / '+p.method} {money(p.amount)}</strong>
+            </div>)}
+          </details>}
+        </section>}
+        {billing && identity && bill.advances && <Advances key={aid} bill={bill} patient={identity} path={path} busy={busy}
+          admin={admin} move={(number,data)=>act('post',path+'/advances/'+number+'/movements',data,'Ledger updated.')}
+          collect={data=>act('post',path+'/advances',data,'Advance recorded.')}/>}
+        <StayHistory bill={bill}/>
+        <h4 className="font-semibold">Posted charges and payer balances</h4>
+        <p className="text-sm text-slate-600">{bill.bill_number.startsWith('Legacy-')?'Earlier invoice / '+dateIST(bill.admission_date):bill.bill_number}</p>
         <div className="overflow-x-auto"><table className="clinical-table">
           <thead><tr><th className="px-3 py-2.5">Charge</th><th className="px-3 py-2.5 text-right">Amount</th></tr></thead>
           <tbody>{bill.items.map(i=><tr key={i.id}>
-            <td className="px-3 py-3"><span className="font-medium">{i.description}</span><span className="block text-xs text-slate-600">{i.ipd_charge_code}</span></td>
+            <td className="px-3 py-3"><span className="font-medium">{i.description}</span></td>
             <td className="px-3 py-3 text-right">{i.ipd_unpriced?<StatusPill tone="warning">Tariff required</StatusPill>:i.is_package_included?<StatusPill tone="positive">Included in package</StatusPill>:money(i.total)}</td>
           </tr>)}</tbody>
         </table></div>
@@ -391,18 +677,20 @@ export function IPDCenter() {
           <p className="flex justify-between gap-2">Due <strong>{money(p.balance_due)}</strong></p>
           <p className="flex justify-between gap-2">Received <strong>{money(p.paid)}</strong></p>
         </div>)}</div>
-        {billing && <details><summary>Set payer percentages</summary>
+        {bill.shares_locked && <p className="text-sm text-slate-600">Payer shares locked after payment.</p>}
+        {billing && !bill.shares_locked && <details><summary>Set payer percentages</summary>
           <Form caption="Save payer shares" busy={busy} fields={payers.map(p=>({key:p,label:human(p)+' %',type:'number',initial:String((bill.payers.find(x=>x.payer===p)?.share_bps??0)/100)}))}
             onSubmit={v=>put(path+'/payer-splits',{shares:Object.fromEntries(Object.entries(v).map(([p,value])=>[p,Math.round(Number(value)*100)]))},'Payer shares saved.')}/>
         </details>}
-        {!doctor && <details><summary>Record payment</summary>
+        {!doctor && due(bill)===0 && <p className="text-sm text-slate-600">No posted balance to collect.</p>}
+        {!doctor && due(bill)>0 && <details><summary>Record payment</summary>
           <Form caption="Record payer payment" busy={busy} fields={[{key:'payer',label:'Payer',choices:options(bill.payers.filter(p=>p.share_bps>0).map(p=>p.payer))},{key:'amount',label:'Received (₹)',type:'number'},{key:'payment_method',label:'Method',choices:options(['CASH','UPI','CARD','NEFT','INSURANCE','CHEQUE'])}]}
             onSubmit={v=>post(path+'/payments',{...v,payment_id:crypto.randomUUID()},'Payment recorded.')}/>
         </details>}
-        {billing && !bill.billing_stopped_at && <button className={button} disabled={busy} onClick={()=>post(path+'/settlement',undefined,'Ledger closed. Clear payer balances before discharge.')}>Close billing for discharge</button>}
-        {billing && bill.billing_stopped_at && <button className={button} disabled={busy} onClick={()=>post(path+'/reopen',undefined,'Billing reopened and stay accrual resumed.')}>Reopen inpatient billing</button>}
       </Panel>
-      <Panel title="Insurance and TPA pre-authorization">
+      <details key={aid} className="rounded-xl border bg-white p-4">
+        <summary className="cursor-pointer font-semibold">Insurance and TPA pre-authorization {preauth ? ' / '+human(String(preauth.status)) : '/ None on file'}</summary>
+        <div className="mt-4 space-y-4">
         {preauth ? <PreauthMeter preauth={preauth} /> : <EmptyState title="No pre-authorization on file" />}
         {billing && patientInsurance && !preauth && <p className="text-sm text-slate-700">Patient policy on file. Confirm eligibility and the approved amount separately.</p>}
         {billing && <Form key={aid+':'+Boolean(patientInsurance)+':'+Boolean(preauth)} caption="Save pre-authorization" busy={busy} fields={[
@@ -412,7 +700,13 @@ export function IPDCenter() {
           {key:'preauth_reference_id',label:'Reference',optional:true},{key:'approved_amount',label:'Approved amount (₹)',type:'number'},
           {key:'status',label:'Status',choices:options(['SUBMITTED','APPROVED','DENIED','CLOSED'])}]}
           onSubmit={v=>put(path+'/preauth',{...v,tpa_name:v.tpa_name||null,preauth_reference_id:v.preauth_reference_id||null},'Pre-authorization saved.')}/>}
-      </Panel></>}
+        </div>
+      </details></>}
+      {billing && <details className="rounded-xl border bg-white p-4"><summary className="font-semibold">Billing configuration</summary>
+        <details><summary>Define charge tariff</summary><Form caption="Save tariff" busy={busy} fields={[{key:'code',label:'Charge code (for example SUPPLY:SYRINGE)'},{key:'price',label:'Price (₹)',type:'number'}]} onSubmit={v=>put('/charge-tariffs',v,'Tariff saved.')}/></details>
+        <details><summary>Create a care package</summary><Form caption="Create package" busy={busy} fields={[{key:'name',label:'Package name'},{key:'price',label:'Price (₹)',type:'number'},{key:'codes',label:'Included charge codes, comma-separated',optional:true}]}
+          onSubmit={v=>post('/packages',{name:v.name,price:v.price,inclusion_codes:v.codes.split(',').map(s=>s.trim()).filter(Boolean)},'Care package created.')}/></details>
+      </details>}
     </div>}
     {tab==='Medication' && aid && verified && <Panel title="Medication administration record">
       {!doses.length && <p className="text-sm text-slate-600">No doses have been scheduled.</p>}

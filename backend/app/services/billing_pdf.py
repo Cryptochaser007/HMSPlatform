@@ -7,12 +7,204 @@ from html import escape
 from io import BytesIO
 
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, A5
 from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import (
+    CondPageBreak,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
 
 from app.schemas.billing import PaymentResponse
 from app.services.finance import document_label
+
+
+def ipd_statement(hospital: str, patient: dict, bill: dict) -> bytes:
+    stream = BytesIO()
+    styles = getSampleStyleSheet()
+    styles["Heading2"].textColor = colors.HexColor("#075985")
+    ist = timezone(timedelta(hours=5, minutes=30))
+    summary = bill["settlement"]
+    status = "SETTLED" if summary["ready"] else "INTERIM"
+    doc = SimpleDocTemplate(stream, pagesize=A4, title="IPD financial statement",
+                            leftMargin=37, rightMargin=37, topMargin=39, bottomMargin=36)
+    navy = colors.HexColor("#075985")
+    tint = colors.HexColor("#eef7ff")
+    accent = colors.HexColor("#047857" if summary["ready"] else "#92400e")
+    styles["Normal"].fontSize = 9
+    styles["Normal"].leading = 11
+    styles["Heading2"].fontSize = 11
+    styles["Heading2"].leading = 13
+    styles["Heading2"].spaceBefore = 7
+    styles["Heading2"].spaceAfter = 3
+    styles["Heading2"].keepWithNext = False
+
+    def para(value, style="Normal"):
+        return Paragraph(escape(str(value)), styles[style])
+
+    def stamp(value):
+        return value.astimezone(ist).strftime("%d %b %Y %H:%M")
+
+    def money(value):
+        return f"{value:,.2f}"
+
+    def label(value):
+        return str(value).replace("_", " ").title().replace("Tpa", "TPA")
+
+    discharge = ("Discharged " + stamp(bill["actual_discharge"]) + " IST" if bill["actual_discharge"]
+                 else "Admission open - clinical discharge pending")
+    story = [
+        para(hospital, "Title"),
+        Table([["IPD financial statement", status]], colWidths=[386, 122], style=TableStyle([
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("BACKGROUND", (0, 0), (0, 0), navy), ("BACKGROUND", (1, 0), (1, 0), accent),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white), ("ALIGN", (1, 0), (1, 0), "CENTER"),
+            ("TOPPADDING", (0, 0), (-1, 0), 6), ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
+        ])),
+        Table([[para("Patient  /  " + patient["full_name"]), para("Admitted " + stamp(bill["admission_date"]) + " IST")],
+               [para(patient["registration_number"]), para(discharge)],
+               [para("Invoice  /  " + bill["bill_number"]), para("Issued " + stamp(bill["estimated_at"]) + " IST")]],
+              colWidths=[254, 254], style=TableStyle([
+                  ("BACKGROUND", (0, 0), (-1, -1), tint), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+              ])),
+    ]
+    if summary["steps"]:
+        story.append(para("Remaining steps: " + ". ".join(summary["steps"])))
+
+    def section(title, headings, rows, widths, numeric=1):
+        if not rows:
+            return
+        story.append(CondPageBreak(95 if title == "Transaction history (IST)" else 72))
+        story.append(para(title, "Heading2"))
+        table = Table([headings, *[[para(x) if j < len(row) - numeric
+                                   else x for j, x in enumerate(row)] for row in rows]],
+                      colWidths=widths, repeatRows=1)
+        table.setStyle(TableStyle([
+            ("FONTSIZE", (0, 0), (-1, -1), 9), ("LEADING", (0, 0), (-1, -1), 11),
+            ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ("BACKGROUND", (0, 0), (-1, 0), navy),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.HexColor("#eef7ff"), colors.white]),
+            ("ALIGN", (-numeric, 0), (-1, -1), "RIGHT"), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ]))
+        if title == "Reconciliation (INR)":
+            table.setStyle(TableStyle([
+                ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#d1fae5" if summary["ready"] else "#fef3c7")),
+                ("TEXTCOLOR", (0, -1), (-1, -1), accent),
+                ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+            ]))
+        story.append(table)
+
+    section("Reconciliation (INR)", ["Category", "Amount"], [
+        ["Posted invoice after adjustments", money(bill["total_amount"])],
+        ["Net direct payments", money(summary["direct"])],
+        ["Advance applied to invoice", money(summary["applied"])],
+        ["Unposted stay estimate", money(bill["estimated_unposted_stay"])],
+        ["Advances deposited", money(summary["deposits"])],
+        ["Advances returned", money(summary["returned"])],
+        ["Unapplied credit", money(bill["advance_balance"])],
+        ["Posted balance due", money(summary["due"])]], [368, 140])
+    section("Stay intervals (IST, included in charges or estimate)", ["Ward / bed", "From", "To", "INR"],
+            [[f"{s['ward']} / {s['bed_number']}", stamp(s["started_at"]),
+              stamp(s["ended_at"]) if s["ended_at"] else "Estimate",
+              money(sum(i["total"] for i in s["lines"])) if s["lines"] else "Unavailable"]
+             for s in bill["stays"]], [156, 126, 126, 100])
+    charges = []
+    zero_stays = 0
+    for item in bill["items"]:
+        if (item["description"] in ("Pro-rated bed stay", "Pro-rated nursing") and not item["total"]
+                and not item["ipd_unpriced"] and not item["is_package_included"]):
+            zero_stays += 1
+            continue
+        amount = ("Unpriced" if item["ipd_unpriced"] else
+                  "Package" if item["is_package_included"] else money(item["total"]))
+        charges.append([item["description"], item["quantity"], amount])
+    if zero_stays:
+        charges.append([f"Bed and nursing (zero charge, {zero_stays} entries)", "-", "0.00"])
+    section("Posted charges", ["Service", "Qty", "INR"], charges, [318, 70, 120])
+    story.append(para(f"Subtotal {money(bill['subtotal'])} / Discount {money(bill['discount_amount'])} / "
+                      f"GST {money(bill['tax_amount'])} / Credits {money(sum(p['credit'] for p in bill['payments']))}"))
+    section("Payer balances", ["Payer", "Allocated", "Net paid", "Due"],
+            [[label(p["payer"]), money(p["allocated"]), money(p["paid"]), money(p["balance_due"])]
+             for p in bill["payers"]], [178, 110, 110, 110], numeric=3)
+    events = [(a["received_at"], a["receipt_number"], "Deposit", a["method"], a["amount"])
+              for a in bill["advances"]]
+    events += [(m["recorded_at"], m["document_number"], ("Advance adjustment" if m["kind"] == "APPLY" else "Refund") + " / " + m["receipt_number"],
+                "Credit" if m["kind"] == "APPLY" else m["method"], m["amount"]) for m in bill["movements"]]
+    events += [(p["at_time"], document_label(p["document_number"]), label(p["kind"])+" / "+label(p["payer"]),
+                p["method"], p["amount"]) for p in bill["payments"] if p["method"] != "ADVANCE"]
+    section("Transaction history (IST)", ["Date", "Document", "Event", "Mode", "INR"],
+            [[stamp(at), number, kind, method, money(amount)] for at, number, kind, method, amount in sorted(events, key=lambda event: event[0])],
+            [100, 128, 134, 68, 78])
+    story.append(para("Applications use existing deposits. Refunds and returns are outflows. "
+                      "This statement is not a tax invoice or a new receipt."))
+
+    story.append(Table([["", "", ""], ["Authorised signatory", "", "Patient / attendant acknowledgement"]],
+                       colWidths=[178, 152, 178], style=TableStyle([
+                           ("TOPPADDING", (0, 0), (-1, 0), 19),
+                           ("LINEABOVE", (0, 1), (0, 1), 0.5, navy),
+                           ("LINEABOVE", (2, 1), (2, 1), 0.5, navy),
+                           ("FONTSIZE", (0, 0), (-1, -1), 9), ("ALIGN", (0, 1), (-1, 1), "CENTER"),
+                       ])))
+
+    def footer(canvas, document):
+        if document.page > 1:
+            header = para(f"{hospital} / {patient['full_name']} / {patient['registration_number']}")
+            _, height = header.wrap(508, 34)
+            if height > 33:
+                header = para(f"IPD statement / {patient['registration_number']}")
+                _, height = header.wrap(508, 34)
+            header.drawOn(canvas, 44, A4[1] - height - 9)
+        canvas.setFont("Helvetica", 9)
+        canvas.drawString(46, 26, f"{bill['bill_number']} / {status}")
+        canvas.drawRightString(550, 26, f"Page {document.page}")
+
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    return stream.getvalue()
+
+
+def advance_pdf(record: dict, patient: dict) -> bytes:
+    output = BytesIO()
+    styles = getSampleStyleSheet()
+    returned = record.get("original")
+    title = "IPD advance refund" if returned else "IPD advance receipt"
+    snap = record.get("snapshot", {})
+    who = snap.get("depositor", {})
+    issued = record["received_at"].astimezone(timezone(timedelta(hours=5, minutes=30)))
+    name = snap.get("patient", patient["full_name"])
+    depositor = name if record["depositor"] == "PATIENT" else who.get("name") or record["depositor"].title()
+    doc = SimpleDocTemplate(output, pagesize=A5, title=title,
+                            leftMargin=24, rightMargin=24, topMargin=22, bottomMargin=22)
+    def para(value, style="Normal"):
+        return Paragraph(escape(str(value)), styles[style])
+
+    fields = [
+        ("Receipt", record["receipt_number"]),
+        ("Original deposit", returned),
+        ("Refunded" if returned else "Received", issued.strftime("%d %b %Y, %I:%M %p IST")),
+        ("Patient", name),
+        ("Identifier", snap.get("uhid", patient["registration_number"])),
+        ("Ward / bed", " / ".join(filter(None, [snap.get("ward"), snap.get("bed_number")]))),
+        ("Deposited by", " / ".join(filter(None, [depositor, who.get("relation"), who.get("phone")]))),
+        ("Method", record["method"]), ("Refunded by" if returned else "Received by", record.get("cashier") or snap.get("cashier")),
+    ]
+    table = Table([[key, para(value)] for key, value in fields if value], colWidths=[94, 260])
+    table.setStyle(TableStyle([
+        ("ROWBACKGROUNDS", (0, 0), (-1, -1), [colors.HexColor("#eef7ff"), colors.white]),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    styles["Heading2"].textColor = colors.HexColor("#075985")
+    doc.build([para(snap.get("hospital", record["hospital"]), "Title"), para(snap.get("contact", "")),
+               para(title.upper(), "Heading2"), table,
+               para(("Amount returned" if returned else "Amount received") + f"   INR {record['amount']:,.2f}", "Heading2"),
+               para(in_words(record["amount"])), Spacer(1, 12),
+               para("Return of unapplied credit. No invoice credit issued." if returned else "Deposit only. Invoice adjustment and any refund are recorded separately."),
+               Spacer(1, 24), Table([["Recipient signature" if returned else "Depositor signature", "Authorised signatory"]], colWidths=[177,177]),
+               para("Computer-generated receipt", "Italic")])
+    return output.getvalue()
 
 
 def in_words(value):
@@ -129,6 +321,7 @@ def render_invoice(
         )
 
     ist = timezone(timedelta(hours=5, minutes=30))
+    applied = receipt and receipt.payment_method.value == "ADVANCE"
     cancelled = bill.payment_status == "CANCELLED" and not (receipt or credit)
 
     def page(canvas, doc):
@@ -146,7 +339,7 @@ def render_invoice(
 
     styles["Normal"].fontSize = 9
     styles["Heading2"].textColor = colors.HexColor("#075985")
-    label = "RECEIPT" if receipt else "TAX INVOICE" if not credit else title.upper()
+    label = "ADVANCE APPLIED" if applied else "RECEIPT" if receipt else "TAX INVOICE" if not credit else title.upper()
     contact = " | ".join(str(context[k]) for k in ("address", "phone", "email") if context.get(k))
     if context.get("gstin"):
         contact += " GSTIN " + context["gstin"]
@@ -210,6 +403,7 @@ def render_invoice(
         content.extend(
             [
                 para(f"Receipt {receipt.receipt_number}", "Heading2"),
+                *([para("Applied from existing IPD credit. No new funds received.")] if applied else []),
                 para(
                     f"{receipt.payment_date.astimezone(ist):%d %b %Y %I:%M %p IST} | {receipt.payment_method.value} | {currency(receipt.amount)}"
                 ),

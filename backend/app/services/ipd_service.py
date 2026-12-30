@@ -12,8 +12,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import AuditAction, get_audit_logger
-from app.core.encryption import decrypt_field, encrypt_field
+from app.core.encryption import decrypt_field, encrypt_field, hash_field
 from app.core.wasa_security import mask_identifier
+from app.models.billing import PaymentMethod
 from app.models.ipd import DEFAULT_TEMPLATES, Payer
 from app.schemas import ipd
 from app.schemas.billing import PaymentCreate
@@ -383,18 +384,31 @@ async def bed_status(db: AsyncSession, user: dict, bid: Any, status: str):
 
 
 async def ledger(db: AsyncSession, hid: str, aid: Any) -> dict:
+    # Serialize the snapshot with transfers and billing closure (same lock order).
+    await one(db, """
+        SELECT id FROM public.admissions WHERE hospital_id=:hid AND id=:aid FOR SHARE
+    """, "Inpatient ledger not found", hid=hid, aid=aid)
     header = await one(
         db,
         """
-        SELECT b.id,b.bill_number,b.total_amount,b.payment_status,c.billing_stopped_at
+        SELECT statement_timestamp() AS estimated_at,a.admission_date,
+          (SELECT max(transferred_at) FROM public.bed_transfer_logs
+           WHERE hospital_id=:hid AND admission_id=:aid) AS last_transfer_at,
+          b.id,b.bill_number,b.subtotal,b.discount_amount,b.tax_amount,b.total_amount,b.payment_status,
+          c.billing_stopped_at,a.actual_discharge
         FROM public.ipd_cases c JOIN public.bills b ON (b.hospital_id,b.id)=(c.hospital_id,c.bill_id)
-        WHERE c.hospital_id=:hid AND c.admission_id=:aid
+        JOIN public.admissions a ON (a.hospital_id,a.id)=(c.hospital_id,c.admission_id)
+        WHERE c.hospital_id=:hid AND c.admission_id=:aid AND b.patient_id=a.patient_id
+          AND NOT b.is_deleted AND NOT a.is_deleted FOR SHARE OF b
     """,
         "Inpatient ledger not found",
         hid=hid,
         aid=aid,
     )
     bid = header["id"]
+    header["shares_locked"] = bool(await db.scalar(text("""
+        SELECT EXISTS(SELECT FROM public.payments WHERE hospital_id=:hid AND bill_id=:bid AND NOT is_deleted)
+    """), {"hid": hid, "bid": bid}))
     header["items"] = await rows(
         db,
         """
@@ -406,9 +420,88 @@ async def ledger(db: AsyncSession, hid: str, aid: Any) -> dict:
     )
     from app.services.finance import document_label
     header["bill_number"]=document_label(header["bill_number"])
-    header["estimated_unposted_stay"] = await billing_service.estimate_open_stay(db, bid)
+    intervals = await rows(db, """
+        SELECT s.id,w.name AS ward,b.bed_number,s.started_at,s.ended_at,s.bed_daily,s.nursing_daily
+        FROM public.ipd_bed_stays s
+        JOIN public.beds b ON (b.hospital_id,b.id)=(s.hospital_id,s.bed_id)
+        JOIN public.wards w ON (w.hospital_id,w.id)=(b.hospital_id,b.ward_id)
+        WHERE s.hospital_id=:hid AND s.admission_id=:aid ORDER BY s.started_at,s.id
+    """, hid=hid, aid=aid)
+    posted = await rows(db, """
+        SELECT i.reference_id,i.ipd_source AS code,a.base-a.discount AS base,
+          i.is_package_included AS included,CASE WHEN i.is_package_included THEN 0 ELSE a.tax END AS gst,
+          i.total
+        FROM public.bill_items i CROSS JOIN LATERAL public.rcm_line_amounts(
+          i.quantity,i.unit_price,i.discount_percent,i.tax_percent,i.tax_inclusive) a
+        WHERE i.hospital_id=:hid AND i.bill_id=:bid AND NOT i.is_deleted
+          AND i.ipd_source IN ('BED_CHARGE','NURSING') ORDER BY i.ipd_source
+    """, hid=hid, bid=bid)
+    current = await billing_service.open_stay_lines(db, bid, header["estimated_at"])
+    by_stay: dict[str, list[dict]] = {}
+    for line in posted:
+        by_stay.setdefault(str(line.pop("reference_id")), []).append(line)
+    for stay in intervals:
+        key = str(stay.pop("id"))
+        stay["lines"] = by_stay.get(key, []) if stay["ended_at"] else current
+    header["stays"] = intervals
+    header["advances"] = await rows(db, """
+        SELECT a.receipt_number,a.received_at,a.amount,a.method,a.depositor,
+          a.amount-coalesce((SELECT sum(m.amount) FROM public.ipd_advance_movements m
+           WHERE (m.hospital_id,m.advance_id)=(a.hospital_id,a.request_id)),0) AS available
+        FROM public.ipd_advances a WHERE a.hospital_id=:hid AND a.admission_id=:aid
+        ORDER BY received_at DESC,receipt_number DESC
+    """, hid=hid, aid=aid)
+    header["movements"] = await rows(db, """
+        SELECT a.receipt_number,m.kind,m.amount,m.recorded_at,m.document_number,a.method
+        FROM public.ipd_advances a JOIN public.ipd_advance_movements m
+          ON (m.hospital_id,m.advance_id)=(a.hospital_id,a.request_id)
+        WHERE a.hospital_id=:hid AND a.admission_id=:aid ORDER BY m.recorded_at DESC
+    """, hid=hid, aid=aid)
+    header["advance_balance"] = sum((a["available"] for a in header["advances"]), Decimal(0))
+    header["estimated_unposted_stay"] = sum((line["total"] for line in current), Decimal(0))
     header["payers"] = await payer_balances(db, header["id"], header["total_amount"])
+    header["payments"] = await rows(db, """
+        SELECT payment_date AS at_time,receipt_number AS document_number,payment_method::text AS method,
+               amount,coalesce(ipd_payer,'SELF_PAY') AS payer,0 AS credit,'PAYMENT' AS kind
+          FROM public.payments WHERE hospital_id=:hid AND bill_id=:bid AND NOT is_deleted
+        UNION ALL
+        SELECT r.refunded_at,r.credit_note_number,r.refund_method::text,r.amount,
+               coalesce(p.ipd_payer,'SELF_PAY'),r.credit_amount,'REFUND'
+          FROM public.bill_refunds r JOIN public.payments p
+            ON (p.hospital_id,p.bill_id,p.id)=(r.hospital_id,r.bill_id,r.payment_id)
+          WHERE r.hospital_id=:hid AND r.bill_id=:bid
+        ORDER BY at_time,document_number
+    """, hid=hid, bid=bid)
+    header["settlement"] = settlement_summary(header)
     return header
+
+
+def settlement_summary(bill: dict) -> dict:
+    zero = Decimal(0)
+    held = bill["advance_balance"]
+    due = sum((p["balance_due"] for p in bill["payers"]), zero)
+    received = sum((p["paid"] for p in bill["payers"]), zero)
+    applied = sum((m["amount"] for m in bill["movements"] if m["kind"] == "APPLY"), zero)
+    returned = sum((m["amount"] for m in bill["movements"] if m["kind"] == "REFUND"), zero)
+    deposits = sum((a["amount"] for a in bill["advances"]), zero)
+    direct = sum(((-1 if p["kind"] == "REFUND" else 1) * p["amount"]
+                  for p in bill["payments"] if p["method"] != "ADVANCE"), zero)
+    checks = []
+    if bill["payment_status"] == "CANCELLED" or not bill["payers"] or (
+        received + due != bill["total_amount"] or direct + applied != received
+        or deposits != held + applied + returned or any(a["available"] < 0 for a in bill["advances"])
+    ):
+        checks.append("Review invoice and ledger differences")
+    if any(i["ipd_unpriced"] for i in bill["items"]):
+        checks.append("Price all charges")
+    if not bill["billing_stopped_at"]:
+        checks.append("Post final stay charges when treatment ends")
+    if due:
+        checks.append("Apply available self-pay credit or collect payer balances")
+    if held:
+        checks.append("Reconcile remaining advances")
+    return {"ready": not checks, "steps": checks, "due": due, "direct": direct,
+            "applied": applied, "returned": returned, "deposits": deposits, "received": received}
 
 
 async def payer_balances(db: AsyncSession, bid: Any, total: Decimal) -> list[dict]:
@@ -417,6 +510,134 @@ async def payer_balances(db: AsyncSession, bid: Any, total: Decimal) -> list[dic
 
 async def refresh_bill(db: AsyncSession, aid: Any):
     await run(db, "SELECT public.ipd_refresh_bill(:aid)", aid=aid)
+
+
+async def collect_advance(db: AsyncSession, user: dict, aid: Any, data: ipd.Advance) -> dict:
+    hid = user["hospital_id"]
+    case = await lock_case(db, hid, aid, open_billing=True)
+    # Serialize the hospital's independent ADV series, including retries across admissions.
+    await run(db, "SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))", key=f"advance:{hid}")
+    digest = hash_field(data.reference) if data.reference else None
+    details = {"name": data.depositor_name, "relation": data.relationship,
+               "phone": mask_identifier(data.mobile) if data.mobile else None}
+    existing = await rows(db, """
+        SELECT receipt_cipher,admission_id,amount,method,depositor,reference_hash,received_by,receipt_number
+        FROM public.ipd_advances WHERE hospital_id=:hid AND request_id=:rid
+    """, hid=hid, rid=data.request_id)
+    if existing:
+        row = existing[0]
+        saved = json.loads(decrypt_field(row["receipt_cipher"])) if row["receipt_cipher"] else {}
+        if (saved.get("depositor") != details or str(row["admission_id"]) != str(aid) or str(row["received_by"]) != str(user["user_id"])
+                or row["amount"] != data.amount or row["method"] != data.method
+                or row["depositor"] != data.depositor or row["reference_hash"] != digest):
+            raise HTTPException(409, "Advance request already used. Review the receipt history.")
+        return {"receipt_number": row["receipt_number"]}
+    prefix = await db.scalar(text("""
+        SELECT 'ADV-' || to_char(statement_timestamp() AT TIME ZONE 'Asia/Kolkata','YYYYMMDD') || '-'
+    """))
+    seq = await db.scalar(text("""
+        SELECT count(*)+1 FROM public.ipd_advances WHERE hospital_id=:hid AND receipt_number LIKE :pattern
+    """), {"hid": hid, "pattern": prefix + "%"})
+    number = f"{prefix}{seq:04d}"
+    meta = await one(db, """
+        SELECT h.name AS hospital,concat_ws(' | ',h.invoice_address,h.invoice_phone,h.invoice_email) AS contact,
+               w.name AS ward,b.bed_number,u.full_name AS cashier
+        FROM public.hospitals h JOIN public.users u ON u.hospital_id=h.id
+        JOIN public.beds b ON b.hospital_id=h.id JOIN public.wards w ON w.id=b.ward_id AND w.hospital_id=h.id
+        WHERE h.id=:hid AND b.id=:bed AND u.id=:uid
+    """, "Admission details unavailable", hid=hid, bed=case["bed_id"], uid=user["user_id"])
+    patient = await admission_identity(db, hid, aid)
+    meta.update(depositor=details, patient=patient["full_name"], uhid=patient["registration_number"])
+    inserted = await db.scalar(text("""
+        INSERT INTO public.ipd_advances(hospital_id,admission_id,request_id,received_by,
+          receipt_number,amount,method,depositor,reference_cipher,reference_hash,receipt_cipher)
+        VALUES(:hid,:aid,:rid,:uid,:num,:amount,:method,:who,:cipher,:digest,:snapshot)
+        ON CONFLICT DO NOTHING RETURNING receipt_number
+    """), {"hid": hid, "aid": aid, "rid": data.request_id, "uid": user["user_id"],
+           "snapshot": encrypt_field(json.dumps(meta)), "num": number, "amount": data.amount, "method": data.method, "who": data.depositor,
+           "cipher": encrypt_field(data.reference) if data.reference else None, "digest": digest})
+    if not inserted:
+        raise HTTPException(409, "Duplicate advance reference. Review the receipt history.")
+    await audit(db, user, "IPDAdvance", data.request_id, AuditAction.CREATE)
+    return {"receipt_number": number}
+
+
+async def move_advance(db: AsyncSession, user: dict, aid: Any, number: str, data: ipd.AdvanceMovement):
+    hid = user["hospital_id"]
+    case = await lock_case(db, hid, aid)
+    evidence = data.reason
+    if data.kind == "REFUND":
+        if user["role"] not in {"SUPER_ADMIN", "HOSPITAL_ADMIN"}:
+            raise HTTPException(403, "Administrator required")
+        if not data.reason or not data.funds_returned:
+            raise HTTPException(422, "Provide a reason and confirm funds were returned")
+        evidence = json.dumps({"reason": data.reason, "returned": True, "override": data.override,
+                               "justification": data.justification})
+    receipt = await one(db, """
+        SELECT request_id,amount FROM public.ipd_advances
+        WHERE hospital_id=:hid AND admission_id=:aid AND receipt_number=:num
+    """, "Advance not found", hid=hid, aid=aid, num=number)
+    prior = await rows(db, """
+        SELECT * FROM public.ipd_advance_movements WHERE hospital_id=:hid AND request_id=:rid
+    """, hid=hid, rid=data.request_id)
+    if prior:
+        row = prior[0]
+        reason = decrypt_field(row["reason_cipher"]) if row["reason_cipher"] else None
+        if (row["advance_id"] != receipt["request_id"] or row["amount"] != data.amount
+                or row["kind"] != data.kind or str(row["actor_id"]) != str(user["user_id"])
+                or reason != evidence):
+            raise HTTPException(409, "Request already used with different details")
+        return {"document_number": row["document_number"]}
+    used = await db.scalar(text("""
+        SELECT coalesce(sum(amount),0) FROM public.ipd_advance_movements
+        WHERE hospital_id=:hid AND advance_id=:adv
+    """), {"hid": hid, "adv": receipt["request_id"]})
+    if data.amount > receipt["amount"] - used:
+        raise HTTPException(409, "Amount exceeds remaining advance")
+    if data.kind == "APPLY":
+        payment = await billing_service.record_payment(db, PaymentCreate(
+            bill_id=case["bill_id"], amount=data.amount, payment_method=PaymentMethod.ADVANCE, transaction_reference=None,
+            payer=Payer.SELF_PAY, notes=f"Applied from {number}"
+        ), user["user_id"], from_advance=True)
+        document = payment.receipt_number
+    else:
+        await run(db, "SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))", key=f"advance:{hid}")
+        await run(db, "SELECT id FROM public.bills WHERE id=:bid AND hospital_id=:hid FOR UPDATE",
+                  bid=case["bill_id"], hid=hid)
+        view = await ledger(db, hid, aid)
+        due = sum(p["balance_due"] for p in view["payers"])
+        excess = view["advance_balance"] - due - view["estimated_unposted_stay"]
+        if view["billing_stopped_at"]:
+            if data.amount > excess:
+                raise HTTPException(409, "Reserve posted dues. Refresh and apply credit before refunding.")
+        elif (data.amount > excess or data.amount == receipt["amount"]-used
+              or any(i["ipd_unpriced"] for i in view["items"])) and (
+                  not data.override or not data.justification):
+            raise HTTPException(409, "Refresh balances. This refund requires explicit override and justification.")
+        seq = await db.scalar(text("""
+            SELECT count(*)+1 FROM public.ipd_advance_movements WHERE hospital_id=:hid AND kind='REFUND'
+        """), {"hid": hid})
+        document = f"ARF-{seq:08d}"
+    saved = await db.scalar(text("""
+        INSERT INTO public.ipd_advance_movements(hospital_id,request_id,advance_id,actor_id,kind,
+            amount,document_number,reason_cipher)
+        VALUES(:hid,:rid,:adv,:actor,:kind,:amount,:num,:reason)
+        ON CONFLICT DO NOTHING RETURNING document_number
+    """), {"hid": hid, "rid": data.request_id, "adv": receipt["request_id"], "actor": user["user_id"],
+           "kind": data.kind, "amount": data.amount, "num": document,
+           "reason": encrypt_field(evidence) if evidence else None})
+    if not saved:
+        raise HTTPException(409, "Advance movement already recorded")
+    await audit(db, user, "IPDAdvanceMovement", data.request_id, AuditAction.CREATE)
+    return {"document_number": document}
+
+
+async def has_credit(db: AsyncSession, hid: str, aid: Any) -> bool:
+    return bool(await db.scalar(text("""
+        SELECT EXISTS(SELECT FROM public.ipd_advances a WHERE hospital_id=:hid AND admission_id=:aid
+          AND amount > coalesce((SELECT sum(m.amount) FROM public.ipd_advance_movements m
+          WHERE (m.hospital_id,m.advance_id)=(a.hospital_id,a.request_id)),0))
+    """), {"hid": hid, "aid": aid}))
 
 
 async def record_payment(db: AsyncSession, user: dict, aid: Any, data: ipd.PayerPayment) -> dict:
@@ -926,8 +1147,10 @@ async def discharge_draft(db: AsyncSession, hid: str, aid: Any):
     }
 
 
-async def settle_stay(db: AsyncSession, user: dict, aid: Any):
+async def settle_stay(db: AsyncSession, user: dict, aid: Any, *, post_only: bool = False):
     case = await lock_case(db, user["hospital_id"], aid)
+    if not post_only and await has_credit(db, user["hospital_id"], aid):
+        raise HTTPException(409, "Resolve remaining advances before settlement")
     if case["billing_stopped_at"] is not None:
         return {"id": aid}
     if await db.scalar(
@@ -990,16 +1213,12 @@ async def finalize_discharge(db: AsyncSession, user: dict, aid: Any, data: ipd.D
         WHERE a.hospital_id=:hid AND a.id=:aid FOR UPDATE OF e
     """, hid=hid, aid=aid)
     case = await lock_case(db, hid, aid)
+    if await has_credit(db, hid, aid):
+        raise HTTPException(409, "Resolve remaining advances before discharge")
     if case["billing_stopped_at"] is None:
         raise HTTPException(409, "Close inpatient billing before completing discharge")
-    bill = await one(
-        db,
-        "SELECT total_amount FROM public.bills WHERE id=:id",
-        "Bill not found",
-        id=case["bill_id"],
-    )
-    payers = await payer_balances(db, case["bill_id"], bill["total_amount"])
-    if not payers or any(item["paid"] < item["allocated"] for item in payers):
+    bill = await ledger(db, hid, aid)
+    if not bill["settlement"]["ready"]:
         raise HTTPException(409, "Clear every payer balance before completing discharge")
     template = await one(
         db,

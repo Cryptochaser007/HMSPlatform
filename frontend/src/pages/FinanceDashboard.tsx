@@ -26,6 +26,8 @@ type Report = {
   cohort_paid: number;
   gross_billed: number;
   net_collections: number;
+  net_funds:number;
+  advances:{method:string;opening:number;received:number;applied:number;refunded:number;closing:number}[];
   pending_receivables: number;
   discounts: number;
   arpp: number;
@@ -118,7 +120,8 @@ export default function FinanceDashboard() {
             ))}
           </div>
           <p className="text-sm text-slate-600">
-            Collections use payment and refund dates. Billed amounts after adjustments, current dues and
+            {report.advances?.length>0 && <strong className="block">Net funds including deposits and returns {cash(report.net_funds)} / Held advances at period end {cash(report.advances.reduce((n,a)=>n+Number(a.closing),0))}</strong>}
+            Collections exclude advance applications and use payment and refund dates. Billed amounts after adjustments, current dues and
             collection rate use invoices issued in this period, excluding cancellations. Billed per patient uses {report.patient_count} distinct patients. Collection rate uses {cash(report.cohort_paid)} collected against those invoices.
           </p>
           <section className="clinical-panel p-4">

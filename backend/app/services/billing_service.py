@@ -348,22 +348,33 @@ class BillingService:
         }
 
     async def estimate_open_stay(self, db: AsyncSession, bill_id) -> Decimal:
-        return await db.scalar(text("""
-            SELECT coalesce(sum(a.total),0) FROM public.ipd_cases c
+        lines = await self.open_stay_lines(db, bill_id)
+        return sum((line["total"] for line in lines), ZERO)
+
+    async def open_stay_lines(self, db: AsyncSession, bill_id, as_of: datetime | None = None) -> list[dict]:
+        result = await db.execute(text("""
+            SELECT rate.code, a.base, coverage.included,
+              CASE WHEN coverage.included THEN 0 ELSE a.tax END AS gst,
+              CASE WHEN coverage.included THEN 0 ELSE a.total END AS total
+            FROM public.ipd_cases c
             JOIN public.ipd_bed_stays s USING(hospital_id,admission_id)
             CROSS JOIN LATERAL (VALUES ('BED_CHARGE',s.bed_daily),('NURSING',s.nursing_daily))
                 AS rate(code,daily)
             LEFT JOIN public.service_tariffs t ON t.hospital_id=s.hospital_id
                 AND t.service_code=rate.code AND t.is_active
             CROSS JOIN LATERAL public.rcm_line_amounts(1,
-              round(rate.daily*greatest(extract(epoch FROM statement_timestamp()-s.started_at),0)/86400,2),
+              round(rate.daily*greatest(extract(epoch FROM
+                coalesce(CAST(:clock AS timestamptz),statement_timestamp())-s.started_at),0)/86400,2),
               0,coalesce(t.gst_percentage,0),false) a
-            WHERE c.hospital_id=public.hms_current_hospital_id() AND c.bill_id=:bid AND s.ended_at IS NULL
-              AND NOT EXISTS (SELECT 1 FROM public.ipd_case_packages cp JOIN public.package_inclusions pi
+            CROSS JOIN LATERAL (SELECT EXISTS (
+                SELECT 1 FROM public.ipd_case_packages cp JOIN public.package_inclusions pi
                 ON (pi.hospital_id,pi.package_id)=(cp.hospital_id,cp.package_id)
                 WHERE (cp.hospital_id,cp.admission_id)=(s.hospital_id,s.admission_id)
-                  AND pi.charge_code=rate.code)
-        """), {"bid": bill_id}) or ZERO
+                  AND pi.charge_code=rate.code) AS included) coverage
+            WHERE c.hospital_id=public.hms_current_hospital_id() AND c.bill_id=:bid AND s.ended_at IS NULL
+            ORDER BY rate.code
+        """), {"bid": bill_id, "clock": as_of})
+        return [dict(row) for row in result.mappings()]
 
     @staticmethod
     def present_payment(payment: Payment) -> PaymentResponse:
@@ -536,7 +547,10 @@ class BillingService:
 
     async def record_payment(
         self, db: AsyncSession, data: PaymentCreate, received_by: str, *, idempotency_key: str | None = None,
+        from_advance: bool = False,
     ) -> Payment:
+        if (data.payment_method == PaymentMethod.ADVANCE) != from_advance:
+            raise HTTPException(422, "Apply credit through the IPD advance ledger")
         bill = await self.get_bill(db, str(data.bill_id), for_update=True)
         payment_id = str(data.payment_id or uuid4())
         digest = None
@@ -585,6 +599,8 @@ class BillingService:
         payment = next((p for p in bill.payments if p.id == str(data.payment_id)), None)
         if payment is None:
             raise HTTPException(404, "Receipt not found on this bill")
+        if data.refund_method == PaymentMethod.ADVANCE or payment.payment_method == PaymentMethod.ADVANCE:
+            raise HTTPException(409, "An advance application cannot be refunded as a cash payment")
         key = data.refund_id or uuid4()
         credit = data.amount if data.issue_credit else ZERO
         prior = (await db.execute(text("""
@@ -762,7 +778,7 @@ class BillingService:
               coalesce(sum(total_amount) FILTER (WHERE payment_status='CANCELLED'),0) AS total_cancelled,
               (
                 SELECT coalesce(sum(amount),0) FROM public.payments
-                WHERE hospital_id=public.hms_current_hospital_id() AND payment_date>=:start AND payment_date<:end AND NOT is_deleted
+                WHERE hospital_id=public.hms_current_hospital_id() AND payment_date>=:start AND payment_date<:end AND NOT is_deleted AND payment_method::text <> 'ADVANCE'
               ) - (
                 SELECT coalesce(sum(amount),0) FROM public.bill_refunds
                 WHERE hospital_id=public.hms_current_hospital_id() AND refunded_at>=:start AND refunded_at<:end

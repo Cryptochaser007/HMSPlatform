@@ -50,6 +50,7 @@ class BillItemType(str, enum.Enum):
 
 
 class PaymentMethod(str, enum.Enum):
+    ADVANCE = "ADVANCE"
     CASH = "CASH"
     CARD = "CARD"
     UPI = "UPI"

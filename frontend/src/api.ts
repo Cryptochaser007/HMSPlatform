@@ -58,6 +58,25 @@ export const registrationApi = {
 };
 
 export const ipdApi = {
+  async statement(id:string) {
+    const response=await api.get<Blob>('/ipd/bills/'+encodeURIComponent(id)+'/statement/pdf',{responseType:'blob'});
+    if (await response.data.slice(0,5).text()!=='%PDF-') throw new Error('Invalid statement');
+    const link=document.createElement('a');
+    const url=URL.createObjectURL(response.data);
+    link.href=url;
+    link.download='ipd-statement.pdf';
+    link.click();
+    window.setTimeout(()=>URL.revokeObjectURL(url),30000);
+  },
+  async advanceReceipt(path: string, number: string, resource='advances') {
+    const response = await api.get<Blob>('/ipd'+path+'/'+resource+'/'+encodeURIComponent(number)+'/pdf',{responseType:'blob'});
+    const href = URL.createObjectURL(response.data);
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = number+'.pdf';
+    link.click();
+    window.setTimeout(()=>URL.revokeObjectURL(href),30000);
+  },
   async read<T>(path: string, params?: object): Promise<T> {
     return (await api.get<T>('/ipd' + path, { params })).data;
   },
