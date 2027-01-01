@@ -27,7 +27,7 @@ const dist=path.resolve(process.argv[2]||'dist');
       if(key==='/auth/me')return send({id:'desk',hospital_id:'trial',role:'FRONT_DESK',full_name:'Synthetic Desk',is_active:true});
       if(key==='/abdm/status')return send({integration_enabled:false});
       if(key==='/patients/search'){
-        const items=req.postDataJSON().query==='9990001122'?people:[];
+        const items=['9990001122','Synthetic'].includes(req.postDataJSON().query)?people:[];
         return send({items,page:1,total:items.length,page_size:20});
       }
       if(key==='/encounters/assignable-doctors')return send([doctor]);
@@ -48,6 +48,8 @@ const dist=path.resolve(process.argv[2]||'dist');
       return route.fulfill({status:404});
     });
     await page.goto(origin+'/patients');
+    await page.locator('#registry-search').fill('Synthetic');
+    await page.getByText(/2 matches/).waitFor();
     await page.locator('#registry-search').fill('9990001122');
     const button=name=>page.getByRole('button',{name,exact:true});
     await button('OPD check-in').nth(1).click();
@@ -67,6 +69,11 @@ const dist=path.resolve(process.argv[2]||'dist');
     await page.locator('#registry-search').fill('9990001133');
     await button('Register with this mobile').click();
     await page.locator('input[value="9990001133"]').waitFor();
-    console.log('PASS shared mobile, reprint recovery, appointment and registration prefill');
+    await page.getByLabel('No mobile available').check();
+    assert.ok(await page.locator('#registration-phone').isDisabled());
+    assert.equal(await page.locator('#registration-phone').inputValue(),'');
+    await page.getByLabel('No mobile available').uncheck();
+    assert.ok(await page.locator('#registration-phone').isEnabled());
+    console.log('PASS name, no mobile, shared mobile, reprint recovery, appointment and registration prefill');
   } finally {await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

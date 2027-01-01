@@ -293,3 +293,24 @@ async def test_generated_uhid_collision(auth_client, monkeypatch):
         response = await auth_client.post(BASE + "/", json=patient_data())
         assert response.status_code == 201
         assert response.json()["registration_number"] == expected
+
+
+async def test_explicit_no_mobile_registration_and_later_update(auth_client: AsyncClient):
+    data = patient_data(phone=None, last_name="Withoutmobile")
+    assert (await auth_client.post(BASE + "/", json=data)).status_code == 422
+    data["no_mobile"] = True
+    for invalid in ({"phone": "9876543210"}, {"notifications_enabled": True, "notification_channels": ["SMS"]}):
+        assert (await auth_client.post(BASE + "/", json={**data, **invalid})).status_code == 422
+    result = await auth_client.post(BASE + "/", json=data)
+    assert result.status_code == 201
+    record = result.json()
+    assert record["phone"] is None
+    for query in ("withoutmob", "Synthetic Withoutmobile", record["registration_number"]):
+        matches = (await auth_client.post(BASE + "/search", json={"query": query})).json()["items"]
+        assert [item["id"] for item in matches] == [record["id"]]
+    url = BASE + "/" + record["id"]
+    opt = {"notifications_enabled": True, "notification_channels": ["WHATSAPP"]}
+    assert (await auth_client.put(url, json=opt)).status_code == 422
+    assert (await auth_client.put(url, json={"phone": "9991234567"})).status_code == 200
+    matches = (await auth_client.post(BASE + "/search", json={"query": "9991234567"})).json()["items"]
+    assert any(item["id"] == record["id"] for item in matches)

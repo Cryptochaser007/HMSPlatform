@@ -104,7 +104,7 @@ function RegistryWorkspace({role}:{role:string}) {
         onDone={done} onWorking={setWorking}/>
     </>:<>
       <form role="search" onSubmit={e=>e.preventDefault()} className="clinical-surface flex flex-wrap items-end gap-3 p-4">
-        <label className="min-w-0 flex-1 text-sm font-medium" htmlFor="registry-search">Find a patient
+        <label className="min-w-0 flex-1 text-sm font-medium" htmlFor="registry-search">Find a patient by name, mobile number or UHID
           <input id="registry-search" className="clinical-field w-full tabular-nums" type="search" value={query} maxLength={150}
             placeholder={abdmEnabled?'UHID, name, mobile, or ABHA':'UHID, name, or mobile number'}
             onChange={e=>{setResult(null);setLoading(true);setQuery(e.target.value);setPage(1);focus.clear();}}/>
@@ -118,7 +118,11 @@ function RegistryWorkspace({role}:{role:string}) {
         {loading?<Skeleton label="Loading patient records" rows={4}/>:!error&&(!result?.items.length?
           <EmptyState title={query?'No matching patients':'No patients registered'}>{query?'Try a different name, UHID, or mobile number.':'Use Register Patient to start a new record.'}
             {quick&&mobile&&<button type="button" className="clinical-primary ml-2" onClick={()=>{setNotice(null);setMode('register');}}>Register with this mobile</button>}</EmptyState>:
-          <div className="overflow-x-auto"><table aria-label="Patient registry" className="clinical-table clinical-table-stack w-full">
+          <div className="overflow-x-auto">
+            {query.trim() && result.total>1 && <p className="bg-amber-50 px-4 py-3 text-sm text-amber-950" role="status">
+              {result.total} matches. Confirm date of birth and UHID before choosing a patient.
+            </p>}
+            <table aria-label="Patient registry" className="clinical-table clinical-table-stack w-full">
             <thead><tr className="bg-slate-50 text-xs font-semibold text-slate-700">
               {['UHID','Patient','Date of birth','Mobile',...(abdmEnabled?['ABHA']:[]),'Actions'].map(label=><th key={label} scope="col" className="px-3 py-3 text-left">{label}</th>)}
             </tr></thead>
@@ -129,7 +133,7 @@ function RegistryWorkspace({role}:{role:string}) {
                 {patient.is_dialysis_patient&&<StatusPill tone="info">Dialysis</StatusPill>}</td>
               <td data-label="Date of birth" className="p-3 text-xs tabular-nums">{shortDate.format(new Date(patient.date_of_birth+'T00:00:00Z'))}
                 {patient.date_of_birth_estimated&&<small className="block">Estimated</small>}</td>
-              <td data-label="Mobile" className="p-3 text-sm tabular-nums">{patient.phone}</td>
+              <td data-label="Mobile" className="p-3 text-sm tabular-nums">{patient.phone || 'No mobile'}</td>
               {abdmEnabled&&<td data-label="ABHA" className="p-3 font-mono text-xs">{patient.abha_id?masked(patient.abha_id):'—'}</td>}
               <td data-label="Actions" className="p-3"><div className="flex flex-wrap gap-1">
                 <Link id={'view-'+patient.id} className="clinical-primary" to={'/patients/'+encodeURIComponent(patient.id)}

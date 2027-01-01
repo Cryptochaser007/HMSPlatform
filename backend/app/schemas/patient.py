@@ -178,7 +178,7 @@ class PatientCreate(PatientBase):
     first_name: Text
     last_name: Text
     gender: Gender
-    phone: Mobile
+    no_mobile: StrictBool = False
     state: Place
     district: Place
     country: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] = "India"
@@ -189,6 +189,10 @@ class PatientCreate(PatientBase):
 
     @model_validator(mode="after")
     def require_registration_details(self) -> Self:
+        if self.no_mobile == bool(self.phone):
+            raise ValueError("Enter a mobile number or confirm no mobile is available")
+        if self.no_mobile and set(self.notification_channels or []) & {"SMS", "WHATSAPP"}:
+            raise ValueError("Mobile notifications require a mobile number")
         if not self.privacy_consent:
             raise ValueError("Confirm the registration privacy notice before saving")
         if self.date_of_birth is None:
@@ -227,7 +231,7 @@ class PatientSummary(BaseModel):
     date_of_birth: date
     date_of_birth_estimated: bool = False
     gender: str
-    phone: str
+    phone: str | None = None
     email: str | None = None
     city: str | None = None
     state: str | None = None

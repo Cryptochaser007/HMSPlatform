@@ -275,7 +275,7 @@ async def test_front_desk_concurrent_counter_check_in():
         await invite(admin, desk, "FRONT_DESK")
         patient = await call(desk, "POST", "/api/v1/patients/", {
             "first_name": "Synthetic", "last_name": "Counter", "gender": "MALE",
-            "date_of_birth": "1990-01-01", "phone": "9990001133",
+            "date_of_birth": "1990-01-01", "no_mobile": True,
             "state": "Maharashtra", "district": "Mumbai", "privacy_consent": True,
         }, 201)
         path = "/api/v1/encounters/"

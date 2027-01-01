@@ -99,6 +99,9 @@ export function PatientRegistration({ quickCounter, initialPhone, patient, abdmE
   const today=[dateFields.year,dateFields.month,dateFields.day].join('-');
   const [draft,setDraft]=useState<Draft>(()=>initialPhone && !patient
     ? {...initial(patient,today), phone:initialPhone} : initial(patient,today));
+  const [noMobile,setNoMobile]=useState(Boolean(patient && !patient.phone));
+  const [review,setReview]=useState<{key:string;matches:RegisteredPatient[];total:number;confirmed:boolean}>();
+  const identity=JSON.stringify([draft.first_name,draft.middle_name,draft.last_name,draft.date_of_birth]);
   const [active,setActive]=useState(0);
   const [errors,setErrors]=useState<Draft>({});
   const [notice,setNotice]=useState('');
@@ -145,6 +148,10 @@ export function PatientRegistration({ quickCounter, initialPhone, patient, abdmE
     }
     if(draft.age) data.age=Number(draft.age);
     if(!patient) data.privacy_consent=consent;
+    if(noMobile){
+      delete data.phone;
+      if(!patient)data.no_mobile=true;
+    }
     if(abdmEnabled&&shareId&&!patient){
       for(const [key] of abha)data[key]=trim(key);
       data.share_profile_id=shareId;
@@ -158,7 +165,7 @@ export function PatientRegistration({ quickCounter, initialPhone, patient, abdmE
   function check(){
     const invalid:Draft={};
     for(const key of ['first_name','last_name','gender','phone','country','state','district'])
-      if(!draft[key]?.trim())invalid[key]='This field is required.';
+      if(!(key==='phone'&&noMobile)&&!draft[key]?.trim())invalid[key]='This field is required.';
     if(!draft.date_of_birth)invalid.date_of_birth='Enter a date of birth or valid age.';
     else if(draft.date_of_birth>today || draft.date_of_birth<fromAge(130,'YEARS',today))invalid.date_of_birth='Enter a date within the last 130 years.';
     for(const key of ['phone','guarantor_info.phone','emergency_contact_phone','emergency_details.alternate_phone'])
@@ -189,7 +196,14 @@ export function PatientRegistration({ quickCounter, initialPhone, patient, abdmE
     }
     setBusy(true);onWorking(true);setNotice('');
     try{
-      if(patient && !await auth.verifySession())return;
+      if((patient || noMobile) && !await auth.verifySession())return;
+      if(!patient && noMobile && !saved && !(review?.key===identity && review.confirmed)){
+        const found=await registrationApi.search(draft.first_name.trim()+' '+draft.last_name.trim(),1);
+        if(found.total){
+          setReview({key:identity,matches:found.items,total:found.total,confirmed:false});
+          return;
+        }
+      }
       const record=saved??{patient:await registrationApi.save(collect(),patient?.id),
         opd:(event.nativeEvent as SubmitEvent).submitter?.getAttribute('value')==='opd'};
       if(patient && record.patient.id!==patient.id){
@@ -211,16 +225,27 @@ export function PatientRegistration({ quickCounter, initialPhone, patient, abdmE
     const [field,label,type,max]=spec;
     const key=group?group+'.'+field:field,error=errors[key],id='registration-'+key;
     const common={id,value:draft[key]||'',className:inputClass,'aria-invalid':Boolean(error),
-      'aria-describedby':error?id+'-error':undefined,required:label.endsWith('*')};
+      'aria-describedby':error?id+'-error':undefined,required:label.endsWith('*') && !(key==='phone'&&noMobile)};
     return <div key={key} className="min-w-0">
-      <label htmlFor={id} className="text-sm font-medium text-slate-800">{label}</label>
+      <label htmlFor={id} className="text-sm font-medium text-slate-800">{key==='phone'&&noMobile?'Mobile number':label}</label>
       {Array.isArray(type)?<select {...common} onChange={e=>update(key,e.target.value)}>
         <option value="" disabled={key==='membership_scheme'}>Select {label.replace(' *','').toLowerCase()}</option>
         {type.map(option=><option key={option} disabled={key==='membership_scheme' && (
           (option===schemes[1]&&!seniorEligible)||(option===schemes[2]&&!admin)
         )}>{option}</option>)}
-      </select>:<input {...common} type={type||'text'} maxLength={max??255} onChange={e=>update(key,e.target.value)}
+      </select>:<input {...common} disabled={key==='phone'&&noMobile} type={type||'text'} maxLength={max??255} onChange={e=>update(key,e.target.value)}
         inputMode={type==='tel'?'numeric':undefined} min={type==='number'?0:undefined} step={type==='number'?'0.01':undefined}/>}
+      {key==='phone'&&!patient?.phone&&<label className="mt-2 flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={noMobile} onChange={e=>{
+          setNoMobile(e.target.checked);setReview(undefined);
+          if(e.target.checked){
+            update('phone','');
+            setChosen(chosen.filter(c=>c==='EMAIL'));
+            if(!chosen.includes('EMAIL'))setNotify(false);
+          }
+        }}/> No mobile available
+      </label>}
+      {key==='phone'&&noMobile&&<p className="mt-1 text-xs text-slate-600">Use the UHID or name for future visits. A mobile can be added later.</p>}
       {key==='membership_scheme'&&<div className="mt-2 space-y-2 text-sm text-slate-600">
         {!seniorEligible&&<p>Senior discount requires an exact date of birth and age 60 or older.</p>}
         {!admin&&<p>Only a hospital administrator can approve the staff discount.</p>}
@@ -255,6 +280,15 @@ export function PatientRegistration({ quickCounter, initialPhone, patient, abdmE
           {tabErrors.has(index)&&<span className="ml-1 text-rose-700" aria-label="has errors">●</span>}
         </button>)}
       </div>
+      {noMobile && review?.key===identity && !saved && <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
+        <strong>{review.total} possible name matches. Check before creating a new UHID.</strong>
+        <ul className="my-2 max-h-36 overflow-auto">{review.matches.map(m=><li key={m.id}>
+          {[m.first_name,m.middle_name,m.last_name].filter(Boolean).join(' ')} · {m.date_of_birth} · {m.registration_number}
+        </li>)}</ul>
+        <p>Use Search Patient to reopen an existing record{review.total>review.matches.length?' or see all matches':''}.</p>
+        <label className="mt-2 flex items-center gap-2"><input type="checkbox" checked={review.confirmed}
+          onChange={e=>setReview({...review,confirmed:e.target.checked})}/> I checked the matches and this is a different patient.</label>
+      </div>}
       <div className="flex flex-wrap gap-2">
         {patient&&onCancel&&!saved&&<button type="button" className="clinical-button" disabled={busy} onClick={onCancel}>Cancel</button>}
         {canIssueToken&&!patient&&!saved&&<button type="submit" value="opd" className="clinical-button" disabled={busy}>{quickCounter?'Register & continue to OPD':'Save & create OPD visit'}</button>}
@@ -274,7 +308,7 @@ export function PatientRegistration({ quickCounter, initialPhone, patient, abdmE
       setDraft({...initial(undefined,today),...values,...(values.date_of_birth?{age:fromDob(values.date_of_birth,'YEARS',today)}:{})});
       setConsent(false); setEstimated(false); setPhoto(null); setApproved(false); setStaffCode(""); setNotify(false); setChosen([]);
       setDialysis(false); setSameAddress(false); setErrors({});
-      setShareId(match.share_profile_id);setActive(0);setNotice('Shared fields added. Review them with the patient.');
+      setNoMobile(false);setReview(undefined);setShareId(match.share_profile_id);setActive(0);setNotice('Shared fields added. Review them with the patient.');
     }}/>}
     <section role="tabpanel" id={'registration-panel-'+active} aria-labelledby={'registration-tab-'+active} className="clinical-surface p-4 sm:p-6">
       {active===0&&<div className="grid gap-5 lg:grid-cols-2">
@@ -308,7 +342,7 @@ export function PatientRegistration({ quickCounter, initialPhone, patient, abdmE
           <div className="rounded-lg bg-slate-50 p-3 sm:col-span-2">
             <label className="flex min-h-10 items-center gap-2 text-sm"><input type="checkbox" checked={notify} aria-invalid={Boolean(errors.notifications)} onChange={e=>setNotify(e.target.checked)}/>Opt in to patient notifications</label>
             {notify&&<div className="flex flex-wrap gap-3">{channels.map(channel=><label key={channel} className="flex min-h-9 items-center gap-2 text-sm">
-              <input type="checkbox" checked={chosen.includes(channel)} onChange={e=>setChosen(current=>e.target.checked?[...current,channel]:current.filter(choice=>choice!==channel))}/>{channel==='WHATSAPP'?'WhatsApp':channel==='EMAIL'?'Email':'SMS'}
+              <input type="checkbox" disabled={noMobile&&channel!=='EMAIL'} checked={chosen.includes(channel)} onChange={e=>setChosen(current=>e.target.checked?[...current,channel]:current.filter(choice=>choice!==channel))}/>{channel==='WHATSAPP'?'WhatsApp':channel==='EMAIL'?'Email':'SMS'}
             </label>)}</div>}
             {errors.notifications&&<small className="text-rose-700">{errors.notifications}</small>}
           </div>
