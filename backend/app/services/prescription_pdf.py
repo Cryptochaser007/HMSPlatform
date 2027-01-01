@@ -33,6 +33,7 @@ from app.models.encounter import Encounter
 from app.models.patient import Patient
 from app.models.tenant import Hospital
 from app.models.user import User
+from app.services.letterhead import banner, demographics, header_for
 from app.services.rx_allergy import TENANT
 
 PageSize = Literal["A4", "A5"]
@@ -87,13 +88,15 @@ async def render_prescription(db: AsyncSession, rx_id: str, page_size: PageSize)
         _render, page_size, str(hospital.name), doctor.full_name, registration, registry.hpr_id if registry else None,
         f"{patient.first_name} {patient.last_name}".strip(), str(patient.registration_number), abha,
         issue_date.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y"), context, rx.items, rx.notes,
+        await header_for(db, hospital.id),
+        demographics(patient.date_of_birth, patient.gender, issue_date.astimezone(ZoneInfo("Asia/Kolkata")).date()),
     )
 
 
 def _render(
     page_size: PageSize, hospital: str, doctor: str, registration: str | None, hpr: str | None,
     patient: str, uhid: str, abha: str | None, issue_date: str, clinical: dict, items: list[Any],
-    notes: str | None,
+    notes: str | None, header: bytes | None = None, details: str = "",
 ) -> bytes:
     buffer = BytesIO()
     compact = page_size == "A5"
@@ -129,6 +132,8 @@ def _render(
     registration_id = uhid.strip()
     display_uhid = registration_id if registration_id.upper().startswith("UHID") else f"UHID {registration_id}"
     identity_patient = [para("Patient", label), para(patient, bold), para(display_uhid)]
+    if details:
+        identity_patient.append(para(details))
     if abha:
         identity_patient.append(para(f"ABHA {abha}"))
     identity_prescriber = [para("Prescriber", label), para(doctor, bold)]
@@ -138,6 +143,7 @@ def _render(
         identity_prescriber.append(para(f"HPR ID {hpr}"))
 
     content: list[Flowable] = [
+        *banner(header, document),
         Table([[[para(hospital, bold), para("Clinical prescription", title)],
                 [para("Issued", issued_label), para(issue_date, issued_date)]]],
               colWidths=[content_width * .72, content_width * .28], hAlign="LEFT", style=TableStyle([
@@ -161,21 +167,42 @@ def _render(
     ]
 
     vitals = clinical.get("vitals") or {}
-    readings = [f"{label} {vitals[key]}{unit}" for key, label, unit in (
-        ("temperature", "Temp", " °C"), ("bp_systolic", "Systolic", " mmHg"),
-        ("bp_diastolic", "Diastolic", " mmHg"), ("pulse", "Pulse", " bpm"), ("spo2", "SpO2", "%"),
-        ("respiratory_rate", "Resp. rate", "/min"), ("weight", "Weight", " kg"), ("height", "Height", " cm"),
-    ) if vitals.get(key) is not None]
+    readings = []
+    systolic, diastolic = vitals.get("bp_systolic"), vitals.get("bp_diastolic")
+    if systolic is not None and diastolic is not None:
+        readings.append(("Blood pressure", f"{systolic}/{diastolic} mmHg"))
+    elif systolic is not None:
+        readings.append(("Systolic", f"{systolic} mmHg"))
+    elif diastolic is not None:
+        readings.append(("Diastolic", f"{diastolic} mmHg"))
+    readings.extend((name, f"{vitals[key]}{unit}") for key, name, unit in (
+        ("pulse", "Pulse", " bpm"), ("spo2", "SpO2", "%"), ("temperature", "Temperature", " °C"),
+        ("respiratory_rate", "Resp. rate", "/min"), ("weight", "Weight", " kg"),
+        ("height", "Height", " cm"), ("bmi", "BMI", ""),
+    ) if vitals.get(key) is not None)
     diagnosis = clinical.get("diagnosis")
     codes = ", ".join(clinical.get("icd10_codes") or [])
     if diagnosis or codes or readings:
         content.append(para("Clinical details", heading))
     if diagnosis:
-        content.extend([para("Diagnosis", label), para(diagnosis)])
+        content.extend([para("Diagnosis", label), para(diagnosis, bold)])
     if codes:
-        content.append(para(f"ICD-10 {codes}"))
+        content.append(para(f"ICD-10  {codes}", body))
     if readings:
-        content.extend([Spacer(1, 3), para("Vitals", label), para("  |  ".join(readings))])
+        columns = min(len(readings), 3 if compact else 4)
+        cells = [[para(name, label), Spacer(1, 2), para(value, bold)] for name, value in readings]
+        rows_of_vitals = [cells[i:i + columns] for i in range(0, len(cells), columns)]
+        rows_of_vitals[-1].extend([""] * (columns - len(rows_of_vitals[-1])))
+        content.extend([Spacer(1, 6), para("Vitals", label), Spacer(1, 3),
+                        Table(rows_of_vitals, colWidths=[content_width / columns] * columns, style=TableStyle([
+                            ("BACKGROUND", (0, 0), (-1, -1), light),
+                            ("INNERGRID", (0, 0), (-1, -1), 0.5, line),
+                            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                            ("TOPPADDING", (0, 0), (-1, -1), 6),
+                            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                        ]))])
 
     content.append(Spacer(1, 8 if compact else 12))
     rows = [[para("Medicines", bold), "", "", "", ""], [para(column, label) for column in (

@@ -1,7 +1,8 @@
 """Atomic self-service trial hospital onboarding."""
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field, SecretStr, StrictBool
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -14,6 +15,7 @@ from app.core.password_policy import validate_new_password
 from app.core.security import get_current_user, hash_password
 from app.models.tenant import Department, Hospital
 from app.models.user import User
+from app.services import letterhead
 from app.services.departments import (
     CATALOG,
     GENERAL_MEDICINE,
@@ -129,3 +131,40 @@ async def register_hospital(data: HospitalSignup, db: AsyncSession = Depends(get
         raise
     return {"hospital_id": hospital_id, "admin_id": admin_id, "abdm_env": "MOCK",
             "subscription_tier": "TRIAL", "message": "Hospital registered. Sign in with your administrator account."}
+
+
+@router.get("/document-header")
+async def document_header(response: Response, user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return letterhead.preview(await letterhead.header_for(db, user["hospital_id"]))
+
+
+@router.put("/document-header")
+@router.delete("/document-header")
+async def change_document_header(request: Request, response: Response, user: dict = Depends(get_current_user),
+                                 db: AsyncSession = Depends(get_db)):
+    if user["role"] not in {"HOSPITAL_ADMIN", "BILLING_CLERK", "FRONT_DESK"}:
+        raise HTTPException(403, "You cannot manage the hospital letterhead.")
+    image = None
+    if request.method == "PUT":
+        if request.headers.get("content-type") not in {"image/png", "image/jpeg"}:
+            raise HTTPException(415, "Choose a PNG or JPEG file.")
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > letterhead.MAX_BYTES:
+                raise HTTPException(413, "Choose a file up to 2 MB.")
+            raw.extend(chunk)
+        image = await run_in_threadpool(letterhead.normalize, bytes(raw))
+    hid = user["hospital_id"]
+    updated = await db.scalar(text("""
+        UPDATE public.hospitals SET document_header=:image
+        WHERE id=:hid AND id=public.hms_current_hospital_id() AND NOT is_deleted RETURNING id
+    """), {"image": image, "hid": hid})
+    if not updated:
+        raise HTTPException(404, "Hospital not found")
+    await (await get_audit_logger()).log(
+        db, user_id=user["user_id"], action=AuditAction.UPDATE, entity_type="DocumentHeader",
+        entity_id=hid, new_value={"configured": image is not None},
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return letterhead.preview(image)

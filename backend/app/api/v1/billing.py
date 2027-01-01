@@ -52,6 +52,7 @@ from app.schemas.ipd import SplitUpdate
 from app.services.billing_pdf import in_words, render_invoice
 from app.services.billing_service import billing_audit, billing_service
 from app.services.finance import IST, document_label, report
+from app.services.letterhead import header_for
 
 
 def billing_access(user=Depends(get_current_user)) -> None:
@@ -446,6 +447,7 @@ async def invoice_pdf(
     if credit_id and not credit:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Credit not found on this bill")
     context = await billing_service.invoice_context(db, bill)
+    context["header"] = await header_for(db, user["hospital_id"])
     filename = (
         credit["credit_note_number"]
         if credit

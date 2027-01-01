@@ -8,7 +8,7 @@ const pageTitles: Record<string, string> = {
   '/patients': 'Patient registry', '/staff': 'Doctors & staff', '/queue': 'OPD queue', '/appointments': 'Appointments & visits',
   '/emr': 'Doctor station', '/ipd': 'IPD Command Center', '/wards': 'Bed inventory',
   '/wards/setup': 'Ward setup', '/rbac': 'Access matrix', '/abha': 'ABHA care portal',
-  '/patient-portal': 'Patient portal', '/admin': 'Administration', '/billing': 'Billing', '/finance-dashboard':'Clinic finance',
+  '/patient-portal': 'Patient portal', '/admin': 'Administration', '/billing': 'Billing', '/document-header': 'Document header', '/finance-dashboard':'Clinic finance',
   '/pharmacy': 'Pharmacy', '/laboratory': 'Laboratory', '/radiology': 'Radiology',
 };
 

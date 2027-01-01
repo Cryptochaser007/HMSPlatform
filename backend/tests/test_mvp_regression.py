@@ -99,6 +99,14 @@ async def test_two_hospital_consultations_and_collections_without_abdm(monkeypat
     ):
         await tenant(admin_a)
         await tenant(admin_b)
+        from io import BytesIO
+
+        from PIL import Image
+
+        banner = BytesIO()
+        Image.new("RGB", (900, 155), "navy").save(banner, "PNG")
+        assert (await admin_a.put("/api/v1/tenants/document-header", content=banner.getvalue(),
+                                  headers={"Content-Type": "image/png"})).status_code == 200
         a = await invite(admin_a, doctor_a, "DOCTOR")
         b = await invite(admin_b, doctor_b, "DOCTOR")
         # Same synthetic demographics, service code and retry keys across hospitals.
@@ -125,7 +133,8 @@ async def test_two_hospital_consultations_and_collections_without_abdm(monkeypat
             assert completed["encounter"]["patient_id"] == patient["id"]
             assert await call(doctor, "POST", clinical + "/complete", payload) == completed
             pdf, = completed["prescription_pdf_urls"]
-            assert (await call(doctor, "GET", pdf)).content.startswith(b"%PDF")
+            rx = (await call(doctor, "GET", pdf)).content
+            assert rx.startswith(b"%PDF") and (b"/Subtype /Image" in rx) == (admin is admin_a)
             await call(outsider, "GET", pdf, status=404)
             bill, = (await call(admin, "GET", BILLING + "/bills?patient_id=" + patient["id"]))["items"]
             line, = bill["items"]
@@ -139,6 +148,9 @@ async def test_two_hospital_consultations_and_collections_without_abdm(monkeypat
             retry = await admin.post(url + "/payments", headers=headers, json=payment)
             assert first.status_code == retry.status_code == 201
             assert first.json()["id"] == retry.json()["id"]
+            for suffix in ("/pdf", "/pdf?receipt_id=" + first.json()["id"]):
+                document = (await call(admin, "GET", url + suffix)).content
+                assert (b"/Subtype /Image" in document) == (admin is admin_a)
             ledger = await call(admin, "GET", url + "/ledger")
             assert ledger["bill"]["payment_status"] == "PAID"
             assert Decimal(ledger["bill"]["balance_due"]) == 0
@@ -199,3 +211,37 @@ async def test_opd_waiting_day_boundary_and_isolation():
             await call(admin, "GET", base + "?waiting_scope=invalid", status=422)
         finally:
             await owner.close()
+
+
+async def test_hospital_document_header():
+    from io import BytesIO
+
+    from PIL import Image
+
+    transport = ASGITransport(app=app)
+    url = "/api/v1/tenants/document-header"
+    buf = BytesIO()
+    Image.new("RGB", (800, 140), "navy").save(buf, "JPEG")
+    headers = {"Content-Type": "image/jpeg"}
+    async with (
+        AsyncClient(transport=transport, base_url="http://test") as admin,
+        AsyncClient(transport=transport, base_url="http://test") as outsider,
+    ):
+        await tenant(admin)
+        await tenant(outsider)
+        assert (await call(admin, "GET", url))["image"] is None
+        saved = await admin.put(url, content=buf.getvalue(), headers=headers)
+        assert saved.status_code == 200 and saved.json()["image"].startswith("data:image/png;base64,")
+        assert (await call(outsider, "GET", url))["image"] is None
+        assert (await admin.put(url, content=b"bad", headers=headers)).status_code == 422
+        assert (await call(admin, "GET", url)) == saved.json()
+        for role in ("FRONT_DESK", "BILLING_CLERK", "DOCTOR"):
+            async with AsyncClient(transport=transport, base_url="http://test") as member:
+                await invite(admin, member, role)
+                assert await call(member, "GET", url) == saved.json()
+                expected = 403 if role == "DOCTOR" else 200
+                assert (await member.put(url, content=buf.getvalue(), headers=headers)).status_code == expected
+                if expected == 403:
+                    await call(member, "DELETE", url, status=403)
+        await call(admin, "DELETE", url)
+        assert (await call(admin, "GET", url))["image"] is None
