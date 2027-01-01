@@ -56,6 +56,9 @@ test('OPD changes day at IST midnight and preserves overnight consultations', ()
 const { Dashboard } = load('pages/Dashboard');
 fixtures['../components/BillingRange'] = load('components/BillingRange');
 fixtures['./BillingReports'] = load('pages/BillingReports');
+fixtures['../components/common/OpdCardPrint'] = load('components/common/OpdCardPrint', {
+  '../../services/api': fixtures['../services/api'],
+});
 const { Billing } = load('pages/Billing');
 
 function historyPanel(grants = [], timeline = []) {
@@ -193,7 +196,7 @@ test('ABHA preview requires returned identity and accepts no invented account', 
 
 for (const view of ['PatientRegistration', 'BookingPatient']) {
   test(view + ' replaces stale details and clears consent on a new share', () => {
-    let apply, draft, consent, photo;
+    let apply, draft, consent, photo, noMobile, review = {};
     const runtime = require('react/jsx-runtime');
     const capture = factory => (tag, props, key) => {
       if (props.apply) apply = props.apply;
@@ -210,8 +213,10 @@ for (const view of ['PatientRegistration', 'BookingPatient']) {
       overrides.react = { ...React, useState(initial) {
         const slot = index++;
         if (slot === 0) return [stale, value => { draft = value; }];
-        if (slot === 5) return [true, value => { consent = value; }];
-        if (slot === 11) return [{}, value => { photo = value; }];
+        if (slot === 1) return [true, value => { noMobile = value; }];
+        if (slot === 2) return [{}, value => { review = value; }];
+        if (slot === 7) return [true, value => { consent = value; }];
+        if (slot === 13) return [{}, value => { photo = value; }];
         return React.useState(initial);
       }};
     } else {
@@ -233,6 +238,10 @@ for (const view of ['PatientRegistration', 'BookingPatient']) {
       apply(next);
       assert.equal(draft.first_name, 'New');
       for (const key of ['abha_id','phone','insurance_info.policy_number']) assert.equal(draft[key], undefined);
+      if (view === 'PatientRegistration') {
+        assert.equal(noMobile, false);
+        assert.equal(review, undefined);
+      }
       assert.equal(consent, false);
       if (view === 'PatientRegistration') assert.equal(photo, null);
     } finally {
