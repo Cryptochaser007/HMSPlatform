@@ -1,3 +1,4 @@
+import { OpdCardPrint } from '../components/common/OpdCardPrint';
 import {BillingRange} from '../components/BillingRange'
 import {BillingReports,saveFile,csvName} from './BillingReports'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
@@ -35,6 +36,8 @@ interface Line {
   is_package_included: boolean;
 }
 interface Invoice {
+  card_ready?: boolean;
+  encounter_id?: string | null;
   id: string;
   bill_number: string;
   patient_name: string | null;
@@ -327,6 +330,8 @@ function BillingWorkspace({ canUpdate, isAdmin }: { canUpdate: boolean; isAdmin:
             </span>
           </FocusCard><div className="flex flex-wrap gap-3 px-3 pb-3 text-sm font-semibold text-sky-800">
           <button aria-haspopup="dialog" onClick={()=>openInvoice(invoice.id)}>View invoice</button>
+          {invoice.card_ready && invoice.encounter_id &&
+            <OpdCardPrint id={invoice.encounter_id} />}
           {paise(invoice.balance_due)>0 && !invoice.has_unpriced_items && <button aria-haspopup="dialog" onClick={()=>openInvoice(invoice.id,true)}>Record payment</button>}
           <button onClick={()=>billingApi.pdf(invoice.id).then(b=>saveFile(b,invoice.bill_number+'.pdf')).catch(()=>setError('Download failed'))}>Download PDF</button></div></article>)}</div>
           {queue && queue.total > queue.page_size && <nav className="flex flex-wrap items-center justify-between gap-2" aria-label="Invoice pages">

@@ -36,6 +36,7 @@ async function run(browser, width, role) {
     }
     if(req.method()!=='GET'||key.includes('assignable-doctors')) errors.push(key);
     const respond=json=>route.fulfill({json});
+    if(key==='/encounters/walk-in/opd-card.pdf') return route.fulfill({status:200,contentType:'application/pdf',body:'%PDF-1.4'});
     if(key==='/auth/me')return respond({id:role==='DOCTOR'?'doctor-b':'synthetic',hospital_id:'pilot',full_name:'Test Staff',role,is_active:true});
     if(key==='/abdm/status')return respond({integration_enabled:false});
     if(key==='/encounters/'){
@@ -71,6 +72,14 @@ async function run(browser, width, role) {
     assert.equal(await table.getByText('Consult',{exact:true}).count(),0);
     const action = {NURSE:'Review vitals',FRONT_DESK:'View status',HOSPITAL_ADMIN:'View visit'}[role];
     if(action) assert.equal(await table.getByText(action,{exact:true}).count(),2);
+    const prints = table.getByRole('button',{name:'Print OPD card'});
+    assert.equal(await prints.count(),role==='NURSE'?0:role==='DOCTOR'?1:2);
+    if(role==='FRONT_DESK'){
+      await table.getByLabel('OPD card paper size').first().selectOption('A5');
+      const response = page.waitForRequest(r=>r.url().endsWith('/encounters/walk-in/opd-card.pdf?page_size=A5'));
+      await prints.first().click();
+      assert.equal((await response).method(),'GET');
+    }
     await page.getByLabel('Filter doctor').selectOption('doctor-b');
     assert.equal(await cell(51).count(),0);
     await page.getByText('Reset filters').click();

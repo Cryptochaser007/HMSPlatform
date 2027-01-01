@@ -1,3 +1,4 @@
+import { OpdCardPrint } from '../components/common/OpdCardPrint';
 import { useEffect, useState } from 'react';
 import { useOpdDay } from '../opdDay';
 import { Link } from 'react-router-dom';
@@ -72,14 +73,14 @@ export function DoctorConsole() {
       {error ? <p role="alert">Visits could not load. Refresh to retry.</p> :
         !visits ? <Skeleton label="Loading assigned visits"/> :
         !visits.length ? <EmptyState title="No active visits in this list">Check the OPD queue for arrivals or open a previous visit in Doctor Consultation.</EmptyState> :
-        visits.map(v => <Link key={v.id} to={'/emr?encounter_id='+v.id}
-          className="flex flex-wrap items-center gap-3 rounded-xl border p-4 hover:border-teal-500 focus-visible:ring-2">
+        visits.map(v => <div key={v.id} className="flex flex-wrap items-center gap-2"><Link to={'/emr?encounter_id='+v.id}
+          className="flex flex-1 flex-wrap items-center gap-3 rounded-xl border p-4 hover:border-teal-500 focus-visible:ring-2">
           <strong className="rounded-lg bg-teal-50 p-2 text-teal-900">Token {v.token_number ?? '—'}</strong>
           <VisitDetails visit={v} handoff={handoffs?.find(h=>h.id===v.id)} />
           <span className="flex-1">{v.department} · {v.status === 'IN_PROGRESS' ? 'In consultation' : 'Waiting'}</span>
           {v.priority !== 'NORMAL' && <strong className="text-rose-800">{v.priority}</strong>}
           <span className="font-semibold text-teal-800">{v.status === 'IN_PROGRESS' ? 'Resume consultation' : 'Open consultation'} →</span>
-        </Link>)}
+        </Link>{v.encounter_type === 'OPD' && <OpdCardPrint id={v.id} doctorId={v.doctor_id} />}</div>)}
     </section>
   </div>;
 }

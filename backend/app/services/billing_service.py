@@ -293,6 +293,8 @@ class BillingService:
         """), {"ids": [b.id for b in bills]})).mappings()
         visit_rows = (await db.execute(text("""
             SELECT b.id::text AS bid,COALESCE(a.slot_start,e.check_in_time,e.appointment_time,e.created_at) AS visit_at,
+                   (e.check_in_time IS NOT NULL AND e.encounter_type='OPD' AND NOT e.is_deleted
+                    AND e.patient_id=b.patient_id AND e.status IN ('CHECKED_IN','IN_PROGRESS','COMPLETED')) AS card_ready,
                    u.full_name AS visit_doctor,COALESCE(e.department,d.name) AS visit_department
             FROM public.bills b
             LEFT JOIN public.appointments a ON (a.hospital_id,a.bill_id)=(b.hospital_id,b.id)
@@ -301,7 +303,7 @@ class BillingService:
             LEFT JOIN public.departments d ON (d.hospital_id,d.id)=(a.hospital_id,a.department_id)
             WHERE b.hospital_id=public.hms_current_hospital_id() AND b.id=ANY(CAST(:ids AS uuid[]))
         """), {"ids": [b.id for b in bills]})).mappings()
-        visits = {r["bid"]: {k: r[k] for k in ("visit_at", "visit_doctor", "visit_department")}
+        visits = {r["bid"]: {k: r[k] for k in ("visit_at", "visit_doctor", "visit_department", "card_ready")}
                   for r in visit_rows}
         refunded = {row["bill_id"]: row["refunded"] for row in refund_rows}
         result = []
