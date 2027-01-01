@@ -261,3 +261,20 @@ async def resolve_prior_checkin(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     return await resolve_token(db, current_user, str(encounter_id), data)
+
+
+@router.get("/{encounter_id}/opd-card.pdf", response_class=Response)
+async def print_opd_card(
+    encounter_id: UUID, page_size: Literal["A4", "A5"] = "A4",
+    current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> Response:
+    from app.services.opd_card import consultation_card
+
+    pdf = await consultation_card(db, str(encounter_id), current_user, page_size)
+    await (await get_audit_logger()).log(
+        db, user_id=current_user["user_id"], action=AuditAction.PRINT,
+        entity_type="OPDCard", entity_id=str(encounter_id), new_value={"size": page_size},
+    )
+    return Response(pdf, media_type="application/pdf", headers={
+        "Cache-Control": "private, no-store", "Content-Disposition": 'inline; filename="opd-card.pdf"',
+    })

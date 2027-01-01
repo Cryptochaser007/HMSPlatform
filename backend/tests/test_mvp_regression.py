@@ -63,6 +63,14 @@ async def test_walk_in_queue_shows_assigned_doctor_to_reader_in_same_hospital_on
         await invite(admin, nurse, "NURSE")
         _, visit = await setup_visit(admin, assigned)
         base = "/api/v1/encounters/"
+        card = base + visit["id"] + "/opd-card.pdf"
+        assert (await nurse.get(card)).status_code == 403
+        assert (await outsider.get(card)).status_code == 404
+        assert (await admin.get(card + "?page_size=A3")).status_code == 422
+        for actor, size in [(admin, "A4"), (doctor, "A5")]:
+            result = await actor.get(card + "?page_size=" + size)
+            assert result.status_code == 200 and result.content.startswith(b"%PDF")
+            assert "no-store" in result.headers["cache-control"]
         listing = base + "?encounter_type=OPD"
         department = base + "queue/" + visit["department"]
         await call(nurse, "GET", base + "assignable-doctors", status=403)
