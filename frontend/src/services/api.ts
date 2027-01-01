@@ -154,6 +154,7 @@ export const encountersApi = {
     return res.data;
   },
   create: async (encounter: {
+    counter_walk_in?: boolean;
     patient_id: string;
     doctor_id: string;
     department: string;

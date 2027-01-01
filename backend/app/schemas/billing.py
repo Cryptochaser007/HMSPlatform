@@ -127,6 +127,7 @@ class BillResponse(BaseModel):
     notes: str | None = None
     items: list[BillItemResponse] = Field(default_factory=list)
     created_at: datetime
+    card_ready: bool = False
     visit_at: datetime | None = None
     visit_doctor: str | None = None
     visit_department: str | None = None

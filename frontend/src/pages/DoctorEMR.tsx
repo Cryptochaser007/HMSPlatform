@@ -1,3 +1,4 @@
+import { OpdCardPrint } from '../components/common/OpdCardPrint';
 import { isEarlierWait, visitDay, useOpdDay, opdDay } from '../opdDay';
 import { vitalFields, VitalsHistory } from './NursingVitals';
 import { useEffect, useState } from 'react';
@@ -195,6 +196,8 @@ function ConsultationWorkspace({ id }: { id: string }) {
       <div className="flex flex-wrap items-center gap-2">
         <ClinicalStatus value={status} />
         {context.opd_tat_breached && <StatusPill tone="warning">OPD wait target exceeded</StatusPill>}
+        {context.encounter_type === 'OPD' && ['CHECKED_IN','IN_PROGRESS','COMPLETED'].includes(status) &&
+          <OpdCardPrint id={id} doctorId={context.doctor_id} />}
         {canAdmit && <Link to={'/ipd?encounter=' + id} className="clinical-button">Admit to IPD</Link>}
         {assignedDoctor && status === 'CHECKED_IN' && <button className="clinical-primary" type="button" disabled={busy} onClick={() => void start()}>Start consultation</button>}
       </div>

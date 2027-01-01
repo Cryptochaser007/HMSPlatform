@@ -28,7 +28,7 @@ from app.schemas.patient import (
 from app.utils.helpers import generate_uhid
 
 TENANT = text("public.hms_current_hospital_id()")
-NON_STORAGE_FIELDS = {"staff_discount_code", "approve_staff_discount", "privacy_consent", "aadhaar_number", "share_profile_id", "age", "age_unit"}
+NON_STORAGE_FIELDS = {"no_mobile", "staff_discount_code", "approve_staff_discount", "privacy_consent", "aadhaar_number", "share_profile_id", "age", "age_unit"}
 SUMMARY_COLUMNS = (
     Patient.id, Patient.registration_number, Patient.first_name, Patient.middle_name,
     Patient.last_name, Patient.date_of_birth, Patient.date_of_birth_estimated, Patient.gender,
@@ -171,7 +171,9 @@ class PatientService:
         names = " ".join(filter(None, [patient.first_name, patient.middle_name, patient.last_name]))
         patient.name_search_hash = hash_field(f"{patient.first_name} {patient.last_name}")
         patient.name_search_tokens = name_tokens(patient.hospital_id, names)
-        patient.phone_search_hash = search_hash(patient.hospital_id, "phone", phone_digits(patient.phone))
+        patient.phone_search_hash = (
+            search_hash(patient.hospital_id, "phone", phone_digits(patient.phone)) if patient.phone else None
+        )
 
     async def get_patient(
         self, db: AsyncSession, patient_id: str, *, lock: bool = False, summary: bool = False,
@@ -211,7 +213,7 @@ class PatientService:
             # Historical numbers are already encrypted. Read only the number from
             # unindexed rows, with the same tenant predicate as the primary query.
             old = await db.stream(select(Patient.id, cast(Patient.phone, Text)).where(
-                *visible, Patient.phone_search_hash.is_(None)
+                *visible, Patient.phone.is_not(None), Patient.phone_search_hash.is_(None)
             ).execution_options(yield_per=200))
             matching: list[str] = []
             async for patient_id, encrypted in old:
@@ -259,6 +261,8 @@ class PatientService:
                 "notification_channels" in fields
             ) else patient.notification_channels
             enabled = fields.get("notifications_enabled", patient.notifications_enabled)
+            if set(channels or []) & {"SMS", "WHATSAPP"} and not fields.get("phone", patient.phone):
+                raise HTTPException(422, "Mobile notifications require a mobile number")
             if enabled and (not channels or ("EMAIL" in channels and not fields.get("email", patient.email))):
                 raise HTTPException(422, "Select notification channels with valid contact details")
             fields["notifications_enabled"] = bool(enabled and channels)

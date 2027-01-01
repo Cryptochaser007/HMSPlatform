@@ -37,7 +37,7 @@ class Patient(TenantOwned, Base):
     last_name: Mapped[Any] = mapped_column(EncryptedType, nullable=False)
     date_of_birth: Mapped[Any] = mapped_column(Date, nullable=False)
     gender: Mapped[Any] = mapped_column(SAEnum(Gender, name="gender_enum"), nullable=False)
-    phone: Mapped[Any] = mapped_column(EncryptedType, nullable=False)
+    phone: Mapped[Any] = mapped_column(EncryptedType, nullable=True)
     email: Mapped[Any] = mapped_column(EncryptedType, nullable=True)
     address_line1: Mapped[Any] = mapped_column(EncryptedType, nullable=True)
     address_line2: Mapped[Any] = mapped_column(String(255), nullable=True)

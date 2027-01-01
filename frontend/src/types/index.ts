@@ -36,7 +36,7 @@ export interface Patient {
   last_name: string;
   date_of_birth: string;
   gender: 'MALE' | 'FEMALE' | 'OTHER' | 'UNDISCLOSED';
-  phone: string;
+  phone: string | null;
   email?: string;
   address_line1?: string;
   city?: string;

@@ -1,5 +1,11 @@
 # OCI Pilot functional testing
 
+## J.2A - OPD consultation card clinical checklist (parked pending client feedback)
+
+- [ ] Revisit only after client feedback on writing space, readability and workflow. Keep the existing A4 and A5 layouts unchanged for J.3.
+- [ ] Consider clinician-reviewed, unchecked prompts for pain, medical history, allergies, general and systemic examination and diet. Keep A5 compact. Never infer clinical findings or create records from these prompts.
+- [ ] Test physical prints with and without letterhead before rollout if requested.
+
 ## Follow-up after Phase I
 
 - [ ] Review the IPD Command Center workflow from admission through transfers, billing clearance, discharge and bed turnover with clinical and billing staff.

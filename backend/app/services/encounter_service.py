@@ -37,10 +37,46 @@ class EncounterService:
         return [{"id": row.id, "full_name": row.full_name, "department": dept if dept in enabled else None}
                 for row in result for dept in [canonical(row.department)]]
 
+    async def counter_visits(self, db: AsyncSession, hospital: str, patient: str) -> list[dict]:
+        rows = await db.execute(text("""
+            SELECT e.id, e.doctor_id, u.full_name AS doctor, e.department, e.status,
+                   e.token_number, a.id AS appointment_id, e.appointment_time
+            FROM public.encounters e
+            JOIN public.users u ON (u.hospital_id,u.id)=(e.hospital_id,e.doctor_id)
+            LEFT JOIN public.appointments a ON (a.hospital_id,a.patient_id,a.encounter_id)=
+                (e.hospital_id,e.patient_id,e.id) AND a.status='BOOKED'
+            WHERE e.hospital_id=:hid AND e.patient_id=:patient AND NOT e.is_deleted
+              AND e.encounter_type='OPD'
+              AND ((e.status='SCHEDULED' AND a.id IS NOT NULL AND a.preferred_date=:day)
+                OR (e.status IN ('CHECKED_IN','IN_PROGRESS','COMPLETED')
+                    AND (e.check_in_time AT TIME ZONE 'Asia/Kolkata')::date=:day))
+            ORDER BY e.created_at DESC
+        """), {"hid": hospital, "patient": patient, "day": datetime.now(OPD_TIMEZONE).date()})
+        return [dict(row) for row in rows.mappings()]
+
     async def create_encounter(
         self, db: AsyncSession, data: EncounterCreate, hospital_id: str,
     ) -> Encounter:
         doctor_id = str(data.doctor_id)
+        if data.counter_walk_in:
+            if data.encounter_type != "OPD" or data.appointment_time is not None:
+                raise HTTPException(422, "Counter check-in requires an OPD walk-in")
+            from uuid import UUID
+
+            try:
+                patient = str(UUID(data.patient_id))
+            except ValueError:
+                raise HTTPException(422, "Invalid patient identifier") from None
+            # Serialize simultaneous counter retries before allocating a new token.
+            found = await db.scalar(text("""
+                SELECT id FROM public.patients WHERE hospital_id=:hid AND id=:pid
+                AND NOT is_deleted FOR UPDATE
+            """), {"hid": hospital_id, "pid": patient})
+            if not found:
+                raise HTTPException(404, "Patient unavailable")
+            visits = await self.counter_visits(db, hospital_id, patient)
+            if any(str(v["doctor_id"]) == doctor_id for v in visits):
+                raise HTTPException(409, "A visit already exists today. Refresh and use the existing visit.")
         result = await db.execute(self._assignable_doctors(hospital_id).where(User.id == doctor_id))
         doctor = result.one_or_none()
         if doctor is None:

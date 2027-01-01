@@ -1,3 +1,4 @@
+import { OpdCardPrint } from '../components/common/OpdCardPrint';
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { appointmentApi, patientError, type Appointment } from '../api';
@@ -352,6 +353,8 @@ export const Queue: React.FC = () => {
                       {enc.opd_tat_breached && <StatusPill tone="warning">OPD wait target exceeded</StatusPill>}
                     </td>
                     <td role="cell" data-label="Actions" className="space-x-2 py-3 px-4 text-right">
+                      {enc.encounter_type === 'OPD' && ['CHECKED_IN','IN_PROGRESS','COMPLETED'].includes(enc.status) &&
+                        <OpdCardPrint id={enc.id} doctorId={enc.doctor_id} />}
                       {canAdmit && ['CHECKED_IN','IN_PROGRESS'].includes(enc.status) &&
                         ['OPD','EMERGENCY'].includes(enc.encounter_type) &&
                         <Link className="text-xs font-semibold text-brand-700" to={'/ipd?encounter='+enc.id}>Admit to IPD</Link>}

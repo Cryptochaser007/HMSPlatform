@@ -1,3 +1,4 @@
+import { OpdCardPrint } from '../components/common/OpdCardPrint';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { DeskCashier, useDeskAccess } from '../components/appointments/DeskCashier';
 import { CalendarDays, Check, Clock3, Plus, Printer } from 'lucide-react';
@@ -305,6 +306,7 @@ function Workspace({ role }: { role: string }) {
                   popup?.close(); setNoticeError(true); setNotice('Could not open the invoice.');
                 });
               }}><Printer className="h-4 w-4" aria-hidden /> Print invoice</button>}
+              {item.encounter_id && ['CHECKED_IN','IN_PROGRESS','COMPLETED'].includes(item.status) && <OpdCardPrint id={item.encounter_id} doctorId={item.doctor_id} />}
               {item.encounter_id && ['CHECKED_IN','IN_PROGRESS','COMPLETED'].includes(item.status)
                 && ['DOCTOR','HOSPITAL_ADMIN','SUPER_ADMIN'].includes(role)
                 && <Link className="clinical-button" to={'/emr?encounter_id=' + item.encounter_id}>Open EMR</Link>}
