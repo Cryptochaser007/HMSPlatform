@@ -278,3 +278,12 @@ async def print_opd_card(
     return Response(pdf, media_type="application/pdf", headers={
         "Cache-Control": "private, no-store", "Content-Disposition": 'inline; filename="opd-card.pdf"',
     })
+
+
+@router.get("/counter/{patient_id}/today", dependencies=[Depends(require_permissions(Permission.ENCOUNTER_CREATE.value))])
+async def counter_today(
+    patient_id: UUID, response: Response, current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    response.headers["Cache-Control"] = "private, no-store"
+    return await encounter_service.counter_visits(db, current_user["hospital_id"], str(patient_id))

@@ -3,7 +3,12 @@ import { Printer } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import api from '../../services/api';
 
-export function OpdCardPrint({ id, doctorId }: { id: string; doctorId?: string | null }) {
+type PrintProps = { doctorId?: string | null } & (
+  { id: string; prepare?: never } |
+  { id?: never; prepare: () => Promise<string> }
+);
+
+export function OpdCardPrint({ id, doctorId, prepare }: PrintProps) {
   const { user, verifySession } = useAuth();
   const [size, setSize] = useState(() => sessionStorage.getItem('opdPaper') === 'A5' ? 'A5' : 'A4');
   const [busy, setBusy] = useState(false);
@@ -12,6 +17,7 @@ export function OpdCardPrint({ id, doctorId }: { id: string; doctorId?: string |
       || (user.role === 'DOCTOR' && doctorId === user.id))) return null;
 
   async function openCard() {
+    if (busy) return;
     const tab = window.open('', '_blank');
     if (!tab) {
       setError('Allow pop-ups to open the OPD card.');
@@ -24,7 +30,9 @@ export function OpdCardPrint({ id, doctorId }: { id: string; doctorId?: string |
     setError('');
     try {
       if (!await verifySession()) throw new Error();
-      const { data } = await api.get<Blob>('/encounters/' + id + '/opd-card.pdf', {
+      const visit = prepare ? await prepare() : id;
+      if (!visit || tab.closed) throw new Error();
+      const { data } = await api.get<Blob>('/encounters/' + visit + '/opd-card.pdf', {
         params: { page_size: size }, responseType: 'blob',
       });
       if (data.type !== 'application/pdf' || tab.closed) throw new Error();
@@ -44,7 +52,7 @@ export function OpdCardPrint({ id, doctorId }: { id: string; doctorId?: string |
       <button type="button" disabled={busy} onClick={openCard}
         title="Open the consultation sheet for printing or reprinting"
         className="inline-flex items-center gap-1 px-2 py-2 hover:bg-sky-50">
-        <Printer size={15} aria-hidden />{busy ? 'Opening…' : 'Print OPD card'}
+        <Printer size={15} aria-hidden />{busy ? 'Opening…' : prepare ? 'Check in & print' : 'Print OPD card'}
       </button>
       <select aria-label="OPD card paper size" disabled={busy} value={size}
         className="border-l border-sky-200 bg-sky-50 px-1" onChange={event => {

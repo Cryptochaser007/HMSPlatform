@@ -10,6 +10,7 @@ from app.core.config import get_settings
 
 
 class EncounterCreate(BaseModel):
+    counter_walk_in: bool = False
     patient_id: str
     doctor_id: UUID
     encounter_type: str = Field(..., pattern="^(OPD|IPD|EMERGENCY)$")

@@ -63,6 +63,12 @@ async def test_walk_in_queue_shows_assigned_doctor_to_reader_in_same_hospital_on
         await invite(admin, nurse, "NURSE")
         _, visit = await setup_visit(admin, assigned)
         base = "/api/v1/encounters/"
+        today = base + "counter/" + visit["patient_id"] + "/today"
+        assert (await call(admin, "GET", today))[0]["id"] == visit["id"]
+        assert await call(outsider, "GET", today) == []
+        assert (await nurse.get(today)).status_code == 403
+        walk = {key: visit[key] for key in ("doctor_id", "patient_id", "department", "encounter_type")}
+        assert (await admin.post(base, json={**walk, "counter_walk_in": True})).status_code == 409
         card = base + visit["id"] + "/opd-card.pdf"
         assert (await nurse.get(card)).status_code == 403
         assert (await outsider.get(card)).status_code == 404
@@ -253,3 +259,32 @@ async def test_hospital_document_header():
                     await call(member, "DELETE", url, status=403)
         await call(admin, "DELETE", url)
         assert (await call(admin, "GET", url))["image"] is None
+
+
+async def test_front_desk_concurrent_counter_check_in():
+    import asyncio
+
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="http://test") as admin,
+        AsyncClient(transport=transport, base_url="http://test") as doctor,
+        AsyncClient(transport=transport, base_url="http://test") as desk,
+    ):
+        await tenant(admin)
+        assigned = await invite(admin, doctor, "DOCTOR")
+        await invite(admin, desk, "FRONT_DESK")
+        patient = await call(desk, "POST", "/api/v1/patients/", {
+            "first_name": "Synthetic", "last_name": "Counter", "gender": "MALE",
+            "date_of_birth": "1990-01-01", "phone": "9990001133",
+            "state": "Maharashtra", "district": "Mumbai", "privacy_consent": True,
+        }, 201)
+        path = "/api/v1/encounters/"
+        doctors = await call(desk, "GET", path + "assignable-doctors")
+        selected = next(d for d in doctors if d["id"] == assigned["id"])
+        data = {"patient_id": patient["id"], "doctor_id": selected["id"], "counter_walk_in": True,
+                "encounter_type": "OPD", "department": selected["department"]}
+        results = await asyncio.gather(desk.post(path, json=data), admin.post(path, json=data))
+        assert sorted(r.status_code for r in results) == [201, 409]
+        visit, = await call(desk, "GET", path + "counter/" + patient["id"] + "/today")
+        assert visit["token_number"] and visit["status"] == "CHECKED_IN"
+        assert (await desk.get(path + visit["id"] + "/opd-card.pdf")).status_code == 200

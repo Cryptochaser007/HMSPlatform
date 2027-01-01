@@ -1,3 +1,4 @@
+import { OpdCounter } from '../components/patients/OpdCounter';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { CheckCircle2, ClipboardPlus, Search, Users } from 'lucide-react';
@@ -37,6 +38,9 @@ function RegistryWorkspace({role}:{role:string}) {
   const [working,setWorking]=useState(false);
   const [error,setError]=useState('');
   const [notice,setNotice]=useState<{uhid:string}|null>(null);
+  const quick = ['HOSPITAL_ADMIN','FRONT_DESK'].includes(role);
+  const [counter,setCounter] = useState<RegisteredPatient|null>(null);
+  const mobile = /^\d{10}$/.test(query.trim()) ? query.trim() : undefined;
   const canCreate=registrationRoles.includes(role);
   const canEdit=editRoles.includes(role);
   const canBill=billingRoles.includes(role);
@@ -71,10 +75,13 @@ function RegistryWorkspace({role}:{role:string}) {
   function done(patient:RegisteredPatient, openOpd:boolean){
     setNotice({uhid:patient.registration_number});
     setMode('search');setQuery('');setPage(1);setRefresh(v=>v+1);
-    if(openOpd)navigate('/queue?patient='+encodeURIComponent(patient.id)+'&new=1');
+    if(openOpd && quick)setCounter(patient);
+    else if(openOpd)navigate('/queue?patient='+encodeURIComponent(patient.id)+'&new=1');
   }
 
   return <section className="space-y-5" aria-labelledby="patient-workspace-title">
+    {counter && <OpdCounter key={counter.id} patient={counter} name={displayName(counter)}
+      onClose={()=>{setCounter(null);document.getElementById('registry-search')?.focus();}}/>}
     <header className="clinical-hero flex flex-wrap items-end justify-between gap-4">
       <div><h1 id="patient-workspace-title" className="flex items-center gap-2 text-2xl font-bold text-slate-950">
         <Users className="h-6 w-6 text-sky-700" aria-hidden/> Patient registry
@@ -93,14 +100,14 @@ function RegistryWorkspace({role}:{role:string}) {
       <strong className="font-mono tabular-nums">{notice.uhid}</strong>
     </div>}
     {mode==='register'?<>
-      <PatientRegistration abdmEnabled={abdmEnabled} canIssueToken={canCreate}
+      <PatientRegistration quickCounter={quick} initialPhone={quick?mobile:undefined} abdmEnabled={abdmEnabled} canIssueToken={canCreate}
         onDone={done} onWorking={setWorking}/>
     </>:<>
       <form role="search" onSubmit={e=>e.preventDefault()} className="clinical-surface flex flex-wrap items-end gap-3 p-4">
         <label className="min-w-0 flex-1 text-sm font-medium" htmlFor="registry-search">Find a patient
           <input id="registry-search" className="clinical-field w-full tabular-nums" type="search" value={query} maxLength={150}
             placeholder={abdmEnabled?'UHID, name, mobile, or ABHA':'UHID, name, or mobile number'}
-            onChange={e=>{setQuery(e.target.value);setPage(1);focus.clear();}}/>
+            onChange={e=>{setResult(null);setLoading(true);setQuery(e.target.value);setPage(1);focus.clear();}}/>
         </label>
         {focus.selected&&<ClearSelection onClick={focus.clear}/>}
       </form>
@@ -109,7 +116,8 @@ function RegistryWorkspace({role}:{role:string}) {
       </div>}
       <div className="clinical-surface min-w-0 overflow-hidden">
         {loading?<Skeleton label="Loading patient records" rows={4}/>:!error&&(!result?.items.length?
-          <EmptyState title={query?'No matching patients':'No patients registered'}>{query?'Try a different name, UHID, or mobile number.':'Use Register Patient to start a new record.'}</EmptyState>:
+          <EmptyState title={query?'No matching patients':'No patients registered'}>{query?'Try a different name, UHID, or mobile number.':'Use Register Patient to start a new record.'}
+            {quick&&mobile&&<button type="button" className="clinical-primary ml-2" onClick={()=>{setNotice(null);setMode('register');}}>Register with this mobile</button>}</EmptyState>:
           <div className="overflow-x-auto"><table aria-label="Patient registry" className="clinical-table clinical-table-stack w-full">
             <thead><tr className="bg-slate-50 text-xs font-semibold text-slate-700">
               {['UHID','Patient','Date of birth','Mobile',...(abdmEnabled?['ABHA']:[]),'Actions'].map(label=><th key={label} scope="col" className="px-3 py-3 text-left">{label}</th>)}
@@ -126,6 +134,7 @@ function RegistryWorkspace({role}:{role:string}) {
               <td data-label="Actions" className="p-3"><div className="flex flex-wrap gap-1">
                 <Link id={'view-'+patient.id} className="clinical-primary" to={'/patients/'+encodeURIComponent(patient.id)}
                   aria-label={'View Details for '+displayName(patient)}>View Details</Link>
+                {quick&&<button type="button" className="clinical-primary" onClick={()=>setCounter(patient)}>OPD check-in</button>}
                 {canCreate&&<Link className="clinical-button" to={'/queue?patient='+encodeURIComponent(patient.id)+'&new=1'}>New OPD visit</Link>}
                 {canCreate&&<Link className="clinical-button" to={'/appointments?patient='+encodeURIComponent(patient.id)}>Book appointment</Link>}
                 {canCreate&&<Link className="clinical-button" to={'/ipd?patient='+encodeURIComponent(patient.id)}>Admit IPD</Link>}

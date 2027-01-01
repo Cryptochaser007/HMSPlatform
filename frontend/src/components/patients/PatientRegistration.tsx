@@ -89,15 +89,16 @@ function serverErrors(error: unknown) {
   return result;
 }
 
-export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDone, onWorking, onCancel }: {
-  patient?: RegisteredPatient; abdmEnabled:boolean; canIssueToken:boolean;
+export function PatientRegistration({ quickCounter, initialPhone, patient, abdmEnabled, canIssueToken, onDone, onWorking, onCancel }: {
+  quickCounter?: boolean; initialPhone?: string; patient?: RegisteredPatient; abdmEnabled:boolean; canIssueToken:boolean;
   onCancel?: () => void;
   onDone:(patient:RegisteredPatient, createOpd:boolean)=>void; onWorking:(busy:boolean)=>void;
 }) {
   const auth=useAuth();
   const dateFields=Object.fromEntries(dobFormat.formatToParts(new Date()).map(part=>[part.type,part.value]));
   const today=[dateFields.year,dateFields.month,dateFields.day].join('-');
-  const [draft,setDraft]=useState(()=>initial(patient,today));
+  const [draft,setDraft]=useState<Draft>(()=>initialPhone && !patient
+    ? {...initial(patient,today), phone:initialPhone} : initial(patient,today));
   const [active,setActive]=useState(0);
   const [errors,setErrors]=useState<Draft>({});
   const [notice,setNotice]=useState('');
@@ -256,7 +257,7 @@ export function PatientRegistration({ patient, abdmEnabled, canIssueToken, onDon
       </div>
       <div className="flex flex-wrap gap-2">
         {patient&&onCancel&&!saved&&<button type="button" className="clinical-button" disabled={busy} onClick={onCancel}>Cancel</button>}
-        {canIssueToken&&!patient&&!saved&&<button type="submit" value="opd" className="clinical-button" disabled={busy}>Save &amp; create OPD visit</button>}
+        {canIssueToken&&!patient&&!saved&&<button type="submit" value="opd" className="clinical-button" disabled={busy}>{quickCounter?'Register & continue to OPD':'Save & create OPD visit'}</button>}
         <button type="submit" value="save" className="clinical-primary" disabled={busy}>{busy?'Saving…':saved?'Retry photo':patient?'Save changes':'Register patient'}</button>
       </div>
     </div>
