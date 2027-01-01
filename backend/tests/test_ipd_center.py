@@ -191,8 +191,16 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
             pair = await asyncio.gather(*(call(admin, "POST", url, deposit, 201) for _ in range(2)))
             assert pair[0] == pair[1] and pair[0]["receipt_number"].startswith("ADV-")
             await call(admin, "POST", url, dict(deposit, amount=1), 409)
+            from io import BytesIO
+
+            from PIL import Image
+
+            header = BytesIO()
+            Image.new("RGB", (900, 160), "teal").save(header, "PNG")
+            assert (await admin.put("/api/v1/tenants/document-header", content=header.getvalue(),
+                                    headers={"Content-Type": "image/png"})).status_code == 200
             pdf = url + "/" + pair[0]["receipt_number"] + "/pdf"
-            assert (await admin.get(pdf)).content.startswith(b"%PDF-")
+            assert b"/Subtype /Image" in (await admin.get(pdf)).content
             await call(other, "GET", pdf, status=404)
             await call(nurse, "GET", pdf, status=403)
             digital = dict(deposit, request_id=str(uuid4()), amount=10, method="UPI")
@@ -223,7 +231,7 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
             refunded = await call(admin, "POST", move, credit, 201)
             assert refunded == await call(admin, "POST", move, credit, 201)
             voucher = case + "/returns/" + refunded["document_number"] + "/pdf"
-            assert (await admin.get(voucher)).content.startswith(b"%PDF-")
+            assert b"/Subtype /Image" in (await admin.get(voucher)).content
             await call(other, "GET", voucher, status=404)
             updated = await call(admin, "GET", case + "/bill")
             assert updated["advance_balance"] == 4830.43 and updated["payers"][0]["balance_due"] == 0
@@ -243,7 +251,7 @@ async def test_ipd_admission_billing_emar_and_discharge(icu_only):
             assert settled["settlement"]["ready"] and settled["settlement"]["direct"] == 0
             # A short settled admission should print on one sheet, including its refund.
             pdf = (await admin.get(statement)).content
-            assert pdf.startswith(b"%PDF-")
+            assert pdf.startswith(b"%PDF-") and b"/Subtype /Image" in pdf
             assert len(re.findall(rb"/Type\s*/Page\b", pdf)) == 1
             day = datetime.fromisoformat(updated["advances"][0]["received_at"])
             day_str = (day.astimezone(UTC) + timedelta(hours=5, minutes=30)).date().isoformat()

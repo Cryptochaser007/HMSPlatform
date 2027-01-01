@@ -22,6 +22,7 @@ from app.models.patient import Patient
 from app.schemas import ipd
 from app.services import ipd_service as service
 from app.services.ipd_abdm import discharge_reference
+from app.services.letterhead import header_for
 
 
 class IPDRoute(APIRoute):
@@ -215,6 +216,17 @@ async def post_final_stay(aid: UUID, db: DB, user: Billing):
     return await service.settle_stay(db, user, aid, post_only=True)
 
 
+async def _print_identity(db, hid, aid):
+    patient = await service.admission_identity(db, hid, aid)
+    patient.update(await service.one(db, """
+        SELECT p.date_of_birth, p.gender FROM public.admissions a JOIN public.patients p
+        ON (p.hospital_id,p.id)=(a.hospital_id,a.patient_id)
+        WHERE a.hospital_id=:hid AND a.id=:aid AND NOT a.is_deleted AND NOT p.is_deleted
+    """, "Patient not found", hid=hid, aid=aid))
+    patient["header"] = await header_for(db, hid)
+    return patient
+
+
 @router.get("/admissions/{aid}/advances/{number}/pdf")
 async def print_advance(aid: UUID, number: str, db: DB, user: Finance):
     from app.services.billing_pdf import advance_pdf
@@ -225,7 +237,7 @@ async def print_advance(aid: UUID, number: str, db: DB, user: Finance):
         FROM public.ipd_advances r JOIN public.hospitals h ON h.id=r.hospital_id
         WHERE r.hospital_id=:hid AND r.admission_id=:aid AND r.receipt_number=:number
     """, "Advance receipt not found", hid=hid, aid=aid, number=number)
-    patient = await service.admission_identity(db, hid, aid)
+    patient = await _print_identity(db, hid, aid)
     await service.audit(db, user, "IPDAdvance", receipt["request_id"], AuditAction.PRINT)
     if receipt["receipt_cipher"]:
         import json
@@ -252,7 +264,7 @@ async def print_return(aid: UUID, number: str, db: DB, user: Finance):
         JOIN public.users u ON u.hospital_id=m.hospital_id AND u.id=m.actor_id
         WHERE m.hospital_id=:hid AND r.admission_id=:aid AND m.document_number=:number AND m.kind='REFUND'
     """, "Return not found", hid=hid, aid=aid, number=number)
-    patient = await service.admission_identity(db, hid, aid)
+    patient = await _print_identity(db, hid, aid)
     await service.audit(db, user, "IPDAdvanceMovement", receipt["request_id"], AuditAction.PRINT)
     return Response(advance_pdf(receipt, patient), media_type="application/pdf",
                     headers={"Cache-Control": "private, no-store"})
@@ -271,7 +283,7 @@ async def financial_statement(bid: UUID, db: DB, user: Finance):
     bill = await service.ledger(db, hid, aid)
     if str(bill["id"]) != str(bid):
         raise HTTPException(409, "Bill changed. Refresh before printing.")
-    patient = await service.admission_identity(db, hid, aid)
+    patient = await _print_identity(db, hid, aid)
     await service.audit(db, user, "IPDStatement", bid, AuditAction.PRINT)
     return Response(ipd_statement(case["name"], patient, bill), media_type="application/pdf",
                     headers={"Cache-Control": "private, no-store",

@@ -21,6 +21,7 @@ const Patients = React.lazy(async () => ({ default: (await import('./pages/Patie
 const Appointments = React.lazy(async () => ({ default: (await import('./pages/Appointments')).Appointments }));
 const Pharmacy = React.lazy(async () => ({ default: (await import('./pages/Pharmacy')).Pharmacy }));
 const DoctorEMR = React.lazy(async () => ({ default: (await import('./pages/DoctorEMR')).DoctorEMR }));
+const DocumentHeader = React.lazy(() => import('./pages/DocumentHeader'));
 const Billing = React.lazy(async () => ({ default: (await import('./pages/Billing')).Billing }));
 const RBACMatrix = React.lazy(async () => ({ default: (await import('./pages/RBACMatrix')).RBACMatrix }));
 
@@ -129,6 +130,7 @@ export const App: React.FC = () => {
             <Route path="rbac" element={<AccessMatrixRoute />} />
             <Route path="patient-portal" element={<ModulePortal title="Patient Portal" description="Patient appointments, records, consent and care updates." />} />
             <Route path="admin" element={<ModulePortal title="Administration" description="Hospital configuration, staff access and registry management." />} />
+            <Route path="document-header" element={<React.Suspense fallback={<Skeleton label="Loading header"/>}><DocumentHeader/></React.Suspense>} />
             <Route path="billing" element={<FinancialRoute/>} />
             <Route path="finance-dashboard" element={<FinancialRoute analytics/>} />
             <Route path="pharmacy" element={<React.Suspense fallback={<Skeleton label="Loading pharmacy" />}><Pharmacy /></React.Suspense>} />

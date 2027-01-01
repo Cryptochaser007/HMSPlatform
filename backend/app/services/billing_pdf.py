@@ -20,6 +20,7 @@ from reportlab.platypus import (
 
 from app.schemas.billing import PaymentResponse
 from app.services.finance import document_label
+from app.services.letterhead import banner, demographics
 
 
 def ipd_statement(hospital: str, patient: dict, bill: dict) -> bytes:
@@ -56,8 +57,11 @@ def ipd_statement(hospital: str, patient: dict, bill: dict) -> bytes:
 
     discharge = ("Discharged " + stamp(bill["actual_discharge"]) + " IST" if bill["actual_discharge"]
                  else "Admission open - clinical discharge pending")
+    details = demographics(patient.get("date_of_birth"), patient.get("gender"),
+                           bill["admission_date"].astimezone(timezone(timedelta(hours=5, minutes=30))).date())
     story = [
-        para(hospital, "Title"),
+        *banner(patient.get("header"), doc, max_height=72),
+        para(hospital, "Normal" if patient.get("header") else "Title"),
         Table([["IPD financial statement", status]], colWidths=[386, 122], style=TableStyle([
             ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
             ("BACKGROUND", (0, 0), (0, 0), navy), ("BACKGROUND", (1, 0), (1, 0), accent),
@@ -65,7 +69,7 @@ def ipd_statement(hospital: str, patient: dict, bill: dict) -> bytes:
             ("TOPPADDING", (0, 0), (-1, 0), 6), ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
         ])),
         Table([[para("Patient  /  " + patient["full_name"]), para("Admitted " + stamp(bill["admission_date"]) + " IST")],
-               [para(patient["registration_number"]), para(discharge)],
+               [para(" / ".join(filter(None, [patient["registration_number"], details]))), para(discharge)],
                [para("Invoice  /  " + bill["bill_number"]), para("Issued " + stamp(bill["estimated_at"]) + " IST")]],
               colWidths=[254, 254], style=TableStyle([
                   ("BACKGROUND", (0, 0), (-1, -1), tint), ("VALIGN", (0, 0), (-1, -1), "TOP"),
@@ -73,6 +77,8 @@ def ipd_statement(hospital: str, patient: dict, bill: dict) -> bytes:
     ]
     if summary["steps"]:
         story.append(para("Remaining steps: " + ". ".join(summary["steps"])))
+
+    padding = 1 if patient.get("header") else 2
 
     def section(title, headings, rows, widths, numeric=1):
         if not rows:
@@ -84,7 +90,7 @@ def ipd_statement(hospital: str, patient: dict, bill: dict) -> bytes:
                       colWidths=widths, repeatRows=1)
         table.setStyle(TableStyle([
             ("FONTSIZE", (0, 0), (-1, -1), 9), ("LEADING", (0, 0), (-1, -1), 11),
-            ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ("TOPPADDING", (0, 0), (-1, -1), padding), ("BOTTOMPADDING", (0, 0), (-1, -1), padding),
             ("BACKGROUND", (0, 0), (-1, 0), navy),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.HexColor("#eef7ff"), colors.white]),
@@ -186,6 +192,7 @@ def advance_pdf(record: dict, patient: dict) -> bytes:
         ("Original deposit", returned),
         ("Refunded" if returned else "Received", issued.strftime("%d %b %Y, %I:%M %p IST")),
         ("Patient", name),
+        ("Age / gender", demographics(patient.get("date_of_birth"), patient.get("gender"), issued.date())),
         ("Identifier", snap.get("uhid", patient["registration_number"])),
         ("Ward / bed", " / ".join(filter(None, [snap.get("ward"), snap.get("bed_number")]))),
         ("Deposited by", " / ".join(filter(None, [depositor, who.get("relation"), who.get("phone")]))),
@@ -197,7 +204,7 @@ def advance_pdf(record: dict, patient: dict) -> bytes:
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
     ]))
     styles["Heading2"].textColor = colors.HexColor("#075985")
-    doc.build([para(snap.get("hospital", record["hospital"]), "Title"), para(snap.get("contact", "")),
+    doc.build([*banner(patient.get("header"), doc), para(snap.get("hospital", record["hospital"]), "Title"), para(snap.get("contact", "")),
                para(title.upper(), "Heading2"), table,
                para(("Amount returned" if returned else "Amount received") + f"   INR {record['amount']:,.2f}", "Heading2"),
                para(in_words(record["amount"])), Spacer(1, 12),
@@ -353,6 +360,7 @@ def render_invoice(
     )
     uhid = bill.uhid or "Unavailable"
     content = [
+        *banner(context.get("header"), document),
         Table(
             [
                 [para(context["hospital"], "Heading2"), label],

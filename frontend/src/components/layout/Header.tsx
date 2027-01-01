@@ -71,7 +71,7 @@ export const Header: React.FC<{ onOpenMenu: () => void }> = ({ onOpenMenu }) => 
             </svg>
           </div>
           <div>
-            <span className="whitespace-nowrap font-semibold tracking-tight text-slate-900">HMS Platform</span>
+            <span className="hidden whitespace-nowrap font-semibold tracking-tight text-slate-900 min-[480px]:inline">HMS Platform</span>
           </div>
         </div>
 

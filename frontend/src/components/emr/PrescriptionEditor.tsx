@@ -359,6 +359,8 @@ export function PrescriptionEditor({ encounterId, patientId, assessment, doctorN
       </button>}
     </div>
     {preview && !sessionIssue && <DigitalRxModal onClose={() => setPreview(false)} patientId={patientId} doctorName={doctorName} department={department}
-      diagnosis={assessment} prescriptions={items} signed={signed} />}
+      diagnosis={assessment} prescriptions={items} signed={signed}
+      issuedAt={signedPrescription?.signed_at}
+      vitals={signed && signedPrescription ? signedPrescription.clinical_context?.vitals : vitals} />}
   </section>;
 }

@@ -11,6 +11,7 @@ import {
   Activity,
   CreditCard,
   Sliders,
+  FileImage,
   Bed,
   Lock,
   CalendarDays,
@@ -90,6 +91,10 @@ export const Sidebar: React.FC<{ onNavigate?: () => void }> = ({ onNavigate }) =
     }, {
       name: 'Billing', path: '/billing', icon: CreditCard,
       allowedRoles: ['SUPER_ADMIN', 'HOSPITAL_ADMIN', 'BILLING_CLERK'],
+    },
+    {
+      name: 'Document header', path: '/document-header', icon: FileImage,
+      allowedRoles: ['HOSPITAL_ADMIN', 'BILLING_CLERK', 'FRONT_DESK'],
     },
     {
       name: 'Pharmacy', path: '/pharmacy', icon: Pill,
